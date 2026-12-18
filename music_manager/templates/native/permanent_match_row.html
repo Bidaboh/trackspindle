@@ -1,0 +1,37 @@
+<td class="text-break">
+    <span class="text-nowrap">{{ loc.role }}</span> · <a href="{% url 'permanent' %}?view=history&amp;location={{ loc.pk }}">{{ loc.relative_path }}</a>
+    <div class="small">{{ loc.root }}</div>
+    {% if loc.previous_root %}<span class="badge text-bg-warning">Previous directory</span>{% endif %}
+    <div><a href="{% url 'file-detail' loc.pk %}">File details</a>
+    {% if not loc.previous_root %} · <a href="{% url 'permanent' %}?view=all&amp;location={{ loc.pk }}">Path and check action</a>{% endif %}</div>
+    {% if loc.last_change and loc.last_change.pk != entry.pk %}<a href="{% url 'permanent-matches' loc.last_change.pk %}">Latest change explanation</a>{% endif %}
+</td>
+<td>
+    <strong>{{ loc.availability }}</strong>
+    {% if loc.previous_root %}<div>Not a current configured source.</div>{% endif %}
+    {% if loc.protected_path %}<div class="text-warning">Protected by an outstanding file operation. See <a href="{% url 'system' %}">System</a>.</div>{% endif %}
+    {% if loc.excluded_path %}<div>Excluded or unsafe by current path settings.</div>{% endif %}
+    {% if loc.present and not loc.asset_id %}<div>Current bytes have not been linked to a recorded asset.</div>{% endif %}
+    <div class="small">Generation {{ loc.generation }} · Observation since {{ loc.stable_since }}</div>
+    {% if loc.last_change %}<div class="small">Last recorded change: {{ loc.last_change.created_at }}</div>{% endif %}
+    {% if loc.track_id %}<a href="{% url 'album' loc.track.edition_id %}">{{ loc.track.title }}</a>{% else %}<div>No current track placement recorded.</div>{% endif %}
+    {% if loc.present %}<div>{% if loc.managed %}Manager ownership recorded{% else %}No ownership recorded{% endif %}</div>{% endif %}
+</td>
+<td>
+    {% if loc.byte_match %}<div><strong>Same previously verified file bytes</strong></div>
+    {% elif loc.different_bytes %}<div>Different recorded file bytes</div>
+    {% else %}<div>Exact byte comparison unavailable</div>{% endif %}
+    {% if loc.pcm_match %}<div>Same recorded canonical decoded audio</div>{% endif %}
+    {% if loc.stat_match %}<div>Same ordinary observation signature (weak clue)</div>
+    {% elif loc.portable_match %}<div>Same portable observation signature (weak clue)</div>{% endif %}
+    {% if loc.track_match %}<div>Same recorded track placement</div>{% endif %}
+    {% if loc.different_track %}<div><strong>Different recorded track placement. Identity is not established by matching audio.</strong></div>{% endif %}
+    {% if loc.different_bytes and loc.stat_match or loc.different_bytes and loc.portable_match %}
+    <div>Observation signature matches but recorded byte hashes differ. Do not treat this as an exact move.</div>{% endif %}
+    <details><summary>Recorded identifiers</summary>
+        <div class="small text-break">Asset: {{ loc.asset_id|default:"Unknown" }}<br>
+        SHA-256: {{ loc.asset.sha256|default:"Unknown" }}<br>
+        PCM key: {{ loc.asset.pcm_sha256|default:"Unknown" }}<br>
+        Track: {{ loc.track_id|default:"Unknown" }}</div>
+    </details>
+</td>

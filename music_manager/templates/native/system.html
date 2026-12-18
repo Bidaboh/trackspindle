@@ -1,0 +1,97 @@
+{% extends 'base.html' %}{% load music_privacy %}{% block content %}<div class="detail-page"><h1>System management</h1>
+<section class="detail-panel"><h2>Worker capacity</h2>
+<div class="detail-metrics">
+<div class="detail-stat"><span>Configured</span><strong>{{ target }}</strong></div>
+<div class="detail-stat"><span>Working</span><strong>{{ workers.working }}</strong></div>
+<div class="detail-stat"><span>Idle</span><strong>{{ workers.idle }}</strong></div>
+<div class="detail-stat"><span>Overdue heartbeats</span><strong{% if workers.stale %} class="text-warning"{% endif %}>{{ workers.stale }}</strong></div>
+</div>
+<p>As of page load. Workers finish active jobs before retiring. <a href="{% url 'settings' %}">Adjust worker count, free space and statistics timing</a>.</p></section>
+<section class="detail-panel">
+<h2>Publication conversions</h2>
+<p>Configured limit · {% if build_limit %}{{ build_limit }} simultaneous build{{ build_limit|pluralize }}{% else %}Available workers{% endif %}.
+<a href="{% url 'settings' %}#setting-MAX_CONCURRENT_CONVERSIONS">Adjust conversion limit</a></p>
+{% if estimates_stale or estimates.data.builds == None %}
+<p class="alert alert-warning">No recent supervisor sample. Check worker heartbeats before starting more work.</p>
+{% else %}
+<p class="detail-help">Sampled {{ estimates.refreshed_at }}. Refresh this page for the latest sample.</p>
+<div class="detail-metrics">
+<div class="detail-stat"><span>Building or verifying</span><strong>{{ estimates.data.builds }}</strong></div>
+<div class="detail-stat"><span>Waiting for admission</span><strong>{{ estimates.data.build_queue }}</strong></div>
+<div class="detail-stat"><span>Scratch reserved</span><strong>{{ estimates.data.scratch|filesizeformat }}</strong></div>
+</div>
+{% if estimates.data.mirror_pending %}<p class="alert alert-warning">Storage estimates are catching up. Browser backup imports may temporarily count space that workers have released. The supervisor will retry automatically.</p>{% endif %}
+{% if estimates.data.build_queue %}<p class="alert alert-warning">Publication builds are waiting. <a href="{% url 'dashboard' %}">See worker activity</a> for the reason.</p>{% endif %}
+{% if build_limit and estimates.data.builds > build_limit %}<p>Existing builds will finish before the lower limit takes effect.</p>{% endif %}
+{% endif %}
+<p>One slot covers a single publication track build and its audio checks. Tag-only edits, album analysis and other worker tasks can run separately.</p>
+</section>
+<section class="detail-panel">
+<h2>PostgreSQL connections</h2>
+{% if not estimates_stale %}{% include 'native/pool_status.html' with label='Supervisor' pool=estimates.data.pool only %}{% endif %}
+{% include 'native/pool_status.html' with label='Web' pool=web_pool only %}
+<p class="detail-help">Each process has its own pool. Queued requests and errors accumulate since process startup. Dedicated advisory lock sessions, backup tools and other clients use additional connections. These figures do not measure the server’s total capacity.</p>
+</section>
+<section class="detail-panel"><h2>Storage</h2>
+<p>Scratch budget · {% if scratch_limit %}{{ scratch_limit|filesizeformat }}{% else %}Free-space checks only{% endif %}.
+<a href="{% url 'settings' %}#setting-MAX_SCRATCH_MIB">Adjust scratch budget</a></p>
+{% if not estimates_stale %}<p>Supervisor estimates · Media {{ estimates.data.media|filesizeformat }} · Scratch {{ estimates.data.scratch|filesizeformat }} · Backup {{ estimates.data.backup|filesizeformat }}.</p>
+{% if scratch_limit and estimates.data.scratch >= scratch_limit %}<p class="alert alert-warning">Scratch budget reached. Active work can finish before new scratch reservations are admitted.</p>{% endif %}{% endif %}
+{% if upload_budget %}<p>Browser backup import · {{ upload_budget.remaining|filesizeformat }} estimated writes remaining.</p>{% else %}<p>No active browser backup reservation.</p>{% endif %}
+<p>{% if combined %}Combined free-space checks enabled.{% else %}Separate budgets. Enable COMBINE_STORAGE_ESTIMATES if these locations share free space.{% endif %} Estimates are advisory. Exports reserve a rolling write window. Browser imports reserve remaining spool and archive writes in backup storage; already written upload bytes consume actual free space.</p>
+<p>Advisory reserve per location is {{ reserve|filesizeformat }}. Large conversions can require additional free space.</p><p>Role paths can share a volume, so these capacity values are not additive.</p><div class="table-responsive"><table class="table"><thead><tr><th>Role</th><th>Directory</th><th>Free / total</th></tr></thead><tbody>{% for d in disks %}<tr><td>{{ d.role }}</td><td>{{ d.path }}</td><td>{% if d.error %}{{ d.error|safe_diagnostic }}{% else %}{{ d.free|filesizeformat }} / {{ d.total|filesizeformat }}{% if d.low %} <strong class="text-warning">At or below reserve</strong>{% endif %}{% endif %}</td></tr>{% endfor %}</tbody></table></div>
+</section><section class="detail-panel"><h2>Scheduled permanent reconciliation</h2><p><a href="{% url 'permanent' %}">Unresolved permanent files</a> · <a href="{% url 'permanent' %}?view=missing">Missing files</a> · <a href="{% url 'permanent' %}?view=history">Change history</a></p>
+{% if scan %}<p>{{ scan.state }} · {{ scan.details.role }} · {{ scan.details.phase }} · Updated {{ scan.updated_at }}</p>
+<p>{{ scan.details.examined }} observations · {{ scan.details.changed }} changed{% if scan.details.elapsed != None %} · {{ scan.details.elapsed }} seconds elapsed · {{ scan.details.per_second }} observations/s{% endif %}</p>
+{% if scan.details.phases %}<div class="table-responsive"><table class="table"><thead><tr><th>Location and phase</th><th>Checks</th><th>Changes</th><th>Active seconds</th></tr></thead>
+<tbody>{% for label,phase in scan.details.phases.items %}<tr><th scope="row">{{ label }}</th><td>{{ phase.checks }}</td><td>{{ phase.changes }}</td><td>{{ phase.seconds|floatformat:2 }}</td></tr>{% endfor %}</tbody></table></div>
+<p>Inventory and known-path checks can visit the same file twice. Active time includes waits for workers. Elapsed time also includes breaks between batches.</p>{% endif %}
+{% else %}<p>No scheduled scan recorded yet.</p>{% endif %}
+</section><section class="detail-panel"><h2>Library statistics</h2>
+{% if health %}<p>{{ health.data.state }}{% if health.data.phase %} · {{ health.data.phase }}{% endif %} · {{ health.data.completed }} of {{ health.data.total }} counts complete · Updated {{ health.refreshed_at }}</p>{% endif %}
+{% if stats_time %}<p>Snapshot age {{ stats_time|timesince }}{% if snapshot_due %} · <strong class="text-warning">Refresh due</strong>{% endif %}</p>{% endif %}
+{% if stats.timings %}
+<details><summary>Last snapshot · {{ stats.count_seconds }} seconds counting</summary>
+<p>Unchanged counts are reused after checking for database changes and cache expiry. Timings include these checks and exclude the waits between them. Longer queries get a matching pause of up to 60 seconds before the next count. The longer worker delay still applies when busy.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Count</th><th>Seconds</th></tr></thead>
+<tbody>{% for timing in stats.timings %}<tr><td>{{ timing.phase }}{% if timing.reused %} · unchanged, reused{% endif %}</td><td>{{ timing.seconds }}</td></tr>{% endfor %}</tbody>
+</table></div></details>
+{% endif %}
+{% if collection_error %}<p>Last recorded collection error · {{ collection_error.refreshed_at }} · {{ collection_error.data.phase|safe_diagnostic }} · {{ collection_error.data.error|safe_diagnostic }}. See application logs for details.</p>{% endif %}<p><a href="{% url 'statistics' %}">Open descriptive library statistics</a>. Counts are gathered by the paced collector.</p></section><section class="detail-panel" id="provider-health"><h2>Provider pacing and cache</h2>
+<p>Latest live responses. Slots count requests admitted since usage tracking began, including failed attempts. Cached lookups do not update these times. A missing result can be a valid response.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Provider</th><th>Latest outcome</th><th>Last success</th><th>Last issue</th><th>Next request</th></tr></thead>
+<tbody>{% for p in providers %}<tr><th scope="row" class="text-nowrap">{{ p.name }}<div class="small fw-normal">{{ p.requests }} request slots</div></th>
+<td>{{ p.status }}{% if p.code %} · HTTP {{ p.code }}{% endif %}{% if p.endpoint %} · {{ p.endpoint }}{% endif %}</td>
+<td>{{ p.success|default:'—' }}</td><td>{{ p.error|default:'—' }}</td>
+<td>{% if p.wait_until %}{% if p.cooldown %}Provider delay{% else %}Pacing{% endif %} · {{ p.wait_until }}{% else %}No recorded delay{% endif %}</td></tr>{% endfor %}</tbody></table></div>
+{% for p in providers %}{% if p.endpoints %}
+<h3 class="h6">MusicBrainz connection history</h3>
+<p>Both servers share a request limit. Only a connection failure or eligible server error can trigger the backup. A provider delay applies to both servers.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Server role</th><th>Latest outcome</th><th>Last response check</th><th>Last success</th><th>Last issue</th></tr></thead>
+<tbody>{% for endpoint in p.endpoints %}<tr><th scope="row">{{ endpoint.role|capfirst }}</th>
+<td>{{ endpoint.status }}{% if endpoint.code %} · HTTP {{ endpoint.code }}{% endif %}</td>
+<td>{{ endpoint.checked|default:"—" }}</td><td>{{ endpoint.success|default:"—" }}</td>
+<td>{% if endpoint.error %}{{ endpoint.issue }}{% if endpoint.issue_code %} · HTTP {{ endpoint.issue_code }}{% endif %} · {{ endpoint.error }}{% else %}—{% endif %}</td>
+</tr>{% endfor %}</tbody></table></div>
+{% if p.failover %}<p>Last successful backup response · {{ p.failover }}</p>{% endif %}
+<p class="detail-help">History follows the server role. Changing a server address does not erase earlier outcomes.</p>
+{% endif %}{% endfor %}
+<p><a href="{% url 'statistics' %}?tab=providers">View provider cache statistics</a></p></section><section class="detail-panel" id="cover-installs"><h2>Folder cover installations</h2>
+<p>Active installs normally disappear when finished. If an entry remains after workers drain, review it before changing the album folder.</p>
+{% for entry in cover_installs %}<p class="text-break"><a href="{% url 'artwork-review' entry.details.edition %}">Review {{ entry.details.relative }}</a> · {{ entry.state }} · {{ entry.updated_at }}</p>
+{% empty %}<p>No outstanding folder cover installations.</p>{% endfor %}
+{% include 'native/pager.html' with page=cover_installs %}</section>
+<section class="detail-panel"><h2>Pending and conflicting file operations</h2><div class="table-responsive"><table class="table"><thead><tr><th>Job</th><th>Destination</th><th>Status / recovery</th></tr></thead><tbody>{% for o in page %}<tr><td><a href="{% url 'job' o.job_id %}">{{ o.job_id }}</a></td><td class="text-break">{{ o.destination }}{% if o.details.relocation_approved %}<p>Previous: {{ o.details.old_directory }}</p>{% endif %}</td><td>{% include 'native/status_badge.html' with state=o.state only %}<details><summary>Cancel intent</summary><p>Pause and drain first. If a new file is already installed, or a destination conflict has been resolved, retry its job instead. Cancellation releases only an unused or safely rolled-back intent. Previous known bytes can be restored only to a vacant original path. Unknown files and staged audio are preserved.</p><form data-confirm method="post" action="{% url 'cancel-operation' o.pk %}">{% csrf_token %}<button>Cancel file intent</button></form></details></td></tr>{% empty %}<tr><td colspan="3">None.</td></tr>{% endfor %}</tbody></table></div>{% include 'native/pager.html' %}</section><section class="detail-panel" id="recovery-cleanup"><h2>Recovery cleanup</h2><p>Pause and drain processing before confirming. Select items on one page, review the exact list, and confirm once. Each item is checked before release; unsafe or changed files are retained.</p><p>New metadata, upgrade and cover work files are kept outside Jellyfin in <code>{{ private_workspace }}</code>. Historical recovery copies keep their recorded paths.</p></section>
+{% include 'native/recovery_cleanup_group.html' with rows=holds kind='hold' heading='Resolved review holds' explanation='Held audio is released only after a verified permanent successor is found.' %}
+{% include 'native/recovery_cleanup_group.html' with rows=archives kind='archive' heading='Managed recovery copies' explanation='Previous versions are released only after the current non-downgrading successor is verified.' %}
+{% include 'native/recovery_cleanup_group.html' with rows=stages kind='stage' heading='Abandoned publication staging' explanation='Only journaled contents matching recorded hashes can be released. Unknown or changed files are preserved.' %}
+{% include 'native/recovery_cleanup_group.html' with rows=metadata_stages kind='metadata' heading='Metadata staging' explanation='Verified redundant stages or abandoned byte-identical original copies with a separate verified original may be released. Partial or unknown stages remain protected.' %}
+<section class="detail-panel" id="cleanup-batches"><h2>Cleanup batches</h2>
+<p>Results are saved as each item is checked. <a href="{% url 'system' %}#cleanup-batches">Refresh status</a>.</p>
+{% for batch in cleanup_batches %}<details {% if batch.state == 'queued' or batch.state == 'running' %}open{% endif %}><summary>{{ batch.details.label }} · {{ batch.state }} · {{ batch.details.results|length }} / {{ batch.details.items|length }} checked · {{ batch.created_at }}</summary>
+{% if batch.details.error %}<p class="text-warning">{{ batch.details.error|safe_diagnostic }}</p>{% endif %}
+{% if batch.state == 'interrupted' %}<p>Interrupted. Review the remaining files and select them again if needed.</p>{% endif %}
+<ul>{% for result in batch.details.results %}<li class="text-break"><strong>{{ result.status|capfirst }}</strong> — {{ result.path }} · {{ result.message|safe_diagnostic }}</li>{% empty %}<li>No items checked yet.</li>{% endfor %}</ul></details>{% empty %}<p>No cleanup batches yet.</p>{% endfor %}
+{% include 'native/pager.html' with page=cleanup_batches %}
+</section>
+<section class="detail-panel"><h2>Recent application log</h2><p>Recent supervisor and worker events. Exception types are shown without raw arguments or tracebacks. Historical processing events remain in PostgreSQL.</p><pre class="text-wrap text-break">{{ log_lines|default:"No application log yet." }}</pre></section></div>{% endblock %}

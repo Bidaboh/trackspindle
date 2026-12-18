@@ -1,0 +1,30 @@
+{% load static %}<!doctype html>
+<html lang="en" data-bs-theme="light" data-layout="standard">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TrackSpindle</title><link rel="icon" type="image/svg+xml" href="{% static 'brand/trackspindle.svg' %}"><script src="{% static 'appearance.js' %}"></script><link rel="stylesheet" href="{% static 'vendor/bootstrap/bootstrap.min.css' %}"><link rel="stylesheet" href="{% static 'app.css' %}?v=trackspindle-1">
+<script defer src="{% static 'vendor/alpinejs/cdn.min.js' %}"></script><script defer src="{% static 'vendor/htmx.org/htmx.min.js' %}"></script><script defer src="{% static 'audio-preferences.js' %}"></script><script defer src="{% static 'worker-motion.js' %}?v=2"></script><script defer src="{% static 'confirmations.js' %}"></script><script defer src="{% static 'player.js' %}"></script><script defer src="{% static 'live-status.js' %}"></script></head>
+<body><a class="skip-link" href="#main-content">Skip to content</a><header><a class="brand" href="/"><img width="42" height="42" src="{% static 'brand/trackspindle-light.svg' %}" alt=""> <span>TrackSpindle</span></a><div class="actions">
+<div id="appearance-options" class="appearance-options" hidden>
+<label>Appearance <select id="appearance-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+<label>Layout <select id="layout-select" aria-label="Layout"><option value="standard">Standard</option><option value="compact">Compact Operations</option><option value="library">Library</option></select></label>
+</div>
+{% if user.is_authenticated %}<form action="{% url 'logout' %}" method="post">{% csrf_token %}<button>Sign out</button></form>{% endif %}</div></header>
+<div class="shell">{% if user.is_authenticated %}<nav class="main-navigation" aria-label="Main navigation">
+<a href="{% url 'dashboard' %}" {% if section == 'dashboard' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">◉</span>Dashboard</a>
+<a href="{% url 'queue' %}" {% if section == 'queue' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">≡</span>Queue</a>
+{% if user.is_staff %}<a href="{% url 'metadata-requests' %}" {% if section == 'metadata_requests' %}aria-current="page"{% endif %}>Metadata requests</a>{% endif %}
+<a href="{% url 'catalog' %}" {% if section == 'catalog' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">♫</span>Audio catalog</a>
+<a href="{% url 'artists' %}" {% if section == 'artists' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">♬</span>Artists</a>
+<a href="{% url 'albums' %}" {% if section == 'albums' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▣</span>Albums</a>
+<a href="{% url 'duplicates' %}" {% if section == 'duplicates' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">⧉</span>Duplicates</a>
+<a href="{% url 'profiles' %}" {% if section == 'publication' %}aria-current="page"{% endif %}>Publication profiles</a>
+<a href="{% url 'statistics' %}" {% if section == "statistics" %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▥</span>Statistics</a>
+<a href="{% url 'reviews' %}" {% if section == 'reviews' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">✓</span>Reviews</a>
+{% if user.is_staff %}<a href="{% url 'database' %}" {% if section == 'database' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▤</span>Database</a>
+<a href="{% url 'system' %}" {% if section == 'system' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">⚙</span>System</a>{% endif %}
+<a href="{% url 'settings' %}" {% if section == 'settings' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">⚙</span>Settings</a>
+<a href="{% url 'about' %}" {% if section == 'about' %}aria-current="page"{% endif %}>About</a>
+<a href="{% url 'accounts' %}" {% if section == 'accounts' %}aria-current="page"{% endif %}>Accounts</a></nav>{% endif %}
+<main id="main-content" tabindex="-1">{% block content %}{% endblock %}</main></div>{% if user.is_authenticated %}<aside class="player-dock" id="player-dock" hidden aria-label="Audio preview"><div><strong id="player-title"></strong><p id="player-status" role="status" class="small mb-0"></p></div><audio controls preload="none" id="shared-player"></audio><button type="button" id="player-compatible">Compatible preview</button><button type="button" id="player-close">Close</button></aside>{% endif %}</body></html>
+
+

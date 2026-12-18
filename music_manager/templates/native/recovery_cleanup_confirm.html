@@ -1,0 +1,13 @@
+{% extends 'base.html' %}{% load music_privacy %}{% block content %}
+<div class="detail-page"><p><a href="{% url 'system' %}#recovery-cleanup">Back to System</a></p>
+<h1>Confirm recovery cleanup</h1>
+{% if error %}<div class="alert alert-warning">{{ error }}</div>{% else %}
+<section class="detail-panel"><h2>{{ label }} · {{ items|length }} selected</h2>
+<p>This removes only redundant manager-recorded recovery files. Each file and its required original or successor are checked when processing the batch. Unsafe or changed files are retained and reported. Raw files and current library files are not removed.</p>
+<p>Processing must be paused and drained; resolve any pending or conflicting file operations first. The batch runs in the background and processing remains paused.</p>
+<ul>{% for item in items %}<li class="text-break">{{ item.path }}</li>{% endfor %}</ul>
+<form method="post" action="{% url 'system-bulk-cleanup' %}">{% csrf_token %}
+<input type="hidden" name="selection" value="{{ selection }}">
+<button class="btn btn-danger">Release {{ items|length }} selected recovery item{{ items|length|pluralize }}</button>
+<a class="btn btn-outline-secondary" href="{% url 'system' %}#recovery-cleanup">Cancel</a></form>
+</section>{% endif %}</div>{% endblock %}

@@ -1,0 +1,63 @@
+<section class="detail-panel" aria-labelledby="local-measurements">
+  <h2 id="local-measurements">Local audio measurements</h2>
+  <p>{{ report.status|capfirst }} · {% if report.mode == 'full' %}Full analysis{% elif report.mode == 'gain_loudness' %}Gain and loudness{% else %}New analysis disabled{% endif %}</p>
+  <p class="detail-help">These results belong to this audio version. Opening this page does not start analysis.
+    {% if not report.enabled %}The output policy excludes automatic measurement tags.{% endif %}
+  </p>
+  {% if report.unavailable %}
+    <details><summary>Unavailable or unreliable measurements</summary><ul>
+      {% for field in report.unavailable %}
+        <li>{% if field == 'bpm' %}Tempo{% elif field == 'initialkey' %}Musical key{% elif field == 'replaygain_track_gain' %}Track gain{% elif field == 'replaygain_track_peak' %}Track sample peak{% elif field == 'true_peak' %}True peak{% else %}Integrated loudness{% endif %}</li>
+      {% endfor %}
+    </ul></details>
+  {% endif %}
+  {% with evidence=report.spectral dynamics=report.dynamics %}
+  {% if evidence or dynamics %}
+  <div class="detail-metrics">
+    {% if evidence %}
+      <div class="detail-stat"><span>Tempo</span><strong>{% if report.bpm %}{{ report.bpm }} BPM{% else %}Withheld{% endif %}</strong></div>
+      <div class="detail-stat"><span>Musical key</span><strong>{{ report.key|default:"Withheld" }}</strong></div>
+    {% endif %}
+    {% if dynamics.lra_lu != None %}<div class="detail-stat"><span>Loudness range</span><strong>{{ dynamics.lra_lu|floatformat:1 }} LU</strong></div>{% endif %}
+    {% if dynamics.plr_db != None %}<div class="detail-stat"><span>Peak to loudness</span><strong>{{ dynamics.plr_db|floatformat:1 }} dB</strong></div>{% endif %}
+  </div>
+  {% endif %}
+  {% if dynamics %}
+    <h3 class="h6 mt-3">Whole-track dynamics</h3>
+    {% if dynamics.lra_lu != None %}
+      <p>Gated short-term loudness ranged from {{ dynamics.low_lufs|floatformat:1 }} to {{ dynamics.high_lufs|floatformat:1 }} LUFS in the EBU R128 summary.</p>
+    {% elif dynamics.cached_only %}
+      <p>The saved gain measurement has no loudness range. TrackSpindle reused it without decoding the track again.</p>
+    {% else %}
+      <p>Loudness range needs at least 30 seconds of audio and a usable R128 summary.</p>
+    {% endif %}
+    {% if dynamics.plr_db != None %}<p>Peak-to-loudness ratio compares the highest true peak with integrated loudness. Neither measure is written as a DR rating.</p>{% endif %}
+  {% endif %}
+  {% if evidence %}
+    <h3 class="h6 mt-3">How the estimates were chosen</h3>
+    {% if evidence.required %}
+      <p>{{ evidence.active }} of {{ evidence.windows }} twenty-second sections had enough audio. Each estimate needs at least {{ evidence.required }} supporting sections.</p>
+      {% if evidence.sampling == 'distributed' %}<p>Sampled the beginning, middle and end of {{ evidence.duration_s }} s of audio ({{ evidence.duration_source }}). At least two of these regions must agree. Unsampled passages can differ.</p>
+      {% elif evidence.sampling == 'opening' %}<p>Duration unavailable. Only the opening two minutes could be sampled.</p>
+      {% elif evidence.sampling == 'continuous' %}<p>Sections were selected from up to 120 seconds of audio.</p>
+      {% else %}<p>Earlier analysis covered the opening two minutes only.</p>{% endif %}
+      <p><strong>Tempo</strong> · {{ evidence.tempo_votes }} supporting sections. {{ evidence.tempo_reason }}</p>
+      <p><strong>Key</strong> · {{ evidence.key_votes }} supporting sections. {{ evidence.key_reason }}</p>
+      <p><strong>Beat grouping</strong> · {% if evidence.accent_beats %}Accents repeated every {{ evidence.accent_beats }} beats in {{ evidence.accent_votes }} sections.{% else %}No consistent grouping was established.{% endif %} Accents alone cannot establish a time signature.</p>
+      <details><summary>Section evidence</summary>
+        <div class="table-responsive"><table class="table">
+          <thead><tr><th scope="col">Start</th><th scope="col">Pulse candidates</th><th scope="col">Tempo evidence</th><th scope="col">Key evidence</th><th scope="col">Accent interval</th></tr></thead>
+          <tbody>{% for row in sections %}<tr>
+            <th scope="row" class="text-nowrap">{{ row.start_s|floatformat:"-1" }} s</th>
+            <td class="text-nowrap">{% if row.candidate %}{{ row.candidate|floatformat:1 }}{% if row.rival %} / {{ row.rival|floatformat:1 }}{% endif %} BPM{% else %}—{% endif %}</td>
+            <td>{{ row.tempo_status }}{% if row.pulse_strength != None %}<div class="small">Correlation {{ row.pulse_strength|floatformat:2 }}</div>{% endif %}</td>
+            <td>{{ row.key|default:row.key_status }}{% if row.key_score != None %}<div class="small">Score {{ row.key_score|floatformat:2 }} · lead {{ row.key_margin|floatformat:2 }}</div>{% endif %}</td>
+            <td class="text-nowrap">{% if row.grouping %}{{ row.grouping }} beats{% else %}—{% endif %}</td>
+          </tr>{% endfor %}</tbody>
+        </table></div>
+        <p class="detail-help">Higher correlation means a stronger repeating pulse. Key scores compare pitch patterns with major and minor keys. A vote needs a score of at least 0.70 and a lead of 0.10 over the next key. Scores are rounded and do not represent probabilities.</p>
+      </details>
+    {% else %}<p>Tempo and key estimates require at least 40 seconds of audio.</p>{% endif %}
+  {% endif %}
+  {% endwith %}
+</section>

@@ -1,0 +1,19 @@
+{% if check.total %}
+<details class="small">
+  <summary>Last source check · {{ check.compatible }} of {{ check.total }} compatible</summary>
+  <ul>
+    {% for group in check.groups %}
+    <li>{% if group.blocked %}<strong>Incompatible · </strong>{% endif %}
+      {{ group.count }} track{{ group.count|pluralize }} · {{ group.source }} — {{ group.reason }}
+      {% if group.track_ids and edition_id %}
+      <br><a href="{% url 'publication-sources' edition_id %}?profile={{ profile|urlencode }}&amp;group={{ group.group_id }}{% if job_id %}&amp;job={{ job_id }}{% endif %}">View {{ group.count }} affected track{{ group.count|pluralize }}</a>
+      {% else %}
+      <br>{% if group.count > 1 %}First example · {% endif %}{{ group.first }}
+      {% if group.blocked and edition_id %} · Earlier check without track links. <a href="{% url 'publication-sources' edition_id %}?show={{ profile|urlencode }}">Check current incompatibilities</a>{% endif %}
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  <p>These are source requirements. A metadata refresh reuses existing audio.</p>
+</details>
+{% endif %}

@@ -1,0 +1,34 @@
+<section class="detail-panel" id="postgres-storage">
+  <h2>PostgreSQL storage</h2>
+  <p>Current database including indexes · <strong>{% if database_bytes %}{{ database_bytes|filesizeformat }}{% else %}Size unavailable{% endif %}</strong></p>
+  <p class="small text-body-secondary">Backup directory free space is measured separately. Check free space on the PostgreSQL host before restoring. New backups include the database size when available.</p>
+  <h3 class="h5" id="temporary-databases">Temporary restore databases</h3>
+  {% if scratch.unavailable %}
+    <p>PostgreSQL inspection was unavailable. Check the database service and operation history before retrying.</p>
+  {% elif scratch.rows %}
+    <p>These names match the format used for isolated upgrades. A name match or zero connections alone cannot establish that a database is abandoned.</p>
+    <div class="table-responsive"><table class="table align-middle">
+      <thead><tr><th>Database</th><th>Restore record</th><th>Connections</th><th>Assessment</th></tr></thead>
+      <tbody>{% for row in scratch.rows %}
+        <tr><td><code class="text-break">{{ row.name }}</code><br>OID {{ row.oid }} · {% if row.owned %}Application owner{% else %}Different owner{% endif %}</td>
+          <td>{% if row.event %}#{{ row.event.pk }} · {{ row.event.state }}<br>{{ row.event.updated_at }}
+            {% if row.event.details.temporary_oid %}<br>Recorded OID {{ row.event.details.temporary_oid }}{% endif %}
+            {% if row.event.details.id %}<br>Archive <code class="text-break">{{ row.event.details.id }}</code>{% endif %}
+            {% else %}No matching record{% endif %}</td>
+          <td>{{ row.sessions }}</td><td>{{ row.status }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    <h4 class="h6">After an interrupted upgrade</h4>
+    <ol>
+      <li>Keep processing paused. Check the last completed restore, its safety backup and operation history. A lost browser connection can leave a restore running.</li>
+      <li>Match the full database name, owner, OID and archive to the failed attempt. Check PostgreSQL logs and active sessions. Leave active or uncertain databases untouched.</li>
+      <li>Preserve the signed backup pair and any temporary files. Ask the database administrator to review confirmed leftovers separately. Never remove the live database or its volume.</li>
+      <li>Recheck available space and start a new restore review only if replacement is still required.</li>
+    </ol>
+  {% else %}
+    <p>No matching temporary databases found{% if scratch.after %} after this page boundary{% endif %}.</p>
+  {% endif %}
+  {% if scratch.after %}<a href="{% url 'database' %}#temporary-databases">First page</a>{% endif %}
+  {% if scratch.next %}<a href="?scratch_after={{ scratch.next }}#temporary-databases">More databases</a>{% endif %}
+  <p class="small text-body-secondary">Read-only snapshot. <a href="{{ request.get_full_path }}#temporary-databases">Refresh measurements</a></p>
+</section>

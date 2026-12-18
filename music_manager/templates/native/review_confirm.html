@@ -1,0 +1,10 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page"><h1>{% if action == 'retry' %}Retry analysis{% else %}Dismiss reviews{% endif %}</h1>
+<p>{{ rows|length }} selected. {% if action == 'retry' %}These files will return to the queue for fresh analysis under current settings. Normal processing may retain eligible audio and publish complete albums.{% else %}These reviews will close and their jobs will be blocked. Files and history remain intact. This grants no cleanup permission.{% endif %}</p>
+<p>Every source will be checked before applying the decisions together. No candidate is approved by this action.</p>
+<section class="detail-panel"><ul>{% for row in rows %}<li>{{ row.job.location.role }} · {{ row.job.location.relative_path }} — {{ row.reason }}</li>{% endfor %}</ul>
+<form method="post" action="{% url 'review-bulk' %}">{% csrf_token %}
+<input type="hidden" name="selection" value="{{ selection }}">
+{% if action == 'dismiss' %}<label>Reason for all selected reviews <input name="reason" maxlength="1000"></label>{% endif %}
+<button>Confirm {{ action }} for {{ rows|length }}</button> <a href="{% url 'reviews' %}">Cancel</a></form></section>
+</div>{% endblock %}

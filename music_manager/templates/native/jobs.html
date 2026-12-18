@@ -1,0 +1,23 @@
+{% extends 'base.html' %}{% load static %}{% block content %}<script defer src="{% static 'queue-waits.js' %}"></script><div class="detail-page processing-queue"><h1>Processing queue</h1>
+{% if notice %}<p role="status" class="alert alert-success">{{ notice }}</p>{% endif %}
+<details class="context-help"><summary>How this works</summary><p class="detail-help">Progress reflects saved checkpoints. Blocked jobs need a configuration change or existing-version resolution. Review jobs need a decision. Finished shows the last completed processing attempt (or recorded cancellation/supersession). The default lists jobs without a finish time first, then the most recently finished; choose creation order or priority if needed.</p></details>
+<details class="detail-help"><summary>How workers choose the next job</summary>
+<p>Workers normally take higher priorities first. Every eighth pickup gives the oldest eligible job a turn if its availability time was at least 15 minutes ago. Pauses, initial adoption, retry delays and maintenance restrictions still apply. Sorting this table only changes the display.</p></details>
+<form method="get">{% if bulk %}<input type="hidden" name="bulk" value="1">{% endif %}<label>Search <input name="q" value="{{ query }}" placeholder="Path, album, job UUID"></label> <label>Sort <select name="sort"><option value="finished" {% if sort == 'finished' %}selected{% endif %}>Latest finished (unfinished first)</option><option value="recent" {% if sort == 'recent' %}selected{% endif %}>Newest created</option><option value="priority" {% if sort == 'priority' %}selected{% endif %}>Queue priority</option></select></label> <label>State <select name="state"><option value="">All</option>{% for value in states %}<option {% if state == value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label> <label>Job type <select name="kind"><option value="">All</option><option value="raw" {% if kind == 'raw' %}selected{% endif %}>Raw processing</option><option value="adopt" {% if kind == 'adopt' %}selected{% endif %}>Library adoption</option><option value="metadata_update" {% if kind == 'metadata_update' %}selected{% endif %}>Permanent metadata update</option><option value="enrich" {% if kind == 'enrich' %}selected{% endif %}>Catalog metadata enrichment</option><option value="enrich_artist" {% if kind == 'enrich_artist' %}selected{% endif %}>Artist enrichment</option><option value="publish" {% if kind == 'publish' %}selected{% endif %}>Publication</option></select></label> <button>Filter</button></form>
+{% include 'native/worker_motion_control.html' %}
+{% if request.user.is_staff %}<p><a class="btn btn-outline-primary" href="{{ bulk_url }}">{% if bulk %}Exit bulk retry{% else %}Bulk retry…{% endif %}</a></p>{% endif %}
+<p data-live-status role="status" class="detail-help">{% if bulk %}Live updates paused for selection{% else %}Live updates connecting…{% endif %}</p><div class="detail-panel" id="job-list" {% if not bulk %}data-live="queue"{% endif %}>
+{% if bulk %}
+<form method="post" action="{% url 'queue-bulk-retry' %}" x-data="{chosen:[], total:{{ retryable_count }}}">
+{% csrf_token %}
+<input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="state" value="{{ state }}"><input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="sort" value="{{ sort }}">
+<div class="review-bulk">
+<label><input type="checkbox" :disabled="!total" :checked="total>0 && chosen.length===total" x-effect="$el.indeterminate=chosen.length>0 && chosen.length<total" @change="chosen=$event.target.checked ? Array.from($el.form.querySelectorAll('[name=job]'), item=>item.value) : []"> Select retryable jobs on this page</label>
+<span aria-live="polite" x-text="chosen.length+' selected'"></span>
+<button class="btn btn-primary" :disabled="!chosen.length">Retry selected…</button>
+</div>
+<p class="detail-help">Failed, blocked and cancelled current jobs may be retried. Resolve any blocking cause first. Selection is limited to this page; live refresh is paused while selecting. Review the list before confirming.</p>
+{% endif %}
+<div class="table-responsive"><table class="table queue-table"><thead><tr>{% if bulk %}<th>Select</th>{% endif %}<th>Source</th><th>Kind</th><th>State</th><th>Step</th><th>Progress</th><th>Priority</th><th>Finished ({{ display_zone }})</th></tr></thead><tbody data-live-rows>{% for job in page %}{% include "native/live_job_row.html" %}{% empty %}<tr data-live-key="empty"><td colspan="{% if bulk %}8{% else %}7{% endif %}">No jobs</td></tr>{% endfor %}</tbody></table></div>{% if bulk %}</form>{% endif %}<div data-live-key="pager">{% include 'native/pager.html' with filter_key='state' filter_value=state %}</div></div></div>{% endblock %}
+
+

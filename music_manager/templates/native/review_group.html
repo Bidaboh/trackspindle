@@ -1,0 +1,21 @@
+{% extends 'base.html' %}{% block content %}<div class="detail-page">
+<p class="detail-breadcrumb"><a href="{% url 'reviews' %}">Reviews</a></p>
+<h1>Related edition reviews</h1>
+{% if rows %}{% with album=rows.0.candidates.0.visible_text %}
+<p>{{ album.albumartist }} · {{ album.album }} · {{ album.date }} · {{ album.releasecountry }}</p>{% endwith %}{% endif %}
+<p><a href="https://musicbrainz.org/release/{{ release_id }}" target="_blank" rel="noopener">View this MusicBrainz release</a></p>
+<p>Choose one placement for each file you recognize. Leave uncertain files pending. Approval establishes identity only. Quality checks still apply.</p>
+{% if sweeping %}<p>Review source scan in progress.</p>{% endif %}
+<form method="post" action="{% url 'approve-review-group' release_id %}" x-data="{choices:{}}" @change="if ($event.target.type==='radio') choices[$event.target.name]=$event.target.value">{% csrf_token %}
+{% for row in rows %}<fieldset class="detail-panel">
+<legend class="h5"><a href="{% url 'review' row.review.pk %}">{{ row.review.job.location.relative_path }}</a></legend>
+<p>{{ row.review.reason }}</p>
+{% if not sweeping %}<audio controls preload="none" src="{% url 'review-audio' row.review.pk %}"></audio>{% endif %}
+<label class="d-block mb-3"><input type="radio" name="candidate_{{ row.review.pk }}" value="" checked> Leave pending</label>
+{% for candidate in row.candidates %}<div class="detail-candidate">
+<label><input type="radio" name="candidate_{{ row.review.pk }}" value="{{ candidate.pk }}"> <strong>Disc {{ candidate.evidence.disc }} · Track {{ candidate.evidence.position }}</strong> · {{ candidate.visible_text.artist }} — {{ candidate.visible_text.title }}</label>
+{% include 'native/candidate_evidence.html' with candidate=candidate only %}
+</div>{% endfor %}</fieldset>{% empty %}<p>No pending related cases.</p>{% endfor %}
+{% if user.is_staff and not sweeping and rows %}<p aria-live="polite" x-text="Object.values(choices).filter(Boolean).length+' selected on this page'"></p>
+<button type="reset" @click="choices={}">Clear selection</button> <button type="submit" :disabled="!Object.values(choices).some(Boolean)">Approve selected placements</button>{% endif %}</form>
+{% include 'native/pager.html' %}</div>{% endblock %}

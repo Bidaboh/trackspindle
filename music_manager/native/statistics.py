@@ -1,0 +1,184 @@
+"""Pace exact aggregates and publish only complete library snapshots."""
+from datetime import datetime, timedelta, timezone as utc
+from time import monotonic
+
+from django.db.models import Count, Sum, Min, Q
+from django.db.models.functions import TruncDate
+from django.utils import timezone
+
+from .models import (Artist, AudioAsset, Edition, Job, Location, ProviderCache,
+                     Publication, Review, Statistics, StatisticsDirty, Track)
+
+
+def grouped(query, *keys):
+    return list(query.values(*keys).annotate(count=Count('*')).order_by(*keys))
+
+
+def cache_snapshot():
+    now=timezone.now()
+    fresh=Q(expires_at__gt=now)
+    rows=ProviderCache.objects.values('provider').annotate(count=Count('*'),
+        usable=Count('pk',filter=fresh),next_expiry=Min('expires_at',filter=fresh)).order_by('provider')
+    result=[]
+    for row in rows:
+        row['expired']=row['count']-row['usable']
+        if row['next_expiry']:row['next_expiry']=row['next_expiry'].isoformat()
+        result.append(row)
+    return {'cache':result,'cache_counted_at':now.isoformat()}
+
+
+def assets():
+    genuine=Q(quality__lossless__scan_validated=True,quality__lossless__verified_genuine=True,quality__lossless__verdict='GENUINE')
+    inconclusive=Q(quality__lossless__scan_validated=True,quality__lossless__verdict='INCONCLUSIVE')
+    suspect=Q(quality__lossless__scan_validated=True,quality__lossless__verdict__in=['SUSPICIOUS','TRANSCODED'])
+    not_applicable=Q(quality__lossless__scan_status='NOT_APPLICABLE',quality__lossless__scan_validated=False)
+    totals = AudioAsset.objects.aggregate(count=Count('*'), bytes=Sum('size'),
+        verified=Count('pk',filter=genuine),inconclusive=Count('pk',filter=inconclusive),
+        suspicious=Count('pk',filter=suspect),not_applicable=Count('pk',filter=not_applicable))
+    categories=[{'label':label,'count':totals[key]} for key,label in (
+        ('verified','Verified genuine'),('inconclusive','Validated inconclusive'),('suspicious','Suspicious or transcoded'),
+        ('not_applicable','Scan not applicable'))]
+    categories.append({'label':'Other / unavailable evidence','count':max(0,totals['count']-sum(row['count'] for row in categories))})
+    return {'assets': totals['count'], 'asset_bytes': int(totals['bytes'] or 0),'quality':categories}
+
+
+def jobs_snapshot():
+    now=timezone.now()
+    start=now.astimezone(utc.utc).replace(hour=0,minute=0,second=0,microsecond=0)-timedelta(days=13)
+    counts=Job.objects.filter(finished_at__gte=start,finished_at__lte=now).annotate(
+        day=TruncDate('finished_at',tzinfo=utc.utc)).values('day').annotate(count=Count('pk')).order_by('day')
+    values={row['day'].isoformat():row['count'] for row in counts}
+    return {'jobs':grouped(Job.objects,'state'),'finish_days':[
+        {'label':(start+timedelta(days=i)).date().isoformat(),'count':values.get((start+timedelta(days=i)).date().isoformat(),0)}
+        for i in range(14)],'finish_counted_at':now.isoformat()}
+
+
+
+# One aggregate per turn. Capture the most volatile counts last.
+STEPS = (
+    lambda: {'artists': Artist.objects.filter(merged_into__isnull=True).count()},
+    lambda: {'editions': Edition.objects.count()},
+    lambda: {'tracks': Track.objects.count()},
+    assets,
+    lambda: {'locations': grouped(Location.objects.filter(present=True), 'role')},
+    lambda: {'publications': grouped(Publication.objects, 'state', 'profile_id')},
+    lambda: {'reviews': grouped(Review.objects, 'state')},
+    cache_snapshot,
+    jobs_snapshot,
+)
+
+
+LABELS = ('Artists', 'Editions', 'Tracks', 'Audio assets', 'Locations', 'Publications',
+          'Reviews', 'Provider cache', 'Jobs')
+
+
+SOURCES = (Artist, Edition, Track, AudioAsset, Location, Publication, Review, ProviderCache, Job)
+
+
+def reusable_cache(data, now):
+    # Time alone can change the answer. Also recount after a clock rollback.
+    return (now >= datetime.fromisoformat(data['cache_counted_at']) and
+            all(not row['next_expiry'] or now < datetime.fromisoformat(row['next_expiry'])
+                for row in data['cache']))
+
+
+def health(state, index=0, **extra):
+    Statistics.objects.update_or_create(pk='library_health', defaults={'data': {
+        'state': state, 'completed': index, 'total': len(STEPS), **extra}})
+
+
+class Collector:
+    """Partial results belong only to the supervisor and can be discarded safely."""
+
+    def __init__(self):
+        self.completed = None
+        # Never trust persisted counts for reuse after a restart or restore.
+        self.previous = {}
+        self.loaded = False
+        self.started = None
+        self.reset()
+
+    def reset(self):
+        self.index = 0
+        self.data = {}
+        self.next_step = 0
+        self.busy_since = None
+
+    def due(self, config):
+        """Check timers before querying the database for maintenance conflicts."""
+        now = monotonic()
+        if now < self.next_step:
+            return False
+        if self.busy_since is not None and now - self.busy_since < config['STATISTICS_BUSY_DELAY_SECONDS']:
+            return False
+        if not self.loaded or self.index or not self.completed:
+            return True
+        # A future snapshot after restore or clock adjustment must not stall collection.
+        age = (timezone.now() - self.completed).total_seconds()
+        return age < 0 or age >= config['STATISTICS_REFRESH_SECONDS']
+
+    def collect_step(self):
+        source = SOURCES[self.index]._meta.model_name
+        # Consume *before* counting, in a separate short transaction. A
+        # concurrent change either precedes our count or leaves a new flag.
+        # Evict first so an exception cannot revive a stale value on retry.
+        previous = self.previous.pop(source, None)
+        checked_at = timezone.now()
+        removed, _ = StatisticsDirty.objects.filter(source=source).delete()
+        reused = previous is not None and not removed
+        if reused and SOURCES[self.index] is ProviderCache:
+            reused = reusable_cache(previous, checked_at)
+            if reused:
+                previous = {**previous, 'cache_counted_at': checked_at.isoformat()}
+        if reused and SOURCES[self.index] is Job:
+            reused = bool(previous.get('finish_counted_at') and
+                datetime.fromisoformat(previous['finish_counted_at']).date()==checked_at.date())
+        result = previous if reused else STEPS[self.index]()
+        self.previous[source] = result
+        self.data.update(result)
+        return reused
+
+    def tick(self, config):
+        if not self.loaded:
+            self.completed = Statistics.objects.filter(pk='library').values_list(
+                'refreshed_at', flat=True).first()
+            health('Waiting for next collection')
+            self.loaded = True
+        if not self.due(config):
+            return
+        if self.index == 0:
+            self.started = monotonic()
+            self.data = {'started_at': timezone.now().isoformat(), 'timings': []}
+        try:
+            health('Counting', self.index, phase=LABELS[self.index])
+            before = monotonic()
+            reused = self.collect_step()
+            seconds = monotonic() - before
+            self.data['timings'].append({'phase': LABELS[self.index], 'seconds': round(seconds, 3), 'reused': reused})
+            self.index += 1
+            if self.index < len(STEPS):
+                # Busy libraries still progress, without a series of back-to-back scans.
+                busy = config['STATISTICS_BUSY_DELAY_SECONDS'] and Job.objects.filter(state='running').exists()
+                self.busy_since = monotonic() if busy else None
+                # Give PostgreSQL a quiet interval after expensive scans even
+                # when no audio worker is active. Keep the longer busy delay.
+                self.next_step = monotonic() + min(seconds, 60)
+                health('Next count', self.index, phase=LABELS[self.index])
+                return
+            self.data['count_seconds'] = round(sum(row['seconds'] for row in self.data['timings']), 3)
+            self.data['collection_seconds'] = round(monotonic() - self.started, 1)
+            row, _ = Statistics.objects.update_or_create(pk='library', defaults={'data': self.data})
+            self.completed = row.refreshed_at
+            health('Complete', len(STEPS))
+            self.reset()
+        except Exception as exc:
+            self.previous.clear()
+            failed = self.index
+            self.reset()
+            self.next_step = monotonic() + 60
+            # Do not surface SQL, connection details or exception payloads.
+            issue = {'phase': LABELS[failed] if failed < len(STEPS) else 'Saving snapshot',
+                     'error': type(exc).__name__}
+            Statistics.objects.update_or_create(pk='library_last_error', defaults={'data': issue})
+            health('Failed. Retrying in 60 seconds', failed, **issue)
+            raise

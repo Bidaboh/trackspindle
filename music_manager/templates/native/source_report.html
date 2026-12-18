@@ -1,0 +1,101 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="album-detail">
+  <p><a href="{% url 'album' edition.pk %}">{{ edition.title }}</a> · {{ edition.album_artist_credit }}
+    {% if job %} · <a href="{% url 'job' job.pk %}">Processing details</a>{% endif %}</p>
+  {% if recorded %}
+  <h1>Recorded publication issues</h1>
+  <section class="album-panel">
+    <h2>{% if profile %}{{ profile }} · {% endif %}{{ page.paginator.count }} affected track{{ page.paginator.count|pluralize }}</h2>
+    {% if group %}<p>{{ group.source }} — {{ group.reason }}</p>{% endif %}
+    <p>Membership comes from {% if job %}this job{% else %}the last profile check{% endif %}. Titles, positions and audio links reflect the current catalog.
+      <a href="{% url 'publication-sources' edition.pk %}">Check current sources</a></p>
+  </section>
+  {% else %}
+  <h1>Publication source preview</h1>
+  <section class="album-panel">
+    <h2>{{ ready }} of {{ total }} tracks have a usable selection</h2>
+    {% if not total %}<p>No tracklist is available for this edition.</p>
+    {% elif not complete %}<p>Resolve missing or conflicting sources before publishing a complete album. A retained track can still have competing versions.</p>
+    {% elif enabled %}<p>Every track has a source. A profile needs compatible audio for every track.</p>{% endif %}
+    {% if not enabled %}<p>No publication profiles are enabled.</p>{% endif %}
+    <p class="small text-body-secondary">This preview uses catalog evidence only. Profile counts cover selected tracks. Workers recheck files and existing shares during publication.</p>
+    {% if enabled %}
+    <form method="get" class="d-flex align-items-end flex-wrap gap-2 mb-3">
+      <input type="hidden" name="show" value="{{ focus }}">
+      <label>Compare with last published source
+        <select class="form-select" name="compare">
+          <option value="">Current sources only</option>
+          {% for pid in enabled %}<option value="{{ pid }}" {% if compare == pid %}selected{% endif %}>{{ pid }}</option>{% endfor %}
+        </select>
+      </label>
+      <button class="btn btn-outline-primary">Update preview</button>
+    </form>
+    {% if comparison_warning %}<p class="alert alert-warning">{{ comparison_warning }}</p>
+    {% elif compare %}<p>Comparing the original sources used for {{ compare }}. The worker must still confirm the installed files, directory ownership and profile requirements. A metadata refresh cannot change the audio.</p>{% endif %}
+    {% endif %}
+    <nav class="album-filters" aria-label="Filter source decisions">
+      {% for value,label,count in filters %}
+      <a class="btn btn-sm {% if focus == value %}btn-primary{% else %}btn-outline-secondary{% endif %}" {% if focus == value %}aria-current="page"{% endif %}
+         href="?show={{ value|urlencode }}{% if compare %}&amp;compare={{ compare|urlencode }}{% endif %}">{{ label }} · {{ count }}</a>
+      {% endfor %}
+    </nav>
+  </section>
+  {% endif %}
+  <section class="album-panel">
+    <div class="table-responsive">
+    <table class="table align-middle">
+      <thead><tr><th>Disc / track</th><th>Title</th><th>Source decision</th><th>Inspect</th></tr></thead>
+      <tbody>
+      {% for row in page %}
+        <tr>
+        {% if row.track %}
+          <td class="text-nowrap">{{ row.track.disc }} / {{ row.track.position }}</td>
+          <td><a href="{% url 'album' edition.pk %}?track={{ row.track.pk }}#expected-tracks">{{ row.track.title|default:"Untitled track" }}</a></td>
+        {% else %}<td colspan="2" class="text-break">Placement unavailable · {{ row.key }}</td>{% endif %}
+          <td>
+            {% if row.state == 'selected' %}
+              {% with asset=row.location.asset %}
+              <a href="{% url 'file-detail' row.location.pk %}">{{ asset.technical.format_family|default:"Audio"|upper }} · {{ asset.technical.effective_bit_depth }} effective bits · {{ asset.technical.sample_rate }} Hz · {{ asset.technical.channels }} ch</a>
+              <div>{% if asset.quality.lossless.verified_genuine %}Verified genuine{% else %}Accepted inconclusive{% endif %}</div>
+              {% endwith %}
+              <div>{{ row.why }}{% if row.versions > 1 %} {{ row.versions }} eligible versions.{% endif %}</div>
+              {% if row.change %}
+              <div class="mt-2"><strong>{{ compare }} · {% if row.change == 'blocked' %}Replacement blocked{% elif row.change == 'upgrade' %}Audio upgrade candidate{% elif row.change == 'copy' %}Related copy{% else %}Unchanged source{% endif %}</strong>
+                <div>{{ row.change_reason }}</div>
+                {% if row.previous and row.change != 'same' %}
+                <div class="small">Previous source · {{ row.previous.technical.effective_bit_depth|default:"unknown" }} effective bits · {{ row.previous.technical.sample_rate|default:"unknown" }} Hz · {{ row.previous.technical.channels|default:"unknown" }} ch</div>
+                {% endif %}
+              </div>
+              {% endif %}
+              {% if row.plans %}<details><summary>Compatible profile actions</summary>
+              <p class="small">From the selected source, if a new output is needed. Equivalent published audio can be reused.</p>
+              {% for name,action in row.plans %}<div><strong>{{ name }}</strong> — {{ action }}</div>{% endfor %}
+              </details>{% endif %}
+              {% for name,reason in row.blocked.items %}<div><strong>{{ name }}</strong> — {{ reason }}</div>{% empty %}
+                {% if enabled %}Compatible with all enabled profiles{% endif %}
+              {% endfor %}
+            {% else %}
+              <strong>{% if row.state == 'missing' %}Missing eligible source{% elif row.state == 'conflict' %}Competing sources{% else %}Incompatible{% endif %}</strong>
+              <div>{{ row.reason|default:"This earlier check did not record a reason." }}</div>
+            {% endif %}
+          </td>
+          <td>{% if row.track %}
+            {% if row.state == 'conflict' or row.versions > 1 %}<div><a href="{% url 'duplicate' row.track.pk %}">Compare versions</a></div>{% endif %}
+            <a href="{% url 'catalog' %}?track={{ row.track.pk }}">Audio locations</a>
+          {% else %}—{% endif %}</td>
+        </tr>
+      {% empty %}<tr><td colspan="4">No tracks in this group.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% if page.has_other_pages %}
+    <nav aria-label="Affected tracks">
+      {% if page.has_previous %}<a href="?{{ query }}&amp;page={{ page.previous_page_number }}">Previous</a>{% endif %}
+      Page {{ page.number }} of {{ page.paginator.num_pages }}
+      {% if page.has_next %}<a href="?{{ query }}&amp;page={{ page.next_page_number }}">Next</a>{% endif %}
+    </nav>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

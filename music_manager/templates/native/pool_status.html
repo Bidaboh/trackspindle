@@ -1,0 +1,7 @@
+<h3>{{ label }} pool</h3>
+{% if pool %}
+<p>{{ pool.size }} pool connections · {{ pool.available }} idle · limit {{ pool.maximum }} · {{ pool.waiting }} waiting now</p>
+<p class="detail-help">{{ pool.queued }} requests queued since startup · {{ pool.errors }} checkout errors · {{ pool.connect_errors }} connection errors</p>
+{% if pool.waiting %}<p class="alert alert-warning">Requests are waiting for a connection. If this persists, reduce concurrent work and check PostgreSQL capacity before increasing the pool size.</p>{% endif %}
+{% if pool.errors or pool.connect_errors %}<p class="text-warning">Review database and application logs for past connection problems.</p>{% endif %}
+{% else %}<p>Pool counters unavailable.</p>{% endif %}

@@ -1,0 +1,27 @@
+{% if error %}<p class="alert alert-warning">{{ error }}</p>
+{% elif release %}
+<h3 class="h5">{{ artist }} — {{ release.title }} · {{ release.country }} {{ release.year }}</h3>
+<p><a href="https://www.discogs.com/release/{{ release.id }}" target="_blank" rel="noopener noreferrer">Data provided by Discogs.</a></p>
+{% if editions %}
+{% if not aligned %}<p class="alert alert-warning">Counts, positions or layouts differ or use nonnumeric labels. Rows follow listed order only. Check sides, discs and bonus tracks manually.</p>
+{% elif agreement %}<p class="alert alert-info">All listed titles agree with MusicBrainz release {{ agreement }}. Check edition details before approving. Title agreement alone cannot establish identity.</p>
+{% else %}<p>Only case, spacing and Unicode normalization are ignored. No unique complete title agreement between two releases.</p>{% endif %}
+{% endif %}
+<div class="table-responsive"><table class="table align-middle"><thead><tr>
+<th scope="col">Discogs · {{ tracks|length }} tracks</th>
+{% for edition in editions %}<th scope="col">MusicBrainz {{ forloop.counter }} · {{ edition.title }} {{ edition.country }} {{ edition.date }}
+<div><a href="#mb-{{ edition.id }}">Candidate {{ edition.id|slice:":8" }}</a> · <a href="https://musicbrainz.org/release/{{ edition.id }}" target="_blank" rel="noreferrer">Release</a></div>
+{% if aligned %}{{ edition.matches }}/{{ tracks|length }} titles match{% else %}{{ edition.tracks|length }} tracks{% endif %}</th>{% endfor %}
+</tr></thead><tbody>{% for row in rows %}<tr>
+<td>{% if row.reference %}{{ row.reference.position }} · {{ row.reference.title|default:"Unknown" }} {{ row.reference.duration }}{% else %}—{% endif %}</td>
+{% for cell in row.cells %}<td{% if cell.status == 'Different' %} class="table-warning"{% endif %}>{% if cell.track %}{{ cell.track.disc }}.{{ cell.track.number }} · {{ cell.track.title|default:"Unknown" }} <strong>{{ cell.status }}</strong>{% else %}—{% endif %}</td>{% endfor %}
+</tr>{% endfor %}</tbody></table></div>
+{% else %}
+<h3 class="h5">Discogs releases · Page {{ page }}</h3>
+{% for item in results %}<div class="border-bottom py-2"><strong>{{ item.title }}</strong> · {{ item.year }} {{ item.country }} · {{ item.format }} {{ item.catalog }}
+<div><button type="button" data-release="{{ item.id }}">Compare #{{ item.id }}</button>
+<a href="https://www.discogs.com/release/{{ item.id }}" target="_blank" rel="noopener noreferrer">Data provided by Discogs.</a></div></div>
+{% empty %}<p>No releases found. Try another spelling or enter an exact release ID.</p>{% endfor %}
+{% if previous %}<button type="button" data-page="{{ previous }}">Previous</button>{% endif %}
+{% if next %}<button type="button" data-page="{{ next }}">Next</button>{% endif %}
+{% endif %}

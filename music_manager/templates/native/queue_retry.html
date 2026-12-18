@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="detail-page">
+<p><a href="{{ back }}">Back to queue selection</a></p>
+<h1>Confirm bulk retry</h1>
+{% if error %}<p role="alert" class="alert alert-warning">{{ error }} No selected jobs were queued by this request.</p>
+{% else %}
+<p>You are about to retry {{ rows|length }} job{{ rows|length|pluralize }}. Existing checkpoints, file intents, priorities and history are kept. Processing remains paused if it is currently paused.</p>
+<p>Confirm only after correcting permission, source or configuration problems. Cancelled jobs will become active again. If any selection changes or cannot be retried, none of the selected jobs will be queued.</p>
+<section class="detail-panel">
+<div class="table-responsive"><table class="table"><thead><tr><th>Job</th><th>Kind</th><th>State</th><th>Step</th></tr></thead><tbody>
+{% for job in rows %}<tr><td><a href="{% url 'job' job.pk %}">{% if job.enrichment_track %}{{ job.enrichment_track.title }} · {{ job.edition.title }}{% elif job.kind == 'metadata_update' and job.location %}{{ job.location.relative_path }}{% elif job.edition %}{{ job.edition.title }}{% elif job.enrichment_artist %}{{ job.enrichment_artist.name }}{% else %}{{ job.location.relative_path }}{% endif %}</a><br><small>{{ job.pk }}</small></td><td>{{ job.kind }}</td><td>{% include 'native/status_badge.html' with state=job.state only %}</td><td>{{ job.step }}</td></tr>{% endfor %}
+</tbody></table></div>
+<form method="post" action="{% url 'queue-bulk-retry' %}">{% csrf_token %}<input type="hidden" name="selection" value="{{ selection }}">
+<button class="btn btn-primary">Confirm retry of {{ rows|length }} job{{ rows|length|pluralize }}</button> <a class="btn btn-outline-secondary" href="{{ back }}">Cancel</a></form>
+</section>
+{% endif %}</div>
+{% endblock %}

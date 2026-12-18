@@ -1,0 +1,31 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page"><h1>Reviews</h1>
+{% if notice %}<p role="status" class="alert alert-success">{{ notice }}</p>{% endif %}
+<p>Open a file to compare placements or listen to the source. Related edition reviews let you select a specific track for each file.</p>
+{% if sweeping %}<p class="alert alert-warning">Checking pending sources. Decisions are temporarily disabled.</p>{% endif %}
+<form method="get" class="review-bulk">
+<label>File path <input type="search" name="q" value="{{ query }}"></label>
+<label>State <select name="state"><option>{{ state }}</option><option>pending</option><option>approved</option><option>resolved</option><option>source_missing</option><option>dismissed</option><option>retrying</option></select></label>
+<label>Source or step <select name="kind"><option value="">All</option>
+<option value="identity" {% if kind == 'identity' %}selected{% endif %}>Raw identification</option>
+<option value="quality" {% if kind == 'quality' %}selected{% endif %}>Quality review</option>
+<option value="adopt" {% if kind == 'adopt' %}selected{% endif %}>Existing library</option></select></label>
+<button>Filter</button><a href="{% url 'reviews' %}">Reset</a></form>
+<section class="detail-panel">
+<form method="post" action="{% url 'review-bulk' %}" x-data="{chosen:[], total:{{ page|length }}}">
+{% csrf_token %}
+{% if bulk and page %}
+<div class="review-bulk">
+<label><input class="review-choice" type="checkbox" :checked="chosen.length===total" x-effect="$el.indeterminate=chosen.length>0 && chosen.length<total" @change="chosen=$event.target.checked ? Array.from($el.form.querySelectorAll('[name=review]'), item=>item.value) : []"> Select page</label>
+<span aria-live="polite" x-text="chosen.length+' selected'"></span>
+<button name="action" value="retry" :disabled="!chosen.length">Retry selected…</button>
+<button name="action" value="dismiss" :disabled="!chosen.length">Dismiss selected…</button>
+</div><p class="detail-help">Selection applies to this page only. You can check the list before confirming.</p>
+{% endif %}
+<div class="table-responsive"><table class="table review-list"><thead><tr>{% if bulk %}<th>Select</th>{% endif %}<th>File</th><th>Reason</th><th>State</th></tr></thead>
+<tbody>{% for review in page %}<tr>
+{% if bulk %}<td><input class="review-choice" type="checkbox" name="review" x-model="chosen" value="{{ review.pk }}" aria-label="Select {{ review.job.location.relative_path }}"></td>{% endif %}
+<td><a href="{% url 'review' review.pk %}">{{ review.job.location.relative_path }}</a><br><small>{{ review.job.location.role }}{% if review.job.kind == 'adopt' %} · Read-only adoption{% endif %}</small></td>
+<td>{{ review.reason }}</td><td class="text-nowrap">{% include 'native/status_badge.html' with state=review.state only %}</td></tr>
+{% empty %}<tr><td colspan="{% if bulk %}4{% else %}3{% endif %}">No matching reviews.</td></tr>{% endfor %}</tbody></table></div>
+</form>{% include 'native/pager.html' %}</section></div>{% endblock %}

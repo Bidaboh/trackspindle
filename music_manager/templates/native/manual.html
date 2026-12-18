@@ -1,0 +1,41 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page">
+<p><a href="{% url 'review' row.pk %}">Back to evidence and existing placements</a></p>
+<h1>Identify manually</h1>
+<p class="text-break">{{ row.job.location.relative_path }}</p>
+{% include 'native/local_lookup.html' %}
+<section class="detail-panel" id="identity-form">
+<p>Check suggestions from tags and the filename. Leave unknown credits and dates blank. A recording UUID reuses that recording without changing it.</p>
+<form method="post">{% csrf_token %}
+{{ form.non_field_errors }}
+<fieldset class="mb-3"><legend class="h5">Destination edition</legend>
+{% for field in destination_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{% if field.help_text %}<div class="small text-body-secondary">{{ field.help_text }}</div>{% endif %}{{ field.errors }}</div>{% endfor %}
+{% if selected_draft %}<p class="alert alert-info">Selected draft: <a href="{% url 'album' selected_draft.pk %}">{{ selected_draft.title }}</a> · {{ selected_draft.album_artist_credit }} · {{ selected_draft.date|default:"Date unknown" }}</p>{% endif %}
+<p>If this position already exists in the chosen edition, return to <a href="{% url 'review' row.pk %}#search-placement">local catalog placement search</a> to approve that track.</p>
+</fieldset>
+<fieldset class="mb-3"><legend class="h5">New edition details</legend>
+<p class="small text-body-secondary">Only used when creating a new edition. The album group UUID is optional and does not select an existing edition.</p>
+{% for field in new_edition_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{% if field.help_text %}<div class="small text-body-secondary">{{ field.help_text }}</div>{% endif %}{{ field.errors }}</div>{% endfor %}
+</fieldset>
+<fieldset class="mb-3"><legend class="h5">Recording identity</legend>
+{% for field in recording_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{{ field.errors }}</div>{% endfor %}
+</fieldset>
+<fieldset class="mb-3"><legend class="h5">Track placement</legend>
+{% for field in placement_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{{ field.errors }}</div>{% endfor %}
+</fieldset>
+<button class="btn btn-outline-primary">Preview identity</button>
+{% if preview %}
+<div class="alert alert-info mt-3">
+<h2>Check this placement</h2>
+{% if similar %}<p>Same-title recordings already exist. Check these before creating another (first five shown).</p>
+{% for match in similar %}<p>{{ match.title }} · {{ match.artist.name|default:"Unknown artist" }} · {{ match.duration_ms|default:"Unknown" }} ms · <code>{{ match.pk }}</code></p>{% endfor %}{% endif %}
+<p>{{ preview.group|default:"New album" }} · {{ preview.draft|default:"New draft" }}</p>
+<p>{{ preview.text.album }} · {{ preview.text.albumartist }} · {{ preview.text.date|default:"Date unknown" }}</p>
+<p>Disc {{ preview.text.discnumber }} · track {{ preview.text.tracknumber }} · {{ preview.text.title }} · {{ preview.text.artist|default:"Track artist unknown" }}</p>
+<p>{{ preview.reuse|default:"New recording" }} · {{ preview.recording }} · {{ preview.performer|default:"Performer unknown" }}</p>
+<p>Source tag conflicts or unconfirmed fields · {{ preview.conflicts|join:", "|default:"None" }}. Duration difference · {{ preview.delta|default_if_none:"Unknown" }} ms.</p>
+<p>Approval queues the original job. Quality rules still apply. A draft cannot publish until its expected tracklist is confirmed.</p>
+<input type="hidden" name="token" value="{{ token }}">
+<button class="btn btn-primary" name="approve" value="yes">Approve this identity and resume</button>
+</div>{% endif %}
+</form></section></div>{% endblock %}

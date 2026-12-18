@@ -1,0 +1,13 @@
+{% extends 'base.html' %}{% block content %}
+<section class="detail-panel confirmation-panel" id="action-confirmation">
+<h1 id="confirmation-title">{{ title }}</h1>
+<p>{{ effect }}</p><p class="text-body-secondary small text-break">Target: {{ subject }}</p>
+{% if choices %}<dl>{% for key, value in choices %}<dt>{{ key }}</dt><dd class="text-break">{{ value }}</dd>{% endfor %}</dl>{% endif %}
+<p>Confirm only if this is the intended action. The server will check current state again before accepting it.</p>
+<form method="post" action="{{ destination }}">{% csrf_token %}
+{% for key, values in fields %}{% for value in values %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}{% endfor %}
+<input type="hidden" name="_approval" value="{{ ticket }}">
+<div class="detail-action-bar"><button type="submit" class="btn btn-primary">{{ title }}</button><a data-dismiss-confirm href="{{ cancel_url }}">Cancel</a></div>
+</form>
+</section>
+{% endblock %}

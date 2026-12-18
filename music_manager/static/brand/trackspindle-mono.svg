@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="TrackSpindle">
+ <circle cx="32" cy="32" r="23" fill="none" stroke="#172e2b" stroke-width="1.8"/>
+ <circle cx="32" cy="32" r="18.6" fill="none" stroke="#172e2b" stroke-width="1.15" opacity=".64"/>
+ <circle cx="32" cy="32" r="14.1" fill="none" stroke="#172e2b" stroke-width="1" opacity=".4"/>
+ <path fill="#172e2b" fill-rule="evenodd" d="M18 20.5h28v5.8H35.2v18.5h-6.4V26.3H18z M34.25 32a2.25 2.25 0 1 0-4.5 0 2.25 2.25 0 1 0 4.5 0z"/>
+</svg>

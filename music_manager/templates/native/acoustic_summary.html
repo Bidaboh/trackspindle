@@ -1,0 +1,9 @@
+{% if evidence %}<section class="detail-panel">
+<h3 class="h6">AcoustID recording evidence</h3>
+<p>{{ evidence.status }}{% if evidence.source %} · {{ evidence.source }}{% endif %}</p>
+{% if evidence.scores %}<details><summary>{{ evidence.scores|length }} distinct recording matches · {{ evidence.strong }} at or above 0.80</summary>
+<p>Scores guide recording searches. An edition and track position still need separate evidence.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>MusicBrainz recording</th><th>Best score</th></tr></thead><tbody>
+{% for mid,score in evidence.scores.items %}<tr><td><a href="https://musicbrainz.org/recording/{{ mid }}" target="_blank" rel="noopener noreferrer">{{ mid }}</a></td><td>{{ score|floatformat:3 }}</td></tr>{% endfor %}
+</tbody></table></div></details>{% elif evidence.status == 'Lookup completed' %}<p>No linked recordings were returned.</p>{% endif %}
+</section>{% endif %}

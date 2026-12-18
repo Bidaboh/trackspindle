@@ -1,0 +1,30 @@
+{% load static %}
+<details class="detail-panel" id="discogs" hx-history="false"><summary><strong>Compare releases with Discogs</strong></summary>
+{% include 'native/discogs_notice.html' %}
+{% if discogs_ready %}
+<p>Search sends the artist and album below to Discogs. Check them before sending. Choose a release or enter its numeric ID. Select up to two MusicBrainz editions on this page for a track comparison. Leave both blank to view Discogs alone.</p>
+<form id="discogs-form" action="{% url 'discogs-preview' review.pk %}" method="post" autocomplete="off">
+{% csrf_token %}
+<div class="row g-2">
+<label class="col-sm-6">Artist<input class="form-control" maxlength="200" name="artist" value="{{ discogs_artist }}"></label>
+<label class="col-sm-6">Album<input class="form-control" maxlength="200" name="album" value="{{ prefill.album }}"></label>
+</div>
+<button class="mt-2 mb-3" type="submit" value="search" disabled>Search Discogs</button>
+<div class="row g-2">
+{% for key in discogs_slots %}
+<label class="col-md-6">MusicBrainz edition {{ forloop.counter }}
+<select class="form-select" name="{{ key }}"><option value="">None</option>
+{% for id,c in discogs_editions.items %}<option value="{{ id }}">{{ c.album }} · {{ c.date }} {{ c.releasecountry }} · {{ c.title }} · {{ id|slice:":8" }}</option>{% endfor %}
+</select></label>
+{% endfor %}
+</div>
+<label class="mt-2">Discogs release ID<input class="form-control" name="release" inputmode="numeric" maxlength="15"></label>
+<button type="submit" value="compare" disabled>Compare</button>
+<button type="button" id="discogs-clear">Clear results</button>
+</form>
+<noscript>Enable JavaScript to view temporary comparisons.</noscript>
+<p class="small mt-2">Results clear when you leave this page or after one hour. To accept a placement, use the original MusicBrainz candidate below.</p>
+<div id="discogs-result" aria-live="polite" class="text-break"></div>
+<script defer src="{% static 'discogs.js' %}"></script>
+{% else %}<p><a href="{% url 'settings' %}#credentials">Add a Discogs personal access token in Settings</a> to enable optional tracklist comparisons.</p>{% endif %}
+</details>

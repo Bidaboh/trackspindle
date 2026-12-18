@@ -1,0 +1,42 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page">
+<p><a href="{% url 'permanent' %}">Permanent library</a> · <a href="{% url 'permanent' %}?view=history&amp;location={{ entry.location_id }}">Path change history</a></p>
+<h1>Possible corresponding paths</h1>
+<p>Compare earlier recorded evidence with other catalog paths. A match may be a moved file, a copy, an existing linked file or a normal alternate version. This page reads the catalog only; it does not inspect the disk, confirm a move, approve identity, change ownership or modify any file.</p>
+<section class="detail-panel">
+    <h2>Recorded change</h2>
+    <p class="text-break"><strong>{{ change_label }}</strong> · {{ entry.created_at }}<br>{{ source.role }} · {{ source.root }}/{{ source.relative_path }}</p>
+    <p>Previous generation {{ entry.generation }} · {% if entry.was_managed %}Manager ownership was recorded{% else %}No previous ownership recorded{% endif %}.</p>
+    {% if entry.previous_track %}<p><a href="{% url 'catalog' %}?track={{ entry.previous_track }}">Previous track locations</a></p>{% else %}<p>No previous track placement recorded.</p>{% endif %}
+    {% if not asset %}<p>No earlier verified asset is available for comparison. Observation signatures and track placement alone cannot establish file bytes.</p>{% endif %}
+    {% if not entry.portable_signature %}<p>No previous portable signature was saved for this change. Older history is not backfilled from newer observations.</p>{% endif %}
+    <details><summary>Earlier observation and recorded asset evidence</summary><div class="small text-break">
+        Asset {{ entry.previous_asset|default:"Unknown" }}<br>SHA-256 {{ asset.sha256|default:"Unknown" }}<br>
+        PCM key {{ asset.pcm_sha256|default:"Unknown" }}<br>Track {{ entry.previous_track|default:"Unknown" }}<br>
+        Observation signature {{ entry.signature|default:"Unknown" }}<br>Portable signature {{ entry.portable_signature|default:"Unknown" }}
+    </div></details>
+    <p class="small">Asset evidence can be enriched after the original observation; the previous asset identifier and change are historical, not a new read of its old file.</p>
+    <h3 class="mt-3">Current catalog record at the original path</h3>
+    <div class="table-responsive"><table class="table"><thead><tr><th>Path</th><th>Recorded state</th><th>Comparison with earlier evidence</th></tr></thead>
+    <tbody><tr>{% include 'native/permanent_match_row.html' with loc=source %}</tr></tbody></table></div>
+    <p class="small">The original path can have a newer generation or a different asset. Its current assignment and historical change are separate records.</p>
+</section>
+
+<section class="detail-panel">
+    <h2>Other recorded permanent paths</h2>
+    <form method="get" class="d-flex flex-wrap gap-2 align-items-end">
+        <label>Recorded state <select name="state">{% for key,title in states.items %}<option value="{{ key }}"{% if key == state %} selected{% endif %}>{{ title }}</option>{% endfor %}</select></label>
+        {% if groups %}<label>Match evidence <select name="match">
+        {% for group in groups %}<option value="{{ group.key }}"{% if group.key == kind %} selected{% endif %}>{{ group.title }} — {% if group.sample == 0 %}none{% elif group.sample == 1 %}one{% else %}multiple{% endif %}</option>{% endfor %}
+        </select></label>{% endif %}
+        <button>Filter</button> <a href="{% url 'permanent-matches' entry.pk %}">Reset</a>
+    </form>
+    <p class="small">Evidence groups can overlap; their counts are shown only as none, one or multiple in the selected state. They are not confidence scores. Recorded present does not guarantee a path is still present or usable on disk. Previous roots, excluded paths and protected operations are not available sources merely because evidence matches.</p>
+    {% if explanation %}<p>{{ explanation }}</p>{% endif %}
+    {% if not available %}<p>This evidence is not recorded for the selected historical change. Choose another clue if available.</p>{% endif %}
+    <div class="table-responsive"><table class="table"><thead><tr><th>Other path</th><th>Recorded state</th><th>Comparison with earlier evidence</th></tr></thead>
+    <tbody>{% for loc in page %}<tr>{% include 'native/permanent_match_row.html' %}</tr>
+    {% empty %}<tr><td colspan="3">No matching records on this page. A move may not yet have been scanned or analyzed; absence of a match does not rule it out.</td></tr>{% endfor %}</tbody></table></div>
+    {% include 'native/pager.html' %}
+    <p>Use the path's own history, adoption or review details and the existing paused staff file check before making decisions. Scanning, adoption and normal publication safeguards remain independent of these explanations.</p>
+</section></div>{% endblock %}

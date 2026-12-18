@@ -1,0 +1,6 @@
+<p class="mb-2"><strong>{{ candidate.origin }}</strong> · {{ candidate.agreements }} matching fields
+{% if candidate.score != None %} · Rank score {{ candidate.score|floatformat:1 }}{% endif %}
+· {% if candidate.delta != None %}Duration difference {{ candidate.delta|floatformat:0 }} ms{% else %}Duration comparison unavailable{% endif %}</p>
+{% if candidate.identifier_matches %}<p>Matching IDs · {{ candidate.identifier_matches|join:", " }}</p>{% endif %}
+{% if candidate.conflicts %}<p class="text-warning-emphasis"><strong>Check before approving</strong> · {{ candidate.conflicts|join:", " }}</p>{% endif %}
+{% if candidate.acoustic_score != None %}<p>AcoustID recording score {{ candidate.acoustic_score|floatformat:3 }} · The same recording can appear on several editions.</p>{% endif %}

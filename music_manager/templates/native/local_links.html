@@ -1,0 +1,34 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page"><p><a href="{% url 'album' track.edition_id %}?track={{ track.pk }}">{{ track.edition.title }} · {{ track.disc }}/{{ track.position }} · {{ track.title }}</a></p>
+<h1>Recording links</h1>
+<p>{{ record.title }} · {{ record.artist.name|default:"Unknown artist" }} · <code>{{ record.pk }}</code></p>
+<p>{% if active %}Local association · <a href="?candidate={{ active.evidence }}">{{ active.recording }}</a>{% else %}No additional local association.{% endif %} <a href="{% url 'duplicate' track.pk %}">Compare retained audio versions</a></p>
+<section class="detail-panel"><h2>Find evidence</h2>
+<p>Use a recording UUID, or specify the exact MusicBrainz release and position. Lookups keep the evidence for comparison without changing identity.</p>
+<form method="post">{% csrf_token %}<label>Recording UUID <input name="recording"></label>
+<p>Or</p><label>Release URL or UUID <input name="release"></label>
+<label>Disc <input type="number" min="1" name="disc"></label> <label>Track <input type="number" min="1" name="position"></label>
+<button name="action" value="lookup">Look up recording</button></form></section>
+{% if item %}
+<section class="detail-panel"><h2>Compare recording</h2>
+<p><a href="https://musicbrainz.org/recording/{{ item.external_id }}">{{ item.external_id }}</a>{% if item.evidence.release %} · <a href="https://musicbrainz.org/release/{{ item.evidence.release }}">{{ item.evidence.release_title }}</a> · {{ item.evidence.disc }}/{{ item.evidence.position }}{% endif %}</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Field</th><th>Catalog</th><th>MusicBrainz</th></tr></thead>
+<tbody><tr><th>Recording</th><td>{{ record.title }}</td><td>{{ item.evidence.title }}</td></tr>
+<tr><th>Artist</th><td>{{ state.artist|default:"Unknown" }}</td><td>{{ item.evidence.artist|default:"Unknown" }}</td></tr>
+<tr><th>Duration (ms)</th><td>{{ state.duration|default:"Unknown" }}</td><td>{{ item.evidence.duration|default:"Unknown" }}</td></tr></tbody></table></div>
+{% if state.canonical or state.shared %}<p class="alert alert-warning">Protected provider recording · {{ state.canonical|join:", " }}. An additional association cannot override it.</p>{% endif %}
+{% if state.duplicates %}<h3>Other recordings using this provider ID</h3>
+<p>Matching placements (first 25)</p>{% for other in matches %}<p><a href="{% url 'album' other.edition_id %}?track={{ other.pk }}">{{ other.edition.title }} · {{ other.disc }}/{{ other.position }} · {{ other.title }}</a> · {{ other.recording_id }}</p>{% endfor %}{% endif %}
+<p>Pause and drain workers and finish maintenance before deciding. A link affects recording tags on future outputs for all {{ state.count }} placements. It preserves credits, UUIDs, release identities, duplicate preferences and files. Use managed metadata updates to refresh existing copies.</p>
+<form method="post">{% csrf_token %}<input type="hidden" name="token" value="{{ token }}">
+{% if active.evidence == item.pk %}<button name="action" value="unlink">Remove this association and keep history</button>
+{% else %}
+{% if not state.shared and not state.canonical %}
+<p><label><input type="checkbox" name="confirm" value="yes"> I confirm this is the same recording for all {{ state.count }} placements{% if active %} and supersede the previous link{% endif %}.</label></p>
+{% if state.duplicates %}<p><label><input type="checkbox" name="separate" value="yes"> Link the same provider recording while keeping the catalog entries and their audio separate.</label></p>{% endif %}
+<button name="action" value="link">Link recording</button>{% endif %}
+<button name="action" value="dismiss">Reject this match and keep current identity</button>{% endif %}
+</form></section>{% endif %}
+<section class="detail-panel"><h2>Evidence and decisions</h2>
+{% for entry in page %}<p>{{ entry.created_at }} · {{ entry.evidence.action }} · staff {{ entry.evidence.actor }} · <a href="?candidate={{ entry.evidence.candidate|default:entry.pk }}">{{ entry.evidence.title }} {{ entry.external_id }}</a></p>{% empty %}<p>No evidence recorded.</p>{% endfor %}
+{% include 'native/pager.html' %}</section></div>{% endblock %}

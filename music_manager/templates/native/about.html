@@ -1,0 +1,19 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page">
+<div class="detail-heading"><h1>About TrackSpindle</h1>
+<p>Identify, review and publish music from your own library. <a href="https://github.com/Bidaboh/trackspindle" rel="noreferrer">Project repository</a></p></div>
+<section class="detail-panel"><h2>Music data and artwork</h2>
+<p><a href="https://musicbrainz.org/">MusicBrainz</a> supplies recording, artist, work and release evidence. See <a href="https://musicbrainz.org/doc/About/Data_License">data licenses</a> for core and supplementary data.</p>
+<p><a href="https://coverartarchive.org/">Cover Art Archive</a> is a collaboration between MusicBrainz and the <a href="https://archive.org/">Internet Archive</a>. Artwork remains subject to its owners’ rights.</p>
+<p><a href="https://acoustid.org/">AcoustID</a> provides optional fingerprint matches using <a href="https://acoustid.org/chromaprint">Chromaprint</a>.</p>
+<p><a href="https://credits.fm/api">Credits.fm</a> provides selected recording and songwriter fields under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. The comparison filters and formats fields and links to the source record. <a href="https://credits.fm/terms">Terms</a></p>
+</section>
+<section class="detail-panel"><h2>Discogs</h2>
+{% include 'native/discogs_notice.html' %}
+<p>Review comparisons are temporary. Each result links to its original release. <a href="https://www.discogs.com/settings/developers" rel="noreferrer">Developer settings</a> · <a href="https://support.discogs.com/hc/en-us/articles/360009334593-API-Terms-of-Use">API terms</a></p>
+{% if user.is_staff %}<a href="{% url 'settings' %}#credentials">Manage provider credentials</a>{% endif %}
+</section>
+<section class="detail-panel"><h2>Software credits</h2>
+<p>Audio and artwork processing uses <a href="https://ffmpeg.org/">FFmpeg</a>, <a href="https://github.com/dasunNimantha/flaccheck">FLACCheck</a>, <a href="https://mutagen.readthedocs.io/">Mutagen</a>, <a href="https://numpy.org/">NumPy</a> and <a href="https://python-pillow.org/">Pillow</a>.</p>
+<p>Built with <a href="https://www.python.org/">Python</a>, <a href="https://www.djangoproject.com/">Django</a>, <a href="https://www.postgresql.org/">PostgreSQL</a>, <a href="https://www.psycopg.org/">Psycopg</a>, <a href="https://cryptography.io/">cryptography</a>, <a href="https://gunicorn.org/">Gunicorn</a>, <a href="https://whitenoise.readthedocs.io/">WhiteNoise</a>, <a href="https://getbootstrap.com/">Bootstrap</a>, <a href="https://alpinejs.dev/">Alpine.js</a> and <a href="https://htmx.org/">htmx</a>.</p>
+</section></div>{% endblock %}

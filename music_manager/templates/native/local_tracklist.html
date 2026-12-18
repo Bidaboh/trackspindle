@@ -1,0 +1,33 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page">
+<p>{% if base %}<a href="{% url 'album' base.pk %}">{{ base.title }} · {{ base.album_artist_credit }}</a>{% else %}<a href="{% url 'albums' %}">Albums</a>{% endif %}</p>
+<h1>{% if editing %}Manage draft tracklist{% elif clone %}Base a local edition on this list{% else %}Start a local edition{% endif %}</h1>
+{% if error %}<p class="alert alert-warning">{{ error }}</p>{% endif %}
+{% if base %}
+<p>{{ page.paginator.count }} listed tracks. A recording can appear in several editions. Each placement needs its own approved source.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Disc / track</th><th>Title</th><th>Recording</th><th>Recording UUID</th></tr></thead>
+<tbody>{% for t in page %}<tr><td>{{ t.disc }} / {{ t.position }}</td><td>{{ t.title }}</td><td>{{ t.recording.title }} · {{ t.recording.artist.name|default:"Unknown performer" }}</td><td><code>{{ t.recording_id }}</code></td></tr>{% endfor %}</tbody></table></div>
+{% include 'native/pager.html' %}
+{% endif %}
+{% if clone and not destination %}
+<form method="get" class="mb-3"><label>Already started a draft? Paste its UUID <input name="target" required></label> <button>Preview import into that draft</button></form>
+{% endif %}
+{% if not destination %}{% include 'native/local_lookup.html' %}{% endif %}
+<section class="detail-panel">
+{% if destination %}<h2>Import into {{ destination.title }}</h2>
+<p>Destination · <a href="{% url 'album' destination.pk %}">{{ destination.album_artist_credit }} · {{ destination.pk }}</a>. If any position is occupied the entire import is cancelled. The destination stays a draft.</p>
+{% elif editing %}<h2>Add an expected track</h2>
+<p>Enter a disc number to create or reuse a disc. A recording UUID overrides new recording fields. Leave unknown credits blank. Use Review’s local placement search to attach a source later.</p>
+{% else %}<p>Use a separate edition for a different tracklist. Leave the date blank if unknown. This creates a draft with its own destinations.</p>{% endif %}
+<form method="post">{% csrf_token %}<input type="hidden" name="token" value="{{ token }}">
+{% if not destination %}{{ form.as_p }}{% endif %}
+{% if clone %}<p><label><input type="checkbox" name="agree" value="yes" required> Reuse all {{ page.paginator.count }} recordings at these positions, including other pages. Create independent placements without copying files or release IDs.</label></p>{% endif %}
+<button class="btn btn-primary" name="action" value="save">{% if destination %}Import list{% elif editing %}Add track{% else %}Create draft{% endif %}</button>
+</form></section>
+{% if editing %}
+<section class="detail-panel"><h2>Confirm expected tracks</h2>
+<p>List every expected position, even if the audio is missing. Confirmation fixes the list and enables normal completion and publication checks. Future additions require a separate edition. Use managed metadata updates for copies retained before confirmation.</p>
+<form method="post">{% csrf_token %}<input type="hidden" name="token" value="{{ token }}">
+<p><label><input type="checkbox" name="agree" value="yes" required> I checked all {{ page.paginator.count }} tracks across all pages and discs. This is the full expected list.</label></p>
+<button name="action" value="confirm">Confirm tracklist</button></form></section>{% endif %}
+</div>{% endblock %}

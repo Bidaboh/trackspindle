@@ -1,0 +1,64 @@
+{% extends 'base.html' %}{% load static %}{% block content %}<script defer src="{% static 'audio-inspection.js' %}"></script><div class="detail-page"><p class="detail-breadcrumb"><a href="{% url 'reviews' %}">Reviews</a></p><div class="detail-heading"><h1>Review audio</h1>
+<p class="text-break">{{ review.job.location.relative_path }}</p><p>{{ review.reason }} · {% include 'native/status_badge.html' with state=review.state only %}</p></div>
+{% if review.job.kind == 'adopt' %}<p class="alert alert-info">Existing library · {{ review.job.location.role }}. Approval records an identity for this placement. The original file stays unchanged.</p>
+{% if stale %}<p class="alert alert-warning">This file was replaced or is no longer present. Check the latest observation in <a href="{% url 'catalog' %}">Audio catalog</a>. Decisions require the original source.</p>{% endif %}{% endif %}
+{% if sweeping %}<p class="alert alert-info">Review source scan in progress. Decisions are temporarily disabled.</p>{% endif %}
+{% if user.is_staff and not sweeping and not stale and review.state == "pending" and review.job.step == "identity_review" %}<p><a class="btn btn-primary" href="{% url "manual-placement" review.pk %}">Identify manually</a> Create a recording or reuse one at a new local position. No provider match required.</p>{% endif %}
+{% if review.state == 'pending' and not sweeping %}<section class="detail-panel"><h2>Listen to the source</h2><audio id="inspection-source" class="review-audio" controls preload="metadata" src="{% url 'review-audio' review.pk %}"></audio>
+<p class="small text-body-secondary">Preview volume and mute are remembered in this browser.</p>
+<details><summary>Audio does not play? Compatible preview</summary><p>First 90 seconds converted temporarily for listening only. Original audio remains unchanged.</p><audio class="review-audio" controls preload="none" src="{% url 'review-audio' review.pk %}?compatible=1"></audio></details></section>
+{% if not stale %}{% url 'inspect-review' review.pk as inspection_url %}{% include 'native/audio_inspection.html' with player='inspection-source' %}{% endif %}{% endif %}
+{% if review.held_location %}<p>Protected review source recorded in pre-share: <a class="text-break" href="{% url 'file-detail' review.held_location.pk %}">{{ review.held_location.relative_path }}</a></p>{% endif %}
+<section class="detail-panel"><h2>Original evidence</h2><p>Only populated, recognized fields that pass the privacy filter are shown. Hidden or missing values do not establish a match.</p><div class="table-responsive"><table class="table"><thead><tr><th>Field</th><th>Embedded value</th></tr></thead><tbody>{% for key,values in original_tags %}<tr><td>{{ key }}</td><td class="text-break">{{ values|join:"; " }}</td></tr>{% empty %}<tr><td colspan="2">No readable tags.</td></tr>{% endfor %}</tbody></table></div>
+</section><section class="detail-panel"><h2>Audio quality</h2><p>{{ review.job.result.analysis.quality.status }} · {{ review.job.result.analysis.quality.quality.label|default:"Unclassified" }} · {{ review.job.result.analysis.technical.sample_rate }} Hz · {{ review.job.result.analysis.technical.channels }} channel(s)</p><p>Lossless verdict: {% if review.job.result.analysis.scanner_error %}Scan failed — no new validated verdict{% elif review.job.result.analysis.scanner %}{{ review.job.result.analysis.scanner.transcode_verdict }}{% else %}Not established / not applicable{% endif %}. Eligibility of this analysis: {{ review.job.result.analysis.quality.lossless.album_eligible|yesno:"Yes,No" }}.</p>
+{% include 'native/flaccheck_evidence.html' with analysis=review.job.result.analysis only %}
+<p>Decoded audio fingerprint {% if review.job.result.analysis.canonical_pcm %}recorded{% else %}unavailable{% endif %} · Acoustic fingerprint {% if review.job.result.analysis.fingerprint %}recorded{% else %}unavailable{% endif %}</p>
+{% if local %}<details><summary>Local matches and filename hints</summary><dl class="row">
+{% for label,value in local.items %}<dt class="col-sm-4">{{ label }}</dt><dd class="col-sm-8 text-break">{{ value }}</dd>{% endfor %}
+</dl></details>{% endif %}
+</section>{% include 'native/acoustic_summary.html' with evidence=acoustic only %}
+{% if user.is_staff and review.state == 'pending' and not sweeping and not stale %}{% include 'native/discogs_panel.html' %}{% endif %}
+<section class="detail-panel" id="placements"><h2>Candidate comparison</h2>
+{% if lookup %}<p class="alert alert-info">Search found {{ lookup.data.found }} placements and added {{ lookup.data.added }}. {% if lookup.data.added %}Showing new candidates. <a href="{% url 'review' review.pk %}#placements">Show all placements</a>{% else %}Existing candidates are shown below.{% endif %}</p>{% endif %}
+<p>{{ candidates.paginator.count }} candidate{{ candidates.paginator.count|pluralize }}. Compare the edition, track position and identifiers. Ranking scores order the list and do not represent probabilities. Identical audio can appear on several releases.</p>
+{% if user.is_staff and review.state == 'pending' and not sweeping %}<p><a href="#search-placement">Find another placement</a></p>{% endif %}
+{% for candidate in candidates %}<article class="detail-candidate" {% if candidate.edition_anchor %}id="mb-{{ candidate.edition_anchor }}"{% endif %}><h3 class="h5">{{ candidate.visible_text.artist }} — {{ candidate.visible_text.title }}</h3>
+<p>{{ candidate.visible_text.albumartist }} · {{ candidate.visible_text.album }} ({{ candidate.visible_text.date }}) · disc {{ candidate.evidence.disc }}, track {{ candidate.evidence.position }} · country {{ candidate.visible_text.releasecountry|default:"Unknown" }}</p>
+{% include 'native/candidate_evidence.html' with candidate=candidate only %}
+<details class="mb-2"><summary>Compare tags and placement</summary>
+<div class="table-responsive"><table class="table"><thead><tr><th>Field</th><th>Embedded</th><th>Candidate</th><th>Comparison</th></tr></thead><tbody>
+{% for label,values,proposed,status in candidate.comparison %}<tr><th scope="row">{{ label }}</th><td>{{ values|join:" · "|default:"—" }}</td><td>{{ proposed|default:"—" }}</td><td class="text-nowrap {% if status == 'Different' %}text-warning-emphasis fw-bold{% endif %}">{{ status }}</td></tr>{% endfor %}
+</tbody></table></div></details>
+{% if candidate.evidence.filename_conflicts %}<p>Filename differences: {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
+{% if candidate.catalog_edition_id %}<p><a href="{% url 'album' candidate.catalog_edition_id %}">Edition already in your catalog</a>. Confirm that it is the correct edition before approving.</p>{% endif %}
+{% if candidate.evidence.local_track_id %}<p class="text-break">{% if candidate.evidence.edition_uuid %}<a href="{% url 'album' candidate.evidence.edition_uuid %}?track={{ candidate.evidence.local_track_id }}">Edition {{ candidate.evidence.edition_uuid }}</a> {{ candidate.evidence.local_state }} · {% endif %}Placement {{ candidate.evidence.local_track_id }}</p><p>Local catalog evidence: {{ candidate.evidence.method }}{% if candidate.evidence.similarity %} · acoustic similarity {{ candidate.evidence.similarity|floatformat:3 }}{% endif %}</p>{% else %}<p><a href="https://musicbrainz.org/release/{{ candidate.evidence.release_id }}" target="_blank" rel="noopener">MusicBrainz edition</a> · <a href="{% url 'review-group' candidate.evidence.release_id %}">Related pending reviews</a></p><p class="small text-break">MusicBrainz release ID: {{ candidate.evidence.release_id }}</p>{% endif %}
+{% if user.is_staff and review.state == 'pending' and not sweeping %}<form method="post" action="{% url 'review-decision' review.pk %}">{% csrf_token %}<input type="hidden" name="candidate" value="{{ candidate.pk }}"><button name="action" value="approve">Approve this placement</button></form>{% endif %}</article>{% empty %}<p>No candidate placement is available.</p>{% endfor %}
+{% if lookup %}{% include 'native/pager.html' with page=candidates filter_key='lookup' filter_value=lookup.pk %}{% else %}{% include 'native/pager.html' with page=candidates %}{% endif %}</section>
+{% if user.is_staff and review.state == 'pending' and not sweeping %}
+{% if review.job.step == 'quality_review' and review.job.result.track_id %}<form method="post" action="{% url 'review-decision' review.pk %}">{% csrf_token %}<p>Approve identified audio for playback only without granting lossless album eligibility. Existing better playback will not be replaced.</p><button name="action" value="playback_only">Approve playback only</button></form>{% endif %}
+<section class="detail-panel" id="search-placement"><h2>Find another placement</h2>
+<p>Edit the search terms to correct missing or inaccurate tags. Searching only adds candidates. It never updates the original file or accepts a match.</p>
+<form method="post" action="{% url 'review-decision' review.pk %}" class="detail-candidate">{% csrf_token %}
+<h3 class="h6">MusicBrainz release</h3>
+<label>Release UUID or link <input class="form-control" name="release_id" placeholder="https://musicbrainz.org/release/…"></label>
+<p class="detail-help">A release link or UUID takes precedence over the album search.</p>
+<label>Album <input name="album" value="{{ prefill.album }}"></label>
+<label>Album artist <input name="album_artist" value="{{ prefill.albumartist }}"></label>
+<label>Release date <input name="date" placeholder="{{ prefill.date }}"></label>
+<label>Disc <input name="disc" type="number" min="1"></label> <label>Track <input name="position" type="number" min="1"></label>
+<button name="action" value="search">Find release placements</button></form>
+<details class="mb-3"><summary>Search MusicBrainz by recording</summary>
+<form method="post" action="{% url 'review-decision' review.pk %}" class="detail-candidate">{% csrf_token %}
+<label>Title <input name="recording_title" value="{{ prefill.title }}" required></label>
+<label>Artist <input name="recording_artist" value="{{ prefill.artist }}" required></label>
+<button name="action" value="search">Find recordings</button></form></details>
+<details class="mb-3"><summary>Search the local catalog</summary>
+<form method="post" action="{% url 'review-decision' review.pk %}" class="detail-candidate">{% csrf_token %}
+<label>Track <input name="title" value="{{ prefill.title }}"></label>
+<label>Album <input name="album" value="{{ prefill.album }}"></label>
+<label>Album artist <input name="album_artist" value="{{ prefill.albumartist }}"></label>
+<label>Or internal track UUID <input name="local_track"></label>
+<button name="action" value="local_search">Find local placements</button></form></details>
+<form method="post" action="{% url 'review-decision' review.pk %}" class="mt-3">{% csrf_token %}<button name="action" value="retry">Retry analysis</button></form>
+<details class="mt-3"><summary>Close without accepting</summary><p>This preserves all files and history. It does not grant cleanup eligibility.</p><form method="post" action="{% url 'review-decision' review.pk %}">{% csrf_token %}<label>Reason <input name="reason"></label> <button name="action" value="dismiss">Dismiss review</button></form></details></section>
+{% endif %}</div>{% endblock %}

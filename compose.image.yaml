@@ -1,0 +1,62 @@
+name: music-manager-native
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-music_manager}
+      POSTGRES_USER: ${POSTGRES_USER:-music_manager}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  app:
+    # Standalone image-only installation, not an override for compose.yaml.
+    image: ${MUSIC_MANAGER_IMAGE:?Set MUSIC_MANAGER_IMAGE to an approved release image digest}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - 'if [ "$$(id -u)" -eq 0 ] || [ "$$(id -g)" -eq 0 ]; then echo "Use nonzero PUID and PGID" >&2; exit 1; fi; exec python -m music_manager.native.supervisor'
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 5m
+    env_file: .env
+    environment:
+      HOME: /config
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+      MEDIA_WRITE_ENABLED: ${MEDIA_WRITE_ENABLED:-false}
+      HTTP_PORT: ${HTTP_PORT:-8095}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8095}:${HTTP_PORT:-8095}"
+    volumes:
+      - "${MUSIC_HOST_PATH:?Set MUSIC_HOST_PATH}:/music:${MUSIC_MOUNT_MODE:-ro}"
+      - type: bind
+        source: ${APP_CONFIG_HOST_PATH:?Set APP_CONFIG_HOST_PATH to a private writable directory}
+        target: /config
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "${DOCKER_LOG_MAX_SIZE:-10m}"
+        max-file: "${DOCKER_LOG_MAX_FILES:-5}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-m", "music_manager.native.healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+volumes:
+  postgres:
+
+

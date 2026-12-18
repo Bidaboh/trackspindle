@@ -1,0 +1,87 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="album-detail">
+  <p><a href="{% url 'album' edition.pk %}#album-artwork">Back to {{ edition.title }}</a></p>
+  <h1>Review artwork</h1>
+  <p>{{ edition.album_artist_credit }} · {{ edition.title }} · {{ edition.date }} {{ edition.country }}</p>
+  {% if error %}<p role="alert" class="alert alert-warning">{{ error }}</p>{% endif %}
+  {% if notice %}<p role="status" class="alert alert-success">{{ notice }}</p>{% endif %}
+  {% if saved %}<p role="status" class="alert alert-success">Artwork preference saved. No files changed.</p>{% endif %}
+  <section class="album-panel">
+    <h2>Jellyfin folder cover</h2>
+    <p>{{ folder }}</p>
+    {% if has_cover %}<p><img src="{% url 'album-cover' edition.pk %}?size=large" alt="Current front cover for {{ edition.title }}" class="img-fluid rounded" style="max-width:240px"></p>{% endif %}
+    {% if pending %}
+    <h3>Outstanding cover installation</h3>
+    <p class="text-break">{{ pending.details.relative }} · {{ pending.updated_at }} · {{ pending.state }}</p>
+    <p class="text-break">Temporary file in the same folder · {{ pending.details.stage }}</p>
+    <p>Pause and drain workers and finish maintenance first. If a worker is still installing this cover, wait and refresh the page.</p>
+    {% if pending.state == 'staging' %}
+    <p>The temporary image was never confirmed complete. Close the attempt and check the folder before retrying.</p>
+    {% else %}
+    <form data-confirm method="post" class="mb-3">{% csrf_token %}
+      <input type="hidden" name="attempt" value="{{ attempt }}">
+      {% if pending.state == 'ready' %}<p>Recovery can install the verified temporary image if the destination is empty, or finish recording the same linked file. A different cover blocks recovery.</p>
+      {% else %}<p>The installation is recorded. Recovery checks the existing cover and removes only its verified temporary link.</p>{% endif %}
+      
+      <button class="btn btn-primary" name="action" value="recover">Finish installation</button>
+    </form>
+    {% endif %}
+    <details><summary>Close without changing files</summary>
+      <p>Stop retrying this attempt. Any temporary file remains for manual inspection. Closing does not grant ownership or undo a recorded installation.</p>
+      <form data-confirm method="post">{% csrf_token %}<input type="hidden" name="attempt" value="{{ attempt }}">
+        
+        <button name="action" value="close">Close attempt</button>
+      </form>
+    </details>
+    {% endif %}
+    <p>A remote choice cannot replace or claim an existing folder cover. Embedded images follow each output’s artwork settings.</p>
+  </section>
+  <section class="album-panel">
+    <h2>Upload a front cover from your computer</h2>
+    {% if upload_ready %}
+    <p>Choose the correct image for this edition. Static JPEG or PNG recommended; up to 25 MiB, 8192 pixels per side and 32 million pixels overall. Private embedded image metadata is removed.</p>
+    <p>Pause and drain processing and finish pending maintenance before uploading. The chosen image will be installed as <code>cover.jpg</code> in this album's managed Jellyfin folder. No existing cover or audio file is overwritten.</p>
+    <form method="post" enctype="multipart/form-data" action="{% url 'artwork-upload' edition.pk %}">{% csrf_token %}
+      <input type="hidden" name="token" value="{{ token }}">
+      <label class="d-block mb-2">Cover image <input type="file" name="cover" accept="image/jpeg,image/png,image/webp,image/bmp,image/gif,image/tiff,image/avif" required></label>
+      <button class="btn btn-primary">Upload and use as front cover</button>
+    </form>
+    {% else %}<p>{{ upload_reason }}</p>{% endif %}
+    <p>The verified uploaded image is available for future metadata application and publication under the existing artwork and eligibility policies. Uploading does not retag existing audio.</p>
+  </section>
+  <section class="album-panel">
+    <h2>Cover Art Archive</h2>
+    {% if mid %}
+    <p><a href="https://musicbrainz.org/release/{{ mid }}/cover-art" target="_blank" rel="noopener noreferrer">Inspect this MusicBrainz edition</a></p>
+    {% if expires %}<p>{{ choices|length }} approved front cover{{ choices|length|pluralize }} · Cached until {{ expires }}</p>
+    {% else %}<p>No current list. Check the archive to see approved fronts.</p>{% endif %}
+    <form method="post">{% csrf_token %}<button name="action" value="lookup" class="btn btn-outline-primary">Check archive now</button></form>
+    {% else %}<p>A unique accepted MusicBrainz edition is required for a remote lookup.</p>{% endif %}
+    {% if stale %}<p class="alert alert-warning">The saved image is missing from the current list or belongs to a different edition. Automatic substitution is disabled.</p>{% endif %}
+    <form method="post" class="mt-3">{% csrf_token %}
+      <input type="hidden" name="token" value="{{ token }}">
+      <fieldset><legend class="h5">Front cover preference</legend>
+        {% if choice == 'upload' %}<label class="d-block mb-2"><input type="radio" name="choice" value="upload" checked> Staff-uploaded front cover</label>{% if not uploaded_current %}<p class="alert alert-warning">The selected uploaded cover is not installed. Finish an outstanding installation or upload the image again when available.</p>{% endif %}{% endif %}
+        <label class="d-block mb-2"><input type="radio" name="choice" value="automatic" required {% if choice == 'automatic' %}checked{% endif %}> Automatic · use a single approved front when needed</label>
+        <label class="d-block mb-2"><input type="radio" name="choice" value="local" {% if choice == 'local' %}checked{% endif %}> Local only · skip remote covers</label>
+        {% if edition.local_state %}
+        <label class="d-block"><input type="radio" name="choice" value="embedded" {% if choice == 'embedded' %}checked{% endif %}> Use the single embedded front from a managed Jellyfin copy in this edition</label>
+        <label>Placement UUID from the tracklist <input name="placement" value="{{ edition.provenance.artwork_review.placement }}"></label>
+        <p>Future processing checks the chosen audio and will skip missing, changed or ambiguous artwork. Saving requests normal publication evaluation for confirmed lists. Existing covers are protected.</p>
+        {% endif %}
+        {% for item in choices %}
+        <div class="mb-2"><label><input type="radio" name="choice" value="{{ item.image_id }}" {% if choice == item.image_id %}checked{% endif %}> Approved front {{ item.image_id }}</label>
+        · <a href="{{ item.image_url }}" rel="noopener noreferrer" target="_blank">View original</a>
+        {% for url in item.thumbnails %} · <a href="{{ url }}" rel="noopener noreferrer" target="_blank">Preview {{ forloop.counter }}</a>{% endfor %}</div>
+        {% endfor %}
+      </fieldset>
+      <p>Pause and drain processing and finish maintenance before saving. This changes the catalog preference for future processing. It does not queue a job. Review forms expire in 15 minutes.</p>
+      <button class="btn btn-primary" name="action" value="save">Save artwork preference</button>
+    </form>
+  </section>
+  {% if history %}<section class="album-panel"><h2>Recent decisions</h2>
+    {% for event in history %}<p>{{ event.created_at }} · {{ event.details.choice }} · Account {{ event.details.actor }}</p>{% endfor %}
+  </section>{% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,18 @@
+<div data-worker-job="{{ job.pk }}" class="worker-progress{% if compact %} worker-progress-compact{% endif %}{% if job.state == 'running' %} is-playing{% elif job.state == 'succeeded' %} is-finished{% elif job.state == 'failed' or job.state == 'blocked' %} is-interrupted{% endif %}">
+  <span class="worker-cd" aria-hidden="true">
+    <svg viewBox="0 0 24 24" focusable="false" fill="currentColor">
+      <path d="M9 5 21 2v14.3a4 3.1 -15 1 1-2-2.8V7l-8 2v9.4a4 3.1 -15 1 1-2-2.8Z"/>
+    </svg>
+  </span>
+  <span class="worker-progress-track">
+    {% if job.state == 'running' %}
+      <span class="worker-activity" aria-hidden="true">
+        <span class="worker-note-mover"><span class="worker-note">♪</span></span>
+        <span class="worker-note-mover"><span class="worker-note">♫</span></span>
+      </span>
+    {% endif %}
+    <progress max="100" value="{{ job.progress }}" aria-label="Recorded processing progress">{{ job.progress }}%</progress>
+  </span>
+  <span class="worker-percent">{{ job.progress }}%</span>
+  <span class="worker-equalizer" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+</div>

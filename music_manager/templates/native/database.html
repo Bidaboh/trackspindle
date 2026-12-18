@@ -1,0 +1,40 @@
+{% extends 'base.html' %}{% block content %}<div class="detail-page"><h1>Database backups</h1>
+<p>Private PostgreSQL archives include accounts, settings, catalog, queue, cache and history, but not music or artwork. Save both the archive and signed manifest.</p>
+<section class="detail-panel">
+<h2>Backup schedule</h2>
+<p>Last completed export · {% if latest_success %}{{ latest_success.updated_at }} · {{ latest_success.details.backup.size|filesizeformat }}{% else %}None recorded{% endif %}</p>
+{% if latest_attempt %}<p>Latest attempt · {{ latest_attempt.created_at }} · {% if latest_attempt.details.scheduled %}scheduled{% else %}manual{% endif %} · {{ latest_attempt.state }}</p>{% endif %}
+{% if interval %}<p>Every {{ interval }} hour{{ interval|pluralize }} · {% if next_due %}Next eligible {{ next_due }}{% else %}Due when the database worker is available{% endif %}</p>
+<p class="small">Every attempt, including a failed or manual export, restarts the interval. Check stored files separately after a restore.</p>
+{% else %}<p>Scheduled exports are off. You can still create a backup manually.</p>{% endif %}
+</section>
+<p>{% if free != None %}Backup storage has {{ free|filesizeformat }} free with a configured reserve of {{ reserve|filesizeformat }}. {% endif %}History updates every five seconds. <a href="{% url 'database' %}">Reload indexed results and restore availability</a></p>
+{% if restore_blocker %}<p class="alert alert-warning">{{ restore_blocker }}. <a href="{% url 'system' %}">System</a></p>{% endif %}
+{% if error %}<p class="alert alert-warning">{{ error }}</p>{% endif %}
+<form method="post" action="{% url 'backup-now' %}">{% csrf_token %}<button>Queue backup now</button></form>
+{% for copy in safety_copies %}
+<section class="detail-panel">
+<h2>Pre-restore safety backup</h2>
+<p>Restore attempt · {{ copy.state }} · <code class="text-break">{{ copy.id }}</code></p>
+{% if copy.available %}
+<p>{{ copy.created }} · {{ copy.size|filesizeformat }}. The signed manifest and size match the record from the safety check. Each download rechecks the full archive hash. Keep both files together.</p>
+<p><a href="{% url 'backup-download' copy.id 'dump' %}?safety={{ copy.manifest_hash }}">Download safety archive</a> ·
+<a href="{% url 'backup-download' copy.id 'manifest' %}?safety={{ copy.manifest_hash }}">Download signed manifest</a></p>
+{% else %}
+<p class="alert alert-warning">The recorded pair could not be matched in the current backup directory. Check the previous directory, file permissions and signing key. Preserve both files.</p>
+{% endif %}
+</section>
+{% endfor %}
+<section class="detail-panel"><h2>Stored archives and restore</h2><p>Restore replaces the current database. Pause and drain workers first. A pre-restore backup is created; the normal web service is temporarily replaced by a read-only progress page. Older supported native archives are restored and migrated in a temporary PostgreSQL database first. Extra database and backup storage and CREATEDB privilege are required. The live database is replaced only after migration succeeds. After restart sign in using the restored accounts, watch the permanent inventory below and resume manually.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Created (UTC)</th><th>Size / schema</th><th>Export</th><th>Restore</th></tr></thead><tbody>{% for entry in archives %}{% with b=entry.details %}<tr><td>{{ b.created_at }}<br><code>{{ b.id }}</code></td><td>{{ b.size|filesizeformat }}<br>{{ b.schema }}</td><td><a href="{% url 'backup-download' b.id 'dump' %}">Archive</a> · <a href="{% url 'backup-download' b.id 'manifest' %}">Manifest</a></td><td>{% if not b.restore_supported %}Unsupported schema{% else %}
+<form method="post" action="{% url 'backup-restore' b.id %}">{% csrf_token %}
+<button name="action" value="review">Review restore</button></form>
+{% if b.schema != current_schema %}<small>Isolated upgrade required</small>{% endif %}{% endif %}</td></tr>{% endwith %}{% empty %}<tr><td colspan="4">No signed backups found.</td></tr>{% endfor %}</tbody></table></div>
+{% include 'native/pager.html' with page=archives %}
+<p>Last directory scan {{ marker.refreshed_at|default:"pending" }}. Downloads and restores recheck the archive. Scan again after external changes, then reload this page.</p>
+<form method="post" action="{% url 'backup-rescan' %}">{% csrf_token %}<button>Rescan backup directory</button></form>
+{% if issues %}<h3 class="h5 mt-3">Files needing inspection</h3>
+<p>Preserve these files. Check the matching pair and operation history before retrying. The scan never deletes files.</p>
+<ul>{% for entry in issues %}<li><code>{{ entry.name }}</code> — {{ entry.details.problem }}</li>{% endfor %}</ul>
+{% include 'native/pager.html' with page=issues %}{% endif %}
+</section>{% include 'native/database_storage.html' %}<section class="detail-panel"><h2>Import a trusted backup</h2><p>Choose the archive and signed manifest exported by TrackSpindle. Only backups signed with this installation’s configured signing key and supported native schema (0007 or later) are accepted. Import stores the archive without restoring it. Only one backup operation can run at a time. Browser imports need room in the private backup directory for both the temporary upload and the stored copy, plus the configured reserve. The size check happens before the application spools the upload; use the server inbox option for large archives or when the browser request length is unavailable.</p>{% if upload_budget %}<p>Active browser import · {{ upload_budget.remaining|filesizeformat }} estimated writes remaining. Reload for the latest estimate.</p>{% endif %}<form method="post" enctype="multipart/form-data" action="{% url 'backup-import' %}">{% csrf_token %}<label>Archive <input type="file" name="archive" required></label> <label>Signed manifest <input type="file" name="manifest" required></label> <button>Import archive</button></form><details class="mt-3"><summary>Import a large archive from the server inbox</summary><p>Place the signed archive and manifest in the private incoming subdirectory of the configured backup directory, named by their backup identifier. Both files must be private (0600), and the inbox must be 0700. Import runs in the maintenance worker and makes an independent stored copy; it does not remove the incoming files. Follow its progress in the operation history.</p><form method="post" action="{% url 'backup-import-local' %}">{% csrf_token %}<label>Backup identifier <input name="identifier" required pattern="[0-9a-f]{32}"></label><button>Import local backup</button></form></details></section><section class="detail-panel"><h2>Database operation history</h2>{% include 'native/database_history.html' %}</section></div>{% endblock %}

@@ -1,0 +1,57 @@
+name: music-manager-native
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-music_manager}
+      POSTGRES_USER: ${POSTGRES_USER:-music_manager}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+  app:
+    build:
+      context: .
+      args:
+        PUID: ${PUID:-1000}
+        PGID: ${PGID:-1000}
+    image: ${MUSIC_MANAGER_IMAGE:-localhost/music-manager-native:dev}
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 5m
+    env_file: .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+      MEDIA_WRITE_ENABLED: ${MEDIA_WRITE_ENABLED:-false}
+      HTTP_PORT: ${HTTP_PORT:-8095}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8095}:${HTTP_PORT:-8095}"
+    volumes:
+      - "${MUSIC_HOST_PATH:?Set MUSIC_HOST_PATH}:/music:${MUSIC_MOUNT_MODE:-ro}"
+      - config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "${DOCKER_LOG_MAX_SIZE:-10m}"
+        max-file: "${DOCKER_LOG_MAX_FILES:-5}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-m", "music_manager.native.healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+volumes:
+  postgres:
+  config:
+
+

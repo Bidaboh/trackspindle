@@ -1,0 +1,7 @@
+{% if job.wait_reason %}
+<div class="small text-body-secondary">{{ job.wait_reason }}
+{% if job.wait_seconds %}<br>Eligible by time in
+<span data-wait-seconds="{{ job.wait_seconds }}">{{ job.wait_seconds }}s</span>
+· <time datetime="{{ job.available_at|date:'c' }}">{{ job.available_at|date:'M j H:i:s T' }}</time>{% endif %}
+</div>
+{% endif %}

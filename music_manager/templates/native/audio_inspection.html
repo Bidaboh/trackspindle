@@ -1,0 +1,31 @@
+<details class="detail-panel audio-inspection" data-player="{{ player }}" hx-history="false">
+<summary class="text-break"><strong>Waveform and spectrum</strong>{% if source_label %} · {{ source_label }}{% endif %}</summary>
+<p class="mt-2">Inspect a channel of the original audio. An excerpt can miss changes elsewhere. These plots cannot establish lossless quality or change a scanner verdict.</p>
+<form action="{{ inspection_url }}" method="post" class="d-flex flex-wrap gap-2 align-items-end">
+{% csrf_token %}
+<label>Start (seconds)<input type="number" class="form-control" name="start" min="0" step="0.001" value="0" required style="width:9rem"></label>
+<label>Window<select class="form-select" name="seconds"><option value="0.25">250 ms</option><option value="1">1 s</option><option value="5" selected>5 s</option><option value="10">10 s</option></select></label>
+<label>Channel<select class="form-select" name="channel"><option value="0">1</option></select></label>
+<button type="submit" disabled>Inspect</button>
+{% if player %}<button type="button" data-current>At playhead</button>{% endif %}
+</form>
+<noscript>Enable JavaScript to inspect audio.</noscript>
+<p class="my-2" role="status"></p>
+<div data-output hidden>
+<div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+<button type="button" data-step="-1">Previous window</button><button type="button" data-step="1">Next window</button>
+<label>Frequency axis <select data-scale><option value="linear">Linear</option><option value="log">Logarithmic</option></select></label>
+<button type="button" data-reset>Clear plots</button>
+</div>
+<div class="d-flex justify-content-between flex-wrap"><strong>Waveform</strong><span>Sample range · ±1 full scale</span></div>
+<canvas style="width:100%;height:150px;display:block" role="img" aria-label="Minimum and maximum sample levels over time"></canvas>
+<p class="small"><label class="w-100">Inspect time <input type="range" class="w-100" min="0" max="1000" value="500" data-time></label>
+<output data-sample></output> <button type="button" data-center>Start here</button>{% if player %} <button type="button" data-seek>Seek player</button>{% endif %}</p>
+<div class="d-flex justify-content-between flex-wrap"><strong>Spectrum</strong><span>Peak and RMS · dBFS</span></div>
+<canvas style="width:100%;height:210px;display:block" role="img" aria-label="Peak and RMS strength of each frequency over sampled windows"></canvas>
+<p class="small"><label class="w-100">Inspect frequency <input type="range" class="w-100" min="0" max="2048" value="512" data-frequency></label><output data-bin></output></p>
+<div class="d-flex justify-content-between flex-wrap"><strong>Spectrogram</strong><span>Quiet <span style="display:inline-block;width:6rem;height:.7rem;background:linear-gradient(to right,#10182c,#3759b9,#18bba3,#ffdc69,#fff)"></span> Loud</span></div>
+<canvas style="width:100%;height:220px;display:block" role="img" aria-label="Frequency over time, colored by peak level in each band"></canvas>
+<p class="small" data-method></p>
+</div>
+</details>

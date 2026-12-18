@@ -1,0 +1,25 @@
+{% if analysis.scanner_mode or analysis.scanner or analysis.scanner_error %}
+<div class="border rounded p-3 my-3">
+  <h3 class="h6">FLACCheck transcode screening</h3>
+  <p class="mb-2"><strong>Analysis mode{% if not analysis.scanner %} requested{% endif %}:</strong>
+    {% if analysis.scanner_mode == 'max' %}Detailed (max)
+    {% elif analysis.scanner_mode == 'balanced' %}Standard (balanced)
+    {% else %}Not recorded in this historical analysis (earlier native application versions used max){% endif %}.
+    {% if analysis.scanner %} Verdict: <strong>{{ analysis.scanner.transcode_verdict }}</strong>. Confidence: {{ analysis.scanner.confidence|floatformat:3 }} (scanner score, 0–1).{% endif %}
+  </p>
+  {% if analysis.scanner_error %}<p class="alert alert-warning mb-2">Scanner error: {{ analysis.scanner_error }}. This attempt cannot establish lossless eligibility.</p>
+  {% elif analysis.quality.lossless.album_eligible and analysis.quality.lossless.verdict == 'INCONCLUSIVE' %}<p class="mb-2"><strong>Accepted inconclusive:</strong> this validated scan passes the transcode screen and technical eligibility checks; genuine origin is not established.</p>
+  {% elif analysis.quality.lossless.verified_genuine %}<p class="mb-2">Recorded genuine verdict; technical eligibility and accepted track placement are separate requirements.</p>{% endif %}
+  {% if analysis.scanner.codec_guess %}<p class="mb-2">Estimated source codec: {{ analysis.scanner.codec_guess }}</p>{% endif %}
+  {% if analysis.scanner.hires_verdict %}<p class="mb-2">High-resolution evidence: {{ analysis.scanner.hires_verdict }}</p>{% endif %}
+  {% if analysis.scanner.evidence %}
+  <details><summary>Detector evidence (why FLACCheck chose this verdict)</summary>
+    <div class="table-responsive mt-2"><table class="table table-sm align-middle">
+      <thead><tr><th>Detector / signal</th><th>Value</th><th>Weight</th><th>Explanation</th></tr></thead>
+      <tbody>{% for ev in analysis.scanner.evidence %}<tr><td>{{ ev.detector }} · {{ ev.signal }}</td><td>{{ ev.value }}</td><td>{{ ev.weight }}</td><td>{{ ev.note }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+  </details>
+  {% endif %}
+  <p class="small text-body-secondary mb-0 mt-2">GENUINE and successfully validated INCONCLUSIVE scans may qualify under the current policy. Suspicious, transcoded or unsuccessful scans do not pass. Historical checkpoints are not reclassified automatically; Retry analysis in Reviews performs a fresh analysis.</p>
+</div>
+{% endif %}
