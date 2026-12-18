@@ -14,6 +14,12 @@ or make existing library modifications. Use Django migrations for schema
 changes; keep database operations scalable and short-lived.
 
 Original application source is GPL-3.0-or-later; see LICENSE and COPYRIGHT.
-The public contribution process and any contributor agreement are not yet
-established. Confirm contribution rights before submitting third-party material,
-and use the maintainer-approved public submission channel once available.
+Use the [issue tracker](https://github.com/Bidaboh/trackspindle/issues)
+for ordinary bug reports and feature discussions once it is accessible.
+Discuss substantial changes before submitting a pull request against the
+project's main branch. Contributions must be your own work or material
+you are authorized to submit under compatible terms, with relevant
+third-party attribution and notices. By submitting original code for
+inclusion, you are offering it under the project's GPL-3.0-or-later license.
+No separate contributor agreement, acceptance guarantee, or support SLA
+is established here. For a suspected security issue, see SECURITY.md.

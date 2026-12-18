@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Build and collect private release evidence; never push, publish, or start a service.
+set -euo pipefail
+umask 077
+
+usage() {
+  printf '%s\n' 'Usage: bash tools/build-release-candidate.sh FULL_COMMIT_SHA NEW_ABSOLUTE_OUTPUT_DIR [linux/amd64|linux/arm64]' >&2
+  exit 2
+}
+[[ $# -ge 2 && $# -le 3 ]] || usage
+ref=$1
+output=$2
+platform=${3:-linux/amd64}
+[[ $ref =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || usage
+[[ $output == /* ]] || usage
+case "$platform" in linux/amd64|linux/arm64) ;; *) usage ;; esac
+arch=${platform#linux/}
+for command in git docker syft gzip tar sha256sum realpath; do
+  command -v "$command" >/dev/null || { echo "Required command not found: $command" >&2; exit 1; }
+done
+
+repo=$(realpath -e -- "$(git rev-parse --show-toplevel)")
+revision=$(git -C "$repo" rev-parse --verify --end-of-options "${ref}^{commit}")
+[[ $revision == "$ref" ]] || { echo 'Choose the exact approved commit SHA.' >&2; exit 1; }
+# This must be a clean public-repository commit, not a private development export.
+for p in LICENSE COPYRIGHT README.md Dockerfile tools/build-release-candidate.sh docs/RELEASING.md; do
+  git -C "$repo" cat-file -e "$revision:$p" || { echo "Missing release source: $p" >&2; exit 1; }
+done
+for p in AGENTS.md release/READINESS.md docs/PROJECT_STATUS.md docs/ENVIRONMENT.md; do
+  if git -C "$repo" cat-file -e "$revision:$p" 2>/dev/null; then
+    echo 'Refusing to package private development documents.' >&2; exit 1
+  fi
+done
+parent=$(realpath -e -- "$(dirname -- "$output")")
+output="$parent/$(basename -- "$output")"
+[[ $output != "$repo" && $output != "$repo/"* && ! -e $output && ! -L $output ]] || {
+  echo 'Choose a new output directory outside the checkout.' >&2; exit 1;
+}
+mkdir -m 700 -- "$output"
+printf '%s\n' 'PRIVATE CANDIDATE ONLY — do not distribute until corresponding source, licenses, security and owner approval are complete.' > "$output/DO-NOT-PUBLISH.txt"
+
+# Build from exactly committed source, not the working directory or .env.
+git -C "$repo" ls-tree -rz "$revision" > "$output/source-tree.nul"
+while IFS= read -r -d '' record; do
+  mode=${record%% *}
+  path=${record#*$'\t'}
+  case "$mode" in 100644|100755) ;; *) echo "Unexpected non-regular Git entry: $path" >&2; exit 1 ;; esac
+  case "$path" in
+    .env|*/.env|.env.*|*/.env.*)
+      [[ $path == .env.example ]] || { echo "Refusing environment file: $path" >&2; exit 1; } ;;
+    *.pem|*.key|*.p12|*.pfx|*.db|*.sqlite|*.sqlite3|*.sql.gz|*.flac|*.mp3|*.wav|*.aiff|*.m4a|*.ogg|*.opus|*.zip|*.tar.gz)
+      echo "Refusing private or generated artifact: $path" >&2; exit 1 ;;
+    AGENTS.md|docs/PROJECT_*|docs/DECISIONS.md|docs/ENVIRONMENT.md|docs/ROADMAP.md|docs/REQUIREMENTS.md|docs/ARCHITECTURE.md|release/*)
+      echo "Refusing private development material: $path" >&2; exit 1 ;;
+  esac
+done < "$output/source-tree.nul"
+git -C "$repo" archive --format=tar "$revision" | gzip -n > "$output/application-source.tar.gz"
+mkdir -m 700 "$output/source"
+tar -xzf "$output/application-source.tar.gz" -C "$output/source"
+
+# Resolve immutable upstream refs for this platform before the build. The image
+# index digest and selected local architecture/ID are both captured as evidence.
+# The two readable upstream defaults remain in the ordinary Dockerfile.
+scanner_ref=rust:1-slim-trixie
+python_ref=python:3.14.4-slim-trixie
+resolve_base() {
+  local tag=$1 name=$2 record=$3 actual digest
+  docker pull --platform "$platform" "$tag" >&2
+  actual=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$tag")
+  [[ $actual == "$platform" ]] || { echo "Unexpected platform for $tag: $actual" >&2; return 1; }
+  digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" |
+    grep -E "^(docker[.]io/library/|library/)?${name}@sha256:[0-9a-f]{64}$" | head -n 1)
+  [[ -n $digest ]] || { echo "Cannot determine immutable upstream digest for $tag" >&2; return 1; }
+  docker image inspect "$tag" > "$record"
+  printf '%s\n' "$digest"
+}
+scanner_base=$(resolve_base "$scanner_ref" rust "$output/scanner-base.json")
+python_base=$(resolve_base "$python_ref" python "$output/python-base.json")
+tag="trackspindle-release-candidate:${revision:0:12}-$arch-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+if docker image inspect "$tag" >/dev/null 2>&1; then
+  echo 'Candidate tag already exists; refusing to replace it.' >&2; exit 1
+fi
+{
+  printf 'revision=%s\nplatform=%s\nscanner_base=%s\npython_base=%s\nlocal_tag=%s\nbuilt_at_utc=%s\n' \
+    "$revision" "$platform" "$scanner_base" "$python_base" "$tag" "$(date -u +%FT%TZ)"
+  docker version
+  docker buildx version
+  syft version
+} > "$output/build-provenance.txt"
+docker buildx build --load --no-cache --pull --platform "$platform" \
+  --build-arg "SCANNER_BASE_IMAGE=$scanner_base" \
+  --build-arg "PYTHON_BASE_IMAGE=$python_base" \
+  --label 'org.opencontainers.image.title=TrackSpindle' \
+  --label 'org.opencontainers.image.source=https://github.com/Bidaboh/trackspindle' \
+  --label 'org.opencontainers.image.licenses=GPL-3.0-or-later' \
+  --label "org.opencontainers.image.revision=$revision" \
+  --iidfile "$output/build-iid.txt" --tag "$tag" "$output/source" \
+  2>&1 | tee "$output/build.log"
+
+image_id=$(docker image inspect --format '{{.Id}}' "$tag")
+[[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_id") == "$platform" ]] ||
+  { echo 'Built image platform is not the requested one.' >&2; exit 1; }
+printf 'local_image_id=%s\n' "$image_id" >> "$output/build-provenance.txt"
+docker image inspect "$image_id" > "$output/image-inspect.json"
+
+# Read files from a created, stopped only, candidate container. Do not start it,
+# mount any media, connect to a database or operate on any existing service.
+cid=''
+cleanup() { if [[ -n $cid ]]; then docker rm "$cid" >/dev/null || true; fi; }
+trap cleanup EXIT
+cid=$(docker create --entrypoint /bin/true "$image_id")
+mkdir -m 700 "$output/build-inventory" "$output/installed-notices"
+docker cp "$cid:/usr/share/doc/trackspindle-build/." "$output/build-inventory/"
+docker cp "$cid:/usr/share/doc/." "$output/installed-notices/"
+docker rm "$cid" >/dev/null
+cid=''
+
+# Exact local binary archive and independently generated component inventories.
+# Syft must be installed from the operator's trusted distribution. No remote
+# registry scan, publication, or runtime test occurs here.
+syft "$tag" --from docker -o "spdx-json=$output/image.spdx.json" \
+  -o "cyclonedx-json=$output/image.cdx.json"
+[[ $(docker image inspect --format '{{.Id}}' "$tag") == "$image_id" ]] ||
+  { echo 'Candidate tag changed; refusing to archive.' >&2; exit 1; }
+docker image save "$tag" | gzip -n > "$output/image.tar.gz"
+(cd "$output" && sha256sum application-source.tar.gz image.tar.gz image.spdx.json image.cdx.json \
+  build-provenance.txt image-inspect.json > SHA256SUMS)
+printf 'Candidate and private evidence prepared in %s\n' "$output"
+printf '%s\n' 'This is not a release: exact third-party corresponding sources and license obligations still require review and completion. Nothing was pushed or published.'

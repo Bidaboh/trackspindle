@@ -10,12 +10,22 @@ operator's responsibility.
 
 ## 1. Prepare a private configuration and disposable music tree
 
-A draft URL under `example.invalid` is not a valid public project or provider
-contact. Do not use the candidate against live providers until maintainers set
-the approved project URL and contact.
+The project contact is https://github.com/Bidaboh/trackspindle. Use the source
+only with authorized provider access, and ensure the application identification
+points to a contact the provider can actually reach. Do not send requests to
+live providers from a private candidate that lacks a reachable contact.
 
-From a checkout of the approved source release, choose an unused project
-name and port. Do not reuse production volumes, paths, secrets or data.
+Clone the project (authorized access is needed while it is private), use an
+approved source commit, and choose an unused Compose project name and port.
+Do not reuse production volumes, paths, secrets or data. No stable image tag
+is implied by these source-installation instructions.
+
+```sh
+git clone https://github.com/Bidaboh/trackspindle.git
+cd trackspindle
+```
+
+Check out the intended approved revision before continuing.
 
 ```bash
 umask 077

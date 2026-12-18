@@ -27,9 +27,9 @@ license files in `music_manager/static/vendor/`. Preserve those files and
 the bundled minified assets together.
 
 For a constructed app image, `/usr/share/doc/trackspindle-build/` will contain
-the installed Python and Debian package inventories, Python and FFmpeg
-version information, scanner revision, Cargo lock and resolved scanner
-dependency tree. Debian package notices and Python distribution metadata
+the installed Python and Debian package inventories, pip installation report
+with selected download metadata, Python and FFmpeg version information,
+scanner revision, Cargo lock and resolved scanner dependency tree. Debian package notices and Python distribution metadata
 remain installed. These inventories do not constitute a complete SBOM,
 corresponding source archive, or compliance determination. An actual
 released image needs its own exact notices, architecture-specific resolved

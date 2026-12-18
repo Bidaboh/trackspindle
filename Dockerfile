@@ -1,5 +1,9 @@
+# Ordinary builds retain these upstream defaults; approved release candidates
+# can pass the actual immutable base references as build arguments.
+ARG SCANNER_BASE_IMAGE=rust:1-slim-trixie
+ARG PYTHON_BASE_IMAGE=python:3.14.4-slim-trixie
 # Build the pinned scanner from its upstream source.
-FROM rust:1-slim-trixie AS scanner-build
+FROM ${SCANNER_BASE_IMAGE} AS scanner-build
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 RUN git init -q && git remote add origin https://github.com/dasunNimantha/flaccheck.git \
@@ -10,14 +14,15 @@ RUN git init -q && git remote add origin https://github.com/dasunNimantha/flacch
     && git rev-parse HEAD > /scanner-build-info/flaccheck-revision.txt \
     && cp Cargo.lock /scanner-build-info/flaccheck-Cargo.lock \
     && cargo tree --locked -p flaccheck --edges normal,build > /scanner-build-info/flaccheck-cargo-tree.txt
-FROM python:3.14.4-slim-trixie
+FROM ${PYTHON_BASE_IMAGE}
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libchromaprint-tools tzdata postgresql-client && rm -rf /var/lib/apt/lists/*
 COPY --from=scanner-build /src/target/release/flaccheck /usr/local/bin/flaccheck
 COPY --from=scanner-build /src/LICENSE /usr/share/doc/flaccheck/LICENSE
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN mkdir -p /usr/share/doc/trackspindle-build \
+    && pip install --no-cache-dir --report /usr/share/doc/trackspindle-build/pip-install-report.json -r requirements.txt
 COPY --from=scanner-build /scanner-build-info/ /usr/share/doc/trackspindle-build/
 COPY LICENSE COPYRIGHT THIRD_PARTY_NOTICES.md /usr/share/doc/trackspindle-build/
 RUN python --version > /usr/share/doc/trackspindle-build/python-version.txt \

@@ -12,8 +12,15 @@ dumps, tokens, password values, private server names, IP addresses, local
 logs or secret keys in public issues or contributions. Redact screenshots
 and use minimal synthetic examples instead.
 
-For a suspected vulnerability, use the repository's private vulnerability
-reporting channel if enabled, or contact its maintainers privately. Do not
-post exploit details, real backups or private data publicly. A public
-repository, reporting channel and support policy have not yet been
-established in this draft; no response-time guarantee is implied.
+For a suspected vulnerability, use the project's
+[security advisories](https://github.com/Bidaboh/trackspindle/security/advisories)
+and select **Report a vulnerability** if private reporting is enabled.
+If that option is unavailable, request a private contact route from the
+maintainer using the [issue tracker](https://github.com/Bidaboh/trackspindle/issues);
+do not include vulnerability details in that request. Do not post exploit
+details, real backups or private data publicly.
+
+Private reporting requires repository-owner configuration. Ordinary bug
+reports belong in Issues and should contain only sanitized information.
+No response-time guarantee, external monitoring, or stable-version support
+commitment is implied by this policy.

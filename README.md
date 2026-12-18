@@ -25,7 +25,7 @@ application. The raw directory is never automatically deleted.
 
 ## Getting started
 
-See [installation](docs/INSTALL.md) for a **new isolated installation**,
+See [installation](docs/INSTALL.md) for a **new isolated source installation**,
 first administrator, configuration, backup and update guidance. Start with
 a read-only music mount and a paused processing queue.
 
@@ -48,9 +48,16 @@ The original application is licensed under **GPL-3.0-or-later**. See
 [LICENSE](LICENSE) and [COPYRIGHT](COPYRIGHT). Third-party components retain their
 own licenses.
 
-This is a private pre-publication source candidate with the approved TrackSpindle
-name. The public repository and its project contact must be confirmed before
-publication. If a project URL points to
-`example.invalid`, it is a deliberate placeholder, not an operational provider
-contact. Set the final public URL and contact before using or distributing the
-candidate. No public image or release is implied by this draft.
+## Project and release status
+
+Project: [TrackSpindle on GitHub](https://github.com/Bidaboh/trackspindle).
+For ordinary support and bug reports, use the
+[issue tracker](https://github.com/Bidaboh/trackspindle/issues) when it is
+accessible to you. Do not include private library data. Follow [security
+guidance](SECURITY.md) for vulnerabilities rather than using public issues.
+
+This source is a development preview, not an announced stable release.
+No supported prebuilt image or release is advertised yet. See
+[image release preparation](docs/RELEASING.md) for the maintainer's
+build and distribution requirements.
+
