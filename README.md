@@ -52,12 +52,12 @@ own licenses.
 
 Project: [TrackSpindle on GitHub](https://github.com/Bidaboh/trackspindle).
 For ordinary support and bug reports, use the
-[issue tracker](https://github.com/Bidaboh/trackspindle/issues) when it is
-accessible to you. Do not include private library data. Follow [security
-guidance](SECURITY.md) for vulnerabilities rather than using public issues.
+[issue tracker](https://github.com/Bidaboh/trackspindle/issues).
+Do not include private library data. Follow [security guidance](SECURITY.md) for vulnerabilities rather than using public issues.
 
-This source is a development preview, not an announced stable release.
-No supported prebuilt image or release is advertised yet. See
-[image release preparation](docs/RELEASING.md) for the maintainer's
-build and distribution requirements.
+The source repository is public; main is a development preview, not an
+announced stable release. No supported prebuilt image or release is
+advertised yet. The initial image target is Linux amd64 on GitHub Container
+Registry. See [versioning](docs/VERSIONING.md) and
+[image release preparation](docs/RELEASING.md) for the release numbering, build and distribution policy.
 

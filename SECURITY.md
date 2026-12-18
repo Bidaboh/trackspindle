@@ -14,13 +14,15 @@ and use minimal synthetic examples instead.
 
 For a suspected vulnerability, use the project's
 [security advisories](https://github.com/Bidaboh/trackspindle/security/advisories)
-and select **Report a vulnerability** if private reporting is enabled.
+and select **Report a vulnerability**. GitHub private vulnerability
+reporting is the designated private contact channel.
 If that option is unavailable, request a private contact route from the
 maintainer using the [issue tracker](https://github.com/Bidaboh/trackspindle/issues);
 do not include vulnerability details in that request. Do not post exploit
 details, real backups or private data publicly.
 
-Private reporting requires repository-owner configuration. Ordinary bug
+Private reporting requires repository-owner configuration; if the report
+button is absent, use the contact-request fallback above. Ordinary bug
 reports belong in Issues and should contain only sanitized information.
 No response-time guarantee, external monitoring, or stable-version support
 commitment is implied by this policy.

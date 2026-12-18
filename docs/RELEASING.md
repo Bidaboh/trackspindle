@@ -1,9 +1,11 @@
 # Maintainer guide — release candidate and distribution
 
-TrackSpindle is a development preview. Source and binary publication are
-separate decisions. Do not announce a stable release, make the repository
-public, publish a registry package, or deploy to an existing site simply
-because a source commit or image build exists.
+TrackSpindle is a development preview. The independent source repository is
+public; source and binary publication are separate decisions. Do not
+announce a stable release, publish a registry package, or deploy to an
+existing site simply because a source commit or image build exists. See
+[versioning](VERSIONING.md) for the proposed initial release series and
+version/tag policy.
 
 ## Public source preparation
 
@@ -15,12 +17,13 @@ because a source commit or image build exists.
   rights and copyright attribution. Retain the included frontend license
   files and approved original branding.
 - The ordinary contact is the [project issue tracker](https://github.com/Bidaboh/trackspindle/issues)
-  when accessible. Enable private vulnerability reporting before announcing
-  the public project, and follow SECURITY.md. Do not require a maintainer's
+  for ordinary support. Enable private vulnerability reporting and follow
+  SECURITY.md before announcing a release. Do not require a maintainer's
   personal email to be published. Make sure providers have a reachable
   application contact; use appropriately authorized provider services.
-- Keep the separate project private until the owner explicitly approves
-  public visibility. Source publication does not authorize image publication.
+- The separate project is now public with owner approval. Keep any private
+  development history and operational data separate. Source publication
+  does not authorize image publication.
 
 ## Build a private candidate (manual, not an automatic release)
 
@@ -30,9 +33,9 @@ sufficient space for a build, image archive, logs, SBOM and corresponding
 sources. No registry credentials, music mounts, running database, application
 secrets or production server are needed. Do not run a build in an existing
 production Compose project. Build only for a platform supported by the
-builder, initially Linux amd64 unless the maintainer decides otherwise;
-arm64 is a separate candidate requiring its own resolved dependencies and
-review, not a compatibility promise.
+builder; Linux amd64 is the approved initial target. Arm64 is outside the
+initial release scope and would require a separate approval, candidate,
+resolved dependencies and review, not a compatibility promise.
 
 From an authorized clone of this independent repository, after the owner
 approves the actual build, select the exact reviewed commit and a new private
@@ -48,6 +51,13 @@ revision="$(git rev-parse HEAD)"
 bash tools/build-release-candidate.sh "$revision" \
   "$HOME/trackspindle-candidate-amd64-${revision:0:12}" linux/amd64
 ```
+
+After the maintainer confirms a candidate version, pass it as the optional
+fourth argument (for example, `0.1.0-alpha.1` if that version is approved).
+An omitted version produces an unversioned private build, identified only
+by commit and local image ID, and must not be presented as a versioned
+release. The script writes a supplied version into build provenance and
+the OCI image version label; it never creates a Git tag or registry tag.
 
 The script archives the selected commit, uses immutable upstream base
 references resolved for the platform, builds one local image from that
@@ -114,12 +124,13 @@ review/redact appropriately without omitting required attribution or source.
 
 ## Registry publication (separate owner approval)
 
-The proposed registry is GitHub Container Registry
-(`ghcr.io/bidaboh/trackspindle`). No image currently exists or is advertised
-by this guide. Confirm registry choice, version/release name, architecture,
-image digest and corresponding-source delivery mechanism after the candidate
-and license review. Registry/package visibility is separate from source
-repository visibility. Do not assume making the source repository public
+The approved registry is GitHub Container Registry
+(`ghcr.io/bidaboh/trackspindle`) and the initial platform is Linux amd64.
+No image is advertised by this guide. Confirm the version/release name,
+exact image digest and corresponding-source delivery mechanism after the
+candidate and license review. Follow VERSIONING.md: exact version tags are
+immutable, and never promote a pre-release to `latest`. Registry/package
+visibility is separate from source repository visibility. Do not assume making the source repository public
 makes an image public.
 
 When explicitly authorized, use only the reviewed exact image artifact.

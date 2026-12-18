@@ -4,13 +4,26 @@ set -euo pipefail
 umask 077
 
 usage() {
-  printf '%s\n' 'Usage: bash tools/build-release-candidate.sh FULL_COMMIT_SHA NEW_ABSOLUTE_OUTPUT_DIR [linux/amd64|linux/arm64]' >&2
+  printf '%s\n' 'Usage: bash tools/build-release-candidate.sh FULL_COMMIT_SHA NEW_ABSOLUTE_OUTPUT_DIR [linux/amd64|linux/arm64] [APPROVED_VERSION]' >&2
   exit 2
 }
-[[ $# -ge 2 && $# -le 3 ]] || usage
+[[ $# -ge 2 && $# -le 4 ]] || usage
 ref=$1
 output=$2
 platform=${3:-linux/amd64}
+version=${4:-}
+version_label=()
+if [[ -n $version ]]; then
+  # Only SemVer strings suitable as registry version tags (no +metadata).
+  [[ ${#version} -le 128 && $version =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$ ]] || usage
+  if [[ $version == *-* ]]; then
+    IFS=. read -r -a identifiers <<< "${version#*-}"
+    for identifier in "${identifiers[@]}"; do
+      [[ ! $identifier =~ ^0[0-9]+$ ]] || usage
+    done
+  fi
+  version_label=(--label "org.opencontainers.image.version=$version")
+fi
 [[ $ref =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || usage
 [[ $output == /* ]] || usage
 case "$platform" in linux/amd64|linux/arm64) ;; *) usage ;; esac
@@ -81,8 +94,8 @@ if docker image inspect "$tag" >/dev/null 2>&1; then
   echo 'Candidate tag already exists; refusing to replace it.' >&2; exit 1
 fi
 {
-  printf 'revision=%s\nplatform=%s\nscanner_base=%s\npython_base=%s\nlocal_tag=%s\nbuilt_at_utc=%s\n' \
-    "$revision" "$platform" "$scanner_base" "$python_base" "$tag" "$(date -u +%FT%TZ)"
+  printf 'revision=%s\ncandidate_version=%s\nplatform=%s\nscanner_base=%s\npython_base=%s\nlocal_tag=%s\nbuilt_at_utc=%s\n' \
+    "$revision" "${version:-unassigned}" "$platform" "$scanner_base" "$python_base" "$tag" "$(date -u +%FT%TZ)"
   docker version
   docker buildx version
   syft version
@@ -94,6 +107,7 @@ docker buildx build --load --no-cache --pull --platform "$platform" \
   --label 'org.opencontainers.image.source=https://github.com/Bidaboh/trackspindle' \
   --label 'org.opencontainers.image.licenses=GPL-3.0-or-later' \
   --label "org.opencontainers.image.revision=$revision" \
+  "${version_label[@]}" \
   --iidfile "$output/build-iid.txt" --tag "$tag" "$output/source" \
   2>&1 | tee "$output/build.log"
 

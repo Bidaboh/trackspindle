@@ -15,7 +15,7 @@ changes; keep database operations scalable and short-lived.
 
 Original application source is GPL-3.0-or-later; see LICENSE and COPYRIGHT.
 Use the [issue tracker](https://github.com/Bidaboh/trackspindle/issues)
-for ordinary bug reports and feature discussions once it is accessible.
+for ordinary bug reports and feature discussions.
 Discuss substantial changes before submitting a pull request against the
 project's main branch. Contributions must be your own work or material
 you are authorized to submit under compatible terms, with relevant

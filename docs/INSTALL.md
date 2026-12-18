@@ -15,8 +15,8 @@ only with authorized provider access, and ensure the application identification
 points to a contact the provider can actually reach. Do not send requests to
 live providers from a private candidate that lacks a reachable contact.
 
-Clone the project (authorized access is needed while it is private), use an
-approved source commit, and choose an unused Compose project name and port.
+Clone the public project, use an approved source commit, and choose an
+unused Compose project name and port.
 Do not reuse production volumes, paths, secrets or data. No stable image tag
 is implied by these source-installation instructions.
 
@@ -74,8 +74,9 @@ docker compose -p trackspindle-demo exec app python manage.py createsuperuser
 ```
 
 **Prebuilt image** (only after an approved image is actually released):
-set `MUSIC_MANAGER_IMAGE` in `.env` to the approved registry/repository and
-immutable digest. Do not use the development tag. Create a private existing
+set `MUSIC_MANAGER_IMAGE` in `.env` to the approved image digest in
+`ghcr.io/bidaboh/trackspindle`. The first image platform is Linux amd64.
+Do not use the development tag. Create a private existing
 config directory writable by the chosen nonroot UID/GID, and set
 `APP_CONFIG_HOST_PATH` to its absolute path. Keep this directory separate
 from music and the PostgreSQL volume. For example, when the current host
