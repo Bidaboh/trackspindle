@@ -1,5 +1,7 @@
 **
 !requirements.txt
+!docker-build/
+!docker-build/**
 !THIRD_PARTY_NOTICES.md
 !LICENSE
 !COPYRIGHT

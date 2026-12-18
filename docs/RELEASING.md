@@ -59,8 +59,8 @@ version in build provenance and the OCI image version label; it never
 creates a Git tag or registry tag. The image also contains VERSION for the
 About page.
 
-The script archives the selected commit, uses immutable upstream base
-references resolved for the platform, builds one local image from that
+The script archives the selected commit, uses the original alpha candidate’s exact immutable upstream base
+references and checks their selected amd64 image IDs, builds one local image from that
 archive, captures the actual local image ID and build/tool provenance,
 extracts installed package inventories and notices from a stopped container,
 generates SPDX and CycloneDX SBOMs from the local image, and saves the
@@ -70,14 +70,55 @@ or creates a registry package or release. If it fails, review the ordinary
 error and keep any partial evidence private; use a fresh output directory
 rather than overwriting an old candidate.
 
-This is not a bit-for-bit reproducible-build guarantee. The base references
-are pinned for that build, the scanner revision is pinned, and actual apt,
-Cargo and pip resolutions are recorded, but some dependencies and package
-repository contents remain variable between fresh builds. Do not rebuild
-and substitute different bytes when claiming a particular release's
-inventory or corresponding source. Retain the exact candidate archive and
-review before distributing it. For a multi-platform release capture and
-review each distinct image separately.
+### Targeted alpha dependency lock
+
+For the revised alpha.1 Linux amd64 build, the original base digests and the
+full runtime Debian package/version/source inventory are locked, and all 14
+unaffected Python artifacts are selected by exact wheel SHA-256. Inherited pip
+also remains at the original base's recorded version. The build selects a
+signed historical Debian snapshot near the original build timestamp and
+requires the resulting full package inventory to match. If the snapshot,
+artifact or exact versions are unavailable, stop; do not silently upgrade
+dependencies or disable signature checks. Build-only dependencies can differ
+and are separately recorded. Cargo remains locked to the same scanner revision
+and original Rust base. A clean build is required; the old image must never be
+a base for the replacement.
+
+Psycopg 3.3.10 and pool 3.3.4 remain pinned. The optional C extension is
+compiled from the official hash-pinned 3.3.10 sdist, which contains generated C,
+using hash-pinned build tools in a separate stage and `libpq-dev` matching
+the runtime Debian `libpq5` package. Runtime uses `PSYCOPG_IMPL=c`;
+there is no bundled Psycopg binary wheel or fallback to pure Python. The
+generated wheel and compiler never become separately installed runtime build
+tools. The shared library must resolve to Debian libpq.so.5; compile/link
+records and native loader output are saved with build evidence.
+
+This is not a bit-for-bit reproducible-build guarantee. The candidate must
+still be reviewed against actual package, native and layer evidence. Exact
+software versions do not prove identical Debian package or scanner bytes
+without additional evidence, and a compiler-built wheel is new object code.
+The release profile is limited to alpha.1 Linux amd64. Ordinary source
+builds use current signed Debian repositories and the existing non-Psycopg
+requirements; they still compile Psycopg from pinned source.
+
+### Library modification and replacement materials
+
+The C extension uses ordinary dynamically linked Debian libpq rather than
+a renamed private copy. A recipient can create a derivative from the
+published Dockerfile and matching preferred source, use compatible modified
+Debian library packages supplying the same SONAME/interface, and rebuild
+the extension using the provided C source build recipe and matching
+development headers if necessary. The alpha lock is an exact-candidate
+admission rule, not a restriction on recipients' modified builds; use
+`TRACKSPINDLE_RELEASE_LOCK=0` or adjust the lock for the chosen sources
+and dependencies. Do not edit a shared production container in place.
+For redistribution, provide the actual complete corresponding library
+source (including Debian patches and any modifications), upstream Psycopg
+preferred Cython source at the pinned revision and the exact generated-C
+sdist, notices and any required relink/installation materials. A matching
+ABI is necessary, and replacement instructions and obligations must still
+be reviewed against the built image. Do not treat this design as a
+completed licensing determination.
 
 ## Complete exact-source/license review before distributing binaries
 

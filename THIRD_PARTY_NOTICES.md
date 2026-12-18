@@ -12,7 +12,7 @@ application source license does not license third-party software, data or artwor
 | Gunicorn | [Source and license](https://github.com/benoitc/gunicorn) |
 | Mutagen | [Source and GPL-2.0-or-later license](https://github.com/quodlibet/mutagen) |
 | WhiteNoise | [Source and license](https://github.com/evansd/whitenoise) |
-| Psycopg (including pool and binary wheel) | [Source and LGPL license](https://github.com/psycopg/psycopg); binary dependencies have their own licenses |
+| Psycopg (including pool and locally compiled C extension) | [Source and LGPL license](https://github.com/psycopg/psycopg); linked system libraries retain their own licenses |
 | Pillow | [Source and license](https://github.com/python-pillow/Pillow) |
 | NumPy | [Source and license](https://github.com/numpy/numpy) |
 | cryptography | [Source and license](https://github.com/pyca/cryptography); bundled libraries have their own licenses |
@@ -29,7 +29,7 @@ the bundled minified assets together.
 For a constructed app image, `/usr/share/doc/trackspindle-build/` will contain
 the installed Python and Debian package inventories, pip installation report
 with selected download metadata, Python and FFmpeg version information,
-scanner revision, Cargo lock and resolved scanner dependency tree. Debian package notices and Python distribution metadata
+scanner revision, Cargo lock and resolved scanner dependency tree. The C extension build records the selected upstream sdist hash, compiler, system libpq development package, generated wheel hash, actual extension linkage and runtime implementation. See the release guide for source and replacement materials. Debian package notices and Python distribution metadata
 remain installed. These inventories do not constitute a complete SBOM,
 corresponding source archive, or compliance determination. An actual
 released image needs its own exact notices, architecture-specific resolved

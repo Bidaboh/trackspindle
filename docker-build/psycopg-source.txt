@@ -1,0 +1,3 @@
+# Official sdist: generated C files; preferred Cython source is also available
+# at upstream psycopg 3.3.10 commit e81d4474ef809f272d29ddc6b7cfabefc41091f2.
+psycopg-c==3.3.10 --hash=sha256:6591572660e5e7d34bfc8eacad1886414feed3d11ba6e5fb9a6278e1ffc4ee3c

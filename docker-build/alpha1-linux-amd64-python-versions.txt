@@ -1,0 +1,16 @@
+asgiref==3.14.0
+cffi==2.1.1
+cryptography==51.0.1
+Django==5.2.20
+gunicorn==27.0.1
+mutagen==1.48.1
+numpy==2.5.5
+pillow==12.3.0
+pip==26.0.1
+psycopg==3.3.10
+psycopg-c==3.3.10
+psycopg-pool==3.3.4
+pycparser==3.12
+sqlparse==0.6.1
+typing_extensions==4.16.0
+whitenoise==6.12.0

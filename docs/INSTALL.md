@@ -67,6 +67,9 @@ the database exists.
 
 **Build locally from the approved source** (default for custom build UID/GID):
 
+
+Source builds require modern Docker BuildKit. Psycopg is compiled in a separate builder stage against the system PostgreSQL client library; compiler tools are not retained in the application image. The normal source-build dependency policy differs from the locked alpha candidate (see [release guide](RELEASING.md)).
+
 ```sh
 docker compose -p trackspindle-demo build app
 docker compose -p trackspindle-demo up -d --wait --wait-timeout 600 app

@@ -2,7 +2,8 @@ Django==5.2.20
 gunicorn==27.0.1
 mutagen==1.48.1
 whitenoise==6.12.0
-psycopg[binary,pool]>=3.2,<4
+psycopg[c,pool]==3.3.10
+psycopg-pool==3.3.4
 
 Pillow>=12,<13
 numpy>=2.4,<3
