@@ -56,7 +56,8 @@ For ordinary support and bug reports, use the
 Do not include private library data. Follow [security guidance](SECURITY.md) for vulnerabilities rather than using public issues.
 
 The source repository is public; main is a development preview, not an
-announced stable release. No supported prebuilt image or release is
+announced stable release. The first candidate source version is
+`0.1.0-alpha.1` (see [VERSION](VERSION)). No supported prebuilt image or release is
 advertised yet. The initial image target is Linux amd64 on GitHub Container
 Registry. See [versioning](docs/VERSIONING.md) and
 [image release preparation](docs/RELEASING.md) for the release numbering, build and distribution policy.

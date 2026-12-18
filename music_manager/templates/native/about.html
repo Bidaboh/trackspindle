@@ -1,6 +1,7 @@
 {% extends 'base.html' %}{% block content %}
 <div class="detail-page">
 <div class="detail-heading"><h1>About TrackSpindle</h1>
+<p>Version: {{ product_version|default:"Unavailable" }}</p>
 <p>Identify, review and publish music from your own library. <a href="https://github.com/Bidaboh/trackspindle" rel="noreferrer">Project repository</a></p></div>
 <section class="detail-panel"><h2>Music data and artwork</h2>
 <p><a href="https://musicbrainz.org/">MusicBrainz</a> supplies recording, artist, work and release evidence. See <a href="https://musicbrainz.org/doc/About/Data_License">data licenses</a> for core and supplementary data.</p>

@@ -35,7 +35,7 @@ RUN test "$PUID" -gt 0 && test "$PGID" -gt 0 \
     && (getent group "$PGID" >/dev/null || groupadd -g "$PGID" manager) \
     && useradd -u "$PUID" -g "$PGID" -m manager \
     && install -d -o "$PUID" -g "$PGID" /config /music
-COPY manage.py .
+COPY manage.py VERSION .
 COPY music_manager/__init__.py music_manager/settings.py music_manager/urls.py music_manager/wsgi.py ./music_manager/
 COPY music_manager/native ./music_manager/native
 COPY music_manager/templates/base.html ./music_manager/templates/

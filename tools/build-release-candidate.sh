@@ -11,19 +11,7 @@ usage() {
 ref=$1
 output=$2
 platform=${3:-linux/amd64}
-version=${4:-}
-version_label=()
-if [[ -n $version ]]; then
-  # Only SemVer strings suitable as registry version tags (no +metadata).
-  [[ ${#version} -le 128 && $version =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$ ]] || usage
-  if [[ $version == *-* ]]; then
-    IFS=. read -r -a identifiers <<< "${version#*-}"
-    for identifier in "${identifiers[@]}"; do
-      [[ ! $identifier =~ ^0[0-9]+$ ]] || usage
-    done
-  fi
-  version_label=(--label "org.opencontainers.image.version=$version")
-fi
+expected_version=${4:-}
 [[ $ref =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || usage
 [[ $output == /* ]] || usage
 case "$platform" in linux/amd64|linux/arm64) ;; *) usage ;; esac
@@ -36,7 +24,7 @@ repo=$(realpath -e -- "$(git rev-parse --show-toplevel)")
 revision=$(git -C "$repo" rev-parse --verify --end-of-options "${ref}^{commit}")
 [[ $revision == "$ref" ]] || { echo 'Choose the exact approved commit SHA.' >&2; exit 1; }
 # This must be a clean public-repository commit, not a private development export.
-for p in LICENSE COPYRIGHT README.md Dockerfile tools/build-release-candidate.sh docs/RELEASING.md; do
+for p in LICENSE COPYRIGHT README.md VERSION Dockerfile tools/build-release-candidate.sh docs/RELEASING.md; do
   git -C "$repo" cat-file -e "$revision:$p" || { echo "Missing release source: $p" >&2; exit 1; }
 done
 for p in AGENTS.md release/READINESS.md docs/PROJECT_STATUS.md docs/ENVIRONMENT.md; do
@@ -44,6 +32,19 @@ for p in AGENTS.md release/READINESS.md docs/PROJECT_STATUS.md docs/ENVIRONMENT.
     echo 'Refusing to package private development documents.' >&2; exit 1
   fi
 done
+# The version belongs to the committed source, never to an arbitrary image tag.
+version=$(git -C "$repo" show "$revision:VERSION")
+[[ ${#version} -le 128 && $version =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$ ]] ||
+  { echo 'Commit VERSION must contain a valid registry-compatible SemVer.' >&2; exit 1; }
+if [[ $version == *-* ]]; then
+  IFS=. read -r -a identifiers <<< "${version#*-}"
+  for identifier in "${identifiers[@]}"; do
+    [[ ! $identifier =~ ^0[0-9]+$ ]] ||
+      { echo 'Numeric prerelease identifiers may not have leading zeros.' >&2; exit 1; }
+  done
+fi
+[[ -z $expected_version || $expected_version == "$version" ]] ||
+  { echo "Requested version does not match the approved commit VERSION." >&2; exit 1; }
 parent=$(realpath -e -- "$(dirname -- "$output")")
 output="$parent/$(basename -- "$output")"
 [[ $output != "$repo" && $output != "$repo/"* && ! -e $output && ! -L $output ]] || {
@@ -95,7 +96,7 @@ if docker image inspect "$tag" >/dev/null 2>&1; then
 fi
 {
   printf 'revision=%s\ncandidate_version=%s\nplatform=%s\nscanner_base=%s\npython_base=%s\nlocal_tag=%s\nbuilt_at_utc=%s\n' \
-    "$revision" "${version:-unassigned}" "$platform" "$scanner_base" "$python_base" "$tag" "$(date -u +%FT%TZ)"
+    "$revision" "$version" "$platform" "$scanner_base" "$python_base" "$tag" "$(date -u +%FT%TZ)"
   docker version
   docker buildx version
   syft version
@@ -107,13 +108,15 @@ docker buildx build --load --no-cache --pull --platform "$platform" \
   --label 'org.opencontainers.image.source=https://github.com/Bidaboh/trackspindle' \
   --label 'org.opencontainers.image.licenses=GPL-3.0-or-later' \
   --label "org.opencontainers.image.revision=$revision" \
-  "${version_label[@]}" \
+  --label "org.opencontainers.image.version=$version" \
   --iidfile "$output/build-iid.txt" --tag "$tag" "$output/source" \
   2>&1 | tee "$output/build.log"
 
 image_id=$(docker image inspect --format '{{.Id}}' "$tag")
 [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_id") == "$platform" ]] ||
   { echo 'Built image platform is not the requested one.' >&2; exit 1; }
+[[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image_id") == "$version" ]] ||
+  { echo 'Built image version label does not match committed VERSION.' >&2; exit 1; }
 printf 'local_image_id=%s\n' "$image_id" >> "$output/build-provenance.txt"
 docker image inspect "$image_id" > "$output/image-inspect.json"
 

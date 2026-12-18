@@ -3,6 +3,7 @@
 !THIRD_PARTY_NOTICES.md
 !LICENSE
 !COPYRIGHT
+!VERSION
 !manage.py
 !music_manager/
 !music_manager/*.py

@@ -2,6 +2,7 @@ from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.cache import never_cache
 from . import provider_keys
 from zoneinfo import ZoneInfo
+from pathlib import Path
 from django.contrib.auth.decorators import login_required
 from . import acoustid
 from django.core.exceptions import ValidationError
@@ -173,7 +174,12 @@ def catalog(request):
 
 @login_required
 def about(request):
-    return render(request, 'native/about.html', {'section': 'about'})
+    # Version describes the installed source, not database schema or image tag.
+    try:
+        version = (Path(__file__).resolve().parents[2] / 'VERSION').read_text(encoding='ascii').strip()
+    except (OSError, UnicodeError):
+        version = ''
+    return render(request, 'native/about.html', {'section': 'about', 'product_version': version})
 
 
 @login_required

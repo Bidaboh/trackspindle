@@ -4,7 +4,7 @@ TrackSpindle is a development preview. The independent source repository is
 public; source and binary publication are separate decisions. Do not
 announce a stable release, publish a registry package, or deploy to an
 existing site simply because a source commit or image build exists. See
-[versioning](VERSIONING.md) for the proposed initial release series and
+[versioning](VERSIONING.md) for the approved initial release series and
 version/tag policy.
 
 ## Public source preparation
@@ -17,8 +17,8 @@ version/tag policy.
   rights and copyright attribution. Retain the included frontend license
   files and approved original branding.
 - The ordinary contact is the [project issue tracker](https://github.com/Bidaboh/trackspindle/issues)
-  for ordinary support. Enable private vulnerability reporting and follow
-  SECURITY.md before announcing a release. Do not require a maintainer's
+  for ordinary support. The maintainer has enabled private vulnerability
+  reporting; follow SECURITY.md for confidential reports. Do not require a maintainer's
   personal email to be published. Make sure providers have a reachable
   application contact; use appropriately authorized provider services.
 - The separate project is now public with owner approval. Keep any private
@@ -49,15 +49,15 @@ git pull --ff-only
 revision="$(git rev-parse HEAD)"
 # Confirm the intended revision before executing.
 bash tools/build-release-candidate.sh "$revision" \
-  "$HOME/trackspindle-candidate-amd64-${revision:0:12}" linux/amd64
+  "$HOME/trackspindle-candidate-amd64-${revision:0:12}" linux/amd64 0.1.0-alpha.1
 ```
 
-After the maintainer confirms a candidate version, pass it as the optional
-fourth argument (for example, `0.1.0-alpha.1` if that version is approved).
-An omitted version produces an unversioned private build, identified only
-by commit and local image ID, and must not be presented as a versioned
-release. The script writes a supplied version into build provenance and
-the OCI image version label; it never creates a Git tag or registry tag.
+The approved initial candidate version is `0.1.0-alpha.1`. The script
+reads VERSION from the selected commit, validates it, and rejects any
+explicit fourth argument that differs from that version. It records this
+version in build provenance and the OCI image version label; it never
+creates a Git tag or registry tag. The image also contains VERSION for the
+About page.
 
 The script archives the selected commit, uses immutable upstream base
 references resolved for the platform, builds one local image from that

@@ -1,11 +1,12 @@
 # Versioning and release identity
 
-TrackSpindle uses a proposed Semantic Versioning 2.0.0 convention
-([specification](https://semver.org/)). The proposed initial series is
-0.1.0, with 0.1.0-alpha.1 recommended for the first private image
-candidate. The maintainer must confirm the starting version before a
-versioned candidate is built. Public main remains an untagged development
-source revision until a release is expressly authorized.
+TrackSpindle uses Semantic Versioning 2.0.0
+([specification](https://semver.org/)). The maintainer approved the initial
+series 0.1.0 and first private candidate version 0.1.0-alpha.1. The root
+VERSION file is the authoritative product version for the committed source;
+it is copied into the application image and displayed in About. Source
+version assignment does not create a Git tag or published image. Public
+main remains an untagged development revision until release authorization.
 
 ## Numbering
 
@@ -40,8 +41,8 @@ Use the same approved version string in release notes and image metadata,
 with v prefixed only for the Git tag. Do not silently reassign published
 version tags or rebuild and substitute different binary bytes. A private
 candidate has its own unique local tag, commit, platform, image ID and
-checksums; its OCI version is optional until a candidate version has been
-approved. A local image ID is not a published OCI manifest digest.
+checksums; the version label is taken from the selected commit's VERSION file; an
+explicit candidate argument must agree with it. A local image ID is not a published OCI manifest digest.
 
 Do not create tags, GitHub releases, registry images or a latest alias
 just because source has been committed. Never set latest to a pre-release.
@@ -57,6 +58,5 @@ Application release numbering is separate from Django database migration
 names, backup schema labels, metadata-planner and measurement algorithm
 versions, and persistent IDs. Do not change those just to assign a release
 version. The existing MusicManager/0.3 provider user-agent identifier is
-a compatibility setting, not a previous TrackSpindle release. Product
-version display or changes to provider identification must be implemented
-explicitly, not inferred from a container tag.
+a compatibility setting, not a previous TrackSpindle release. The About display reads the committed version rather than a container tag.
+Any change to provider identification is a separate decision.

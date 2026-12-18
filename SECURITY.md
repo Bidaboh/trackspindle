@@ -15,7 +15,8 @@ and use minimal synthetic examples instead.
 For a suspected vulnerability, use the project's
 [security advisories](https://github.com/Bidaboh/trackspindle/security/advisories)
 and select **Report a vulnerability**. GitHub private vulnerability
-reporting is the designated private contact channel.
+reporting is the designated private contact channel and the maintainer has
+enabled it.
 If that option is unavailable, request a private contact route from the
 maintainer using the [issue tracker](https://github.com/Bidaboh/trackspindle/issues);
 do not include vulnerability details in that request. Do not post exploit
