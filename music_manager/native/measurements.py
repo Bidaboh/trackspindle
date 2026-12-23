@@ -2,6 +2,7 @@
 import math
 import re
 import subprocess
+from . import worker_runtime
 import tempfile
 import time
 import numpy as np
@@ -57,6 +58,7 @@ def summary(log,dynamics=None):
     return result
 
 
+@worker_runtime.decorate('FFmpeg: loudness and gain analysis')
 def gain(path,dynamics):
     args=ffmpeg(path)
     args[args.index('-v')+1]='info'
@@ -164,6 +166,7 @@ def consensus(observations,tempos,keys):
     return result
 
 
+@worker_runtime.decorate('Sample spectral audio windows')
 def spectral_windows(path,sr,duration_us,observations):
     """Bound the combined decoder time and sample budget across all seeks."""
     deadline=time.monotonic()+180
@@ -215,6 +218,7 @@ def spectral_windows(path,sr,duration_us,observations):
     return windows
 
 
+@worker_runtime.decorate('Estimate tempo and key')
 def estimate(path,observations,duration_us=None):
     sr=11025;hop=256;n=4096
     observations.update(windows=0,active=0,tempo_votes=0,key_votes=0,sections=[])
@@ -313,6 +317,7 @@ def inspection(snapshot,mode):
     return snapshot
 
 
+@worker_runtime.decorate('Measure audio characteristics')
 def measure(path,mode,previous=None):
     # Callers supply a snapshot only for the exact same byte asset. R128
     # measurements survive a spectral revision. Never import old music votes.
@@ -436,6 +441,7 @@ def apply(plan,result,family,policy,album=None):
     plan['report']['text_fields']=len(tags)
 
 
+@worker_runtime.decorate('Analyse album loudness')
 def _album(paths,technical,mode):
     """Integrated ReplayGain 2 for an entire exact output set. Stream
     homogeneous mono/stereo PCM to one R128 analyzer, without an album-sized

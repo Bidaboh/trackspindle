@@ -1,0 +1,31 @@
+{% load music_privacy %}
+<article class="db-entry" id="event-{{ e.pk }}" data-stamp="{{ e.updated_at|date:'U.u' }}">
+  <div class="db-line">
+    <div>{{ e.created_at|date:"M j, Y · H:i:s T" }}<small>Operation #{{ e.pk }}</small></div>
+    <strong>{{ e.label }}</strong>
+    <div>{% include 'native/status_badge.html' with state=e.state only %}</div>
+    <div>{{ e.details.phase|default:"—" }}</div>
+    <details id="event-details-{{ e.pk }}"><summary><span class="at-open">Details</span><span class="at-close">Close</span><span class="visually-hidden"> for operation {{ e.pk }}</span></summary>
+      <div class="db-more">
+        <p>Last update · {{ e.updated_at }}{% if e.kind == 'backup' %} · {% if e.details.scheduled %}Scheduled{% else %}Manual{% endif %}{% endif %}</p>
+        {% if e.details.index_warning %}<p class="alert alert-warning">{{ e.details.index_warning|safe_diagnostic }}</p>{% endif %}
+{% if e.kind == 'archive_scan' %} · {{ e.details.examined|default:0 }} entries · {{ e.details.issues|default:0 }} needing inspection{% endif %}
+{% if e.state == 'interrupted' or e.state == 'failed' %}
+<p>{% if e.kind == 'restore' %}Check the latest completed restore and any safety backup before starting over. A new review and confirmation are required.
+{% elif e.kind == 'archive_scan' %}Rescan the backup directory to refresh the stored list.
+{% else %}Rescan first. If the signed pair is present, avoid repeating the transfer. Preserve partial files for inspection before retrying.{% endif %}</p>{% endif %}
+{% if e.details.archive_id or e.details.id %}<p>Archive <code data-backup-id>{% firstof e.details.archive_id e.details.id %}</code></p>{% elif e.details.backup.id %}<p>Archive <code data-backup-id>{{ e.details.backup.id }}</code></p>{% endif %}
+{% if e.details.upload_body_bytes %}<p>Browser file bytes received: {{ e.details.upload_received_bytes|default:0|filesizeformat }} (multipart request {{ e.details.upload_body_bytes|filesizeformat }}, including form overhead).</p>{% endif %}
+{% if e.details.bytes_processed or e.details.bytes_processed == 0 %}
+<div>{{ e.details.bytes_processed|filesizeformat }}{% if e.details.bytes_total %} of {{ e.details.bytes_total|filesizeformat }}
+{% if e.state == 'running' %}<progress aria-label="Archive copied" value="{{ e.details.bytes_processed }}" max="{{ e.details.bytes_total }}"></progress>{% endif %}{% endif %}</div>
+{% endif %}
+{% if e.details.error %}<p>{{ e.details.error|safe_diagnostic }}</p>{% endif %}{% if e.details.source_schema %}<p>Schema: {{ e.details.source_schema }} → {{ e.details.target_schema }}</p>{% endif %}{% if e.details.pre_restore_backup %}
+<p>Safety backup · <code data-backup-id class="text-break">{{ e.details.pre_restore_backup }}</code>
+{% if e.details.safety_readback %} · {{ e.details.safety_readback.size|filesizeformat }} · full archive hash matched during restore preparation.
+{% elif e.details.safety_attempt %} · Full read-back was not recorded. Preserve the pair and check the stored archives before retrying.{% endif %}</p>
+{% elif e.details.safety_attempt %}<p>Planned safety backup · <code data-backup-id class="text-break">{{ e.details.safety_attempt }}</code>. Completion is unconfirmed. Rescan the backup directory before retrying.</p>{% endif %}{% if e.details.temporary_database and not e.details.temporary_database_released %}<p>Temporary database: {{ e.details.temporary_database }} (inspect if interrupted)</p>{% endif %}{% if e.details.temporary_archive and e.state != 'succeeded' %}<p>Temporary archive name: {{ e.details.temporary_archive }} (if still present)</p>{% endif %}
+      </div>
+    </details>
+  </div>
+</article>

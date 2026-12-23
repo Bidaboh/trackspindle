@@ -2,15 +2,32 @@
 import uuid
 from contextlib import contextmanager
 from django.contrib.auth.decorators import login_required
-from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Q
 from django.http import HttpResponse,HttpResponseForbidden
 from django.shortcuts import render,redirect,get_object_or_404
 from django.views.decorators.http import require_POST
 from . import identity,matching,retention
-from .pagination import page as keyset_page
+from .artist_browse import artists, artist_detail, artist_merge
+from .album_browse import groups, group_detail, group_merge
 from .models import Album,Artist,ArtistAlias,Control,Edition,Event,ExternalIdentity,FileOperation,Job,MaintenanceEvent,Recording,Track
+
+def maintenance_blockers(control):
+    """Advisory on GET. Repeated under the shared control lock for writes."""
+    from .metadata_requests import active
+    reasons = []
+    if not control.paused:
+        reasons.append('Pause processing before saving.')
+    if Job.objects.filter(state='running').exists():
+        reasons.append('Wait for active jobs to finish.')
+    if FileOperation.objects.filter(state__in=['pending', 'conflict']).exists():
+        reasons.append('Resolve unfinished file operations.')
+    if MaintenanceEvent.objects.filter(state__in=['queued', 'running']).exclude(kind='permanent_reconcile').exists():
+        reasons.append('Wait for maintenance to finish.')
+    if active().exists():
+        reasons.append('Finish or stop active metadata requests first.')
+    return reasons
+
 
 @contextmanager
 def maintenance():
@@ -18,10 +35,9 @@ def maintenance():
     # Control row serializes admission/resume; no worker may still be running.
     with retention.resource_lock('native-discovery-settings'),transaction.atomic():
         control=Control.objects.select_for_update().get(pk=1)
-        if not control.paused or Job.objects.filter(state='running').exists() or FileOperation.objects.filter(state__in=['pending','conflict']).exists() or MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists():
-            raise ValueError('Pause and drain processing and finish pending maintenance/file operations first')
-        from .metadata_requests import active
-        if active().exists():raise ValueError('Finish or stop active metadata requests first')
+        blockers = maintenance_blockers(control)
+        if blockers:
+            raise ValueError(' '.join(blockers))
         identity.lock_key('native-catalog-identity')
         yield
 
@@ -36,40 +52,6 @@ def named_artist(name):
     if len(matches)>1:
         raise ValueError('Several artists have this name; use the artist merge page to resolve them')
     return matches[0] if matches else Artist.objects.create(name=name,normalized_name=matching.normalize(name)[:512],provenance={'source':'manual'})
-
-@login_required
-def artists(request):
-    q=request.GET.get('q','').strip()
-    qs=Artist.objects.filter(merged_into__isnull=True)
-    if q:
-        qs=qs.filter(Q(normalized_name__startswith=matching.normalize(q)[:512])|Q(artistalias__normalized_name__startswith=matching.normalize(q)[:512])).distinct()
-    page=keyset_page(qs,request,('normalized_name','pk'))
-    return render(request,'native/artists.html',{'page':page,'query':q,'section':'artists'})
-
-@login_required
-def artist_detail(request,pk):
-    row=get_object_or_404(Artist,pk=pk)
-    if row.merged_into_id:
-        return redirect('artist',pk=row.merged_into_id)
-    editions=Edition.objects.filter(album_artist=row).order_by('pk')
-    page=Paginator(editions,50).get_page(request.GET.get('page'))
-    return render(request,'native/artist.html',{'artist':row,'page':page,'section':'artists'})
-
-@login_required
-def groups(request):
-    q=request.GET.get('q','').strip()
-    qs=Album.objects.filter(merged_into__isnull=True).select_related('artist')
-    if q:qs=qs.filter(Q(title__icontains=q)|Q(artist__name__icontains=q))
-    page=keyset_page(qs,request,('pk',))
-    return render(request,'native/groups.html',{'page':page,'query':q,'section':'albums'})
-
-@login_required
-def group_detail(request,pk):
-    row=get_object_or_404(Album.objects.select_related('artist'),pk=pk)
-    if row.merged_into_id:
-        return redirect('album-group',pk=row.merged_into_id)
-    page=Paginator(Edition.objects.filter(album=row).order_by('pk'),50).get_page(request.GET.get('page'))
-    return render(request,'native/group.html',{'album':row,'page':page,'section':'albums'})
 
 @login_required
 @require_POST

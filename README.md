@@ -1,10 +1,10 @@
+<p align="center"><img src="music_manager/static/brand/trackspindle.svg" width="112" alt="TrackSpindle icon"></p>
+
 # TrackSpindle
 
-Self-hosted music-library processing and management. TrackSpindle discovers
-music, assembles identity evidence, evaluates audio quality, retains eligible
-sources, assists manual review and prepares compatible playback and sharing
-outputs. It works with a local library; it is not a streaming or music
-download service.
+**Your music library, thoughtfully organized.** Self-hosted audio discovery, identity matching, quality assessment, review, library adoption and album preparation. Built for local music collections, not music downloads or streaming.
+
+[Installation](docs/INSTALL.md) · [How files are identified](docs/FILE_IDENTIFICATION.md) · [Alpha.2 changes](docs/ALPHA-2.md) · [Upgrade guide](docs/UPGRADING.md) · [First public prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) · [Report an issue](https://github.com/Bidaboh/trackspindle/issues)
 
 ## What it does
 
@@ -23,11 +23,54 @@ settings, users and operational history are stored in PostgreSQL. Existing
 permanent libraries are observed without assuming that files belong to the
 application. The raw directory is never automatically deleted.
 
+## A look at TrackSpindle
+
+The screenshots below show the development interface. The published `0.1.0-alpha.1` release has an earlier layout.
+
+### Monitor processing
+
+Use the dashboard to pause new work, check whether media writes are enabled and see how long the queue might take.
+
+![Dashboard with processing controls, media settings and estimated queue time](docs/screenshots/dashboard.png)
+
+<details>
+<summary><strong>Worker Manager</strong> · Set concurrency and choose which jobs can run</summary>
+
+Manual mode uses a fixed count. Adaptive mode treats that count as a ceiling. When the only worker is publishing an album, a second worker can pick up ready jobs if the ceiling and resource conditions allow.
+
+![Worker Manager showing four active slots in manual mode, allowed job types and resource pressure](docs/screenshots/workers.png)
+
+</details>
+
+<details>
+<summary><strong>Processing Details</strong> · Follow one file from analysis to review</summary>
+
+Open a job to see the current task, its last saved checkpoint and the evidence behind its quality assessment. In this example, the scanner flagged the audio as suspicious despite its high sample rate.
+
+![Processing Details showing fingerprinting in progress and a suspicious lossless verdict for 24-bit AIFF](docs/screenshots/processing.png)
+
+When TrackSpindle needs your input, the job explains why and links directly to the pending review.
+
+![An identity decision request with the next step and an Open Review button](docs/screenshots/decision.png)
+
+</details>
+
+### Resolve a track identity
+
+Compare the source tags and recording evidence with a proposed release. Here the album artist differs and the source has no release country.
+
+![Review Audio comparing a MusicBrainz placement with the file’s album artist, country and acoustic evidence](docs/screenshots/review.png)
+
+For an album, open **Related reviews** and add pending files from the same folder. **Select all suggested tracks** fills unassigned rows on the visible page while preserving your choices. Check warnings and shared positions, then preview and confirm up to 25 placements at a time.
+
 ## Getting started
 
-See [installation](docs/INSTALL.md) for a **new isolated source installation**,
+See [installation](docs/INSTALL.md) for a **new independent installation**, from source or the released Linux amd64 image,
 first administrator, configuration, backup and update guidance. Start with
-a read-only music mount and a paused processing queue.
+a read-only music mount and a paused processing queue. New builds of this source
+guide the first superuser through browser setup using a one-time code from private
+container logs or the configuration folder. Discovery waits for a separate first
+start. The published alpha.1 image still uses command-line setup.
 
 This is development-stage software. Use copies of files and a fresh
 database until the workflow is suitable for your use. Format coverage,
@@ -55,10 +98,6 @@ For ordinary support and bug reports, use the
 [issue tracker](https://github.com/Bidaboh/trackspindle/issues).
 Do not include private library data. Follow [security guidance](SECURITY.md) for vulnerabilities rather than using public issues.
 
-The source repository is public; main is a development preview, not an
-announced stable release. The first candidate source version is
-`0.1.0-alpha.1` (see [VERSION](VERSION)). No supported prebuilt image or release is
-advertised yet. The initial image target is Linux amd64 on GitHub Container
-Registry. See [versioning](docs/VERSIONING.md) and
+The first public prerelease is **0.1.0-alpha.1**, available for Linux amd64 on GHCR. The release includes corresponding source and notices, plus a manifest. Pin the reviewed image to `ghcr.io/bidaboh/trackspindle@sha256:ecb7e5ef350a7f3e79176da4143713558b277abf7a5cfa08d0c25eac4c6625fa`. Source changes after that tag are not part of the published image. The project is alpha software, not a stable release. See [versioning](docs/VERSIONING.md) and
 [image release preparation](docs/RELEASING.md) for the release numbering, build and distribution policy.
 

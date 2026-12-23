@@ -11,7 +11,8 @@
         <span class="worker-note-mover"><span class="worker-note">♫</span></span>
       </span>
     {% endif %}
-    <progress max="100" value="{{ job.progress }}" aria-label="Recorded processing progress">{{ job.progress }}%</progress>
+    <span class="worker-fill-track" aria-hidden="true"><span class="worker-fill" style="width:{{ job.progress }}%"></span></span>
+    <progress class="worker-semantic-progress" max="100" value="{{ job.progress }}" aria-label="Recorded processing progress">{{ job.progress }}%</progress>
   </span>
   <span class="worker-percent">{{ job.progress }}%</span>
   <span class="worker-equalizer" aria-hidden="true"><i></i><i></i><i></i><i></i></span>

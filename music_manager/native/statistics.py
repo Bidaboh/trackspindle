@@ -2,12 +2,14 @@
 from datetime import datetime, timedelta, timezone as utc
 from time import monotonic
 
+from django.db import transaction
 from django.db.models import Count, Sum, Min, Q
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
-from .models import (Artist, AudioAsset, Edition, Job, Location, ProviderCache,
-                     Publication, Review, Statistics, StatisticsDirty, Track)
+from . import identification_stats, audio_stats, collection_stats, composition, operational_stats
+from .models import (Artist, Attempt, AudioAsset, Edition, Job, Location, ProviderCache,
+                     Publication, Review, Statistics, StatisticsDay, StatisticsDirty, Track)
 
 
 def grouped(query, *keys):
@@ -48,31 +50,60 @@ def jobs_snapshot():
     counts=Job.objects.filter(finished_at__gte=start,finished_at__lte=now).annotate(
         day=TruncDate('finished_at',tzinfo=utc.utc)).values('day').annotate(count=Count('pk')).order_by('day')
     values={row['day'].isoformat():row['count'] for row in counts}
-    return {'jobs':grouped(Job.objects,'state'),'finish_days':[
+    return {'blockers':operational_stats.blockers(),'jobs':grouped(Job.objects,'state'),'finish_days':[
         {'label':(start+timedelta(days=i)).date().isoformat(),'count':values.get((start+timedelta(days=i)).date().isoformat(),0)}
         for i in range(14)],'finish_counted_at':now.isoformat()}
 
 
 
-# One aggregate per turn. Capture the most volatile counts last.
+def publication_snapshot():
+    # A successful edition can have several profiles, including disabled ones.
+    return {'publications': grouped(Publication.objects, 'state', 'profile_id'),
+            'published_editions': Publication.objects.filter(state='published')
+                                  .values('edition_id').distinct().count()}
+
+
+def review_snapshot():
+    # Reuse the review invalidation cycle for current pending cases. Exclude
+    # empty grouping keys and count a job once even if it has older decisions.
+    data=operational_stats.reviews()
+    data['single_identity_groups']=(Review.objects.filter(
+        state='pending', job__state='review',job__step='identity_review',
+        job__albumobservation__album__gt='').values('job__albumobservation__album')
+        .annotate(cases=Count('job',distinct=True)).filter(cases=1).count())
+    return data
+
+
+# One aggregate group per turn. Capture the most volatile counts last.
 STEPS = (
     lambda: {'artists': Artist.objects.filter(merged_into__isnull=True).count()},
     lambda: {'editions': Edition.objects.count()},
     lambda: {'tracks': Track.objects.count()},
     assets,
     lambda: {'locations': grouped(Location.objects.filter(present=True), 'role')},
-    lambda: {'publications': grouped(Publication.objects, 'state', 'profile_id')},
-    lambda: {'reviews': grouped(Review.objects, 'state')},
+    collection_stats.collect,
+    audio_stats.AudioPass,
+    composition.editions,
+    composition.artists,
+    composition.genres,
+    composition.types,
+    composition.registrations,
+    publication_snapshot,
+    identification_stats.snapshot,
+    review_snapshot,
+    operational_stats.attempts,
     cache_snapshot,
     jobs_snapshot,
 )
 
 
-LABELS = ('Artists', 'Editions', 'Tracks', 'Audio assets', 'Locations', 'Publications',
-          'Reviews', 'Provider cache', 'Jobs')
+LABELS = ('Artists', 'Editions', 'Tracks', 'Audio assets', 'Locations', 'Retention', 'Audio characteristics',
+          'Edition mix', 'Artist rankings', 'Genres', 'Release types', 'Registrations', 'Publications',
+          'Identification', 'Reviews', 'Attempts', 'Provider cache', 'Jobs')
 
 
-SOURCES = (Artist, Edition, Track, AudioAsset, Location, Publication, Review, ProviderCache, Job)
+SOURCES = (Artist, Edition, Track, AudioAsset, Location, 'coverage', 'audio',
+           'edition_mix', 'artist_mix', 'genres', 'types', 'calendar', Publication, 'identification', Review, Attempt, ProviderCache, Job)
 
 
 def reusable_cache(data, now):
@@ -85,6 +116,23 @@ def reusable_cache(data, now):
 def health(state, index=0, **extra):
     Statistics.objects.update_or_create(pk='library_health', defaults={'data': {
         'state': state, 'completed': index, 'total': len(STEPS), **extra}})
+
+
+@transaction.atomic
+def publish_snapshot(snapshot):
+    # Keep growing calendars out of the library row read by other pages.
+    data = snapshot.copy()
+    calendar = data.pop('calendar')
+    row, _ = Statistics.objects.update_or_create(pk='library', defaults={'data': data})
+    Statistics.objects.update_or_create(pk='registration_calendar', defaults={'data': calendar})
+    coverage = data['coverage']
+    daily = {key: data[key] for key in ('artists', 'editions', 'tracks', 'assets', 'asset_bytes', 'published_editions')}
+    daily.update(complete=coverage['complete'],
+                 retained=coverage['genuine'] + coverage['inconclusive'],
+                 scope=coverage['scope'])
+    day = row.refreshed_at.astimezone(utc.utc).date()
+    StatisticsDay.objects.update_or_create(day=day, defaults={'recorded_at': row.refreshed_at, 'data': daily})
+    return row
 
 
 class Collector:
@@ -103,6 +151,8 @@ class Collector:
         self.data = {}
         self.next_step = 0
         self.busy_since = None
+        self.audio_pass = None
+        self.audio_seconds = 0
 
     def due(self, config):
         """Check timers before querying the database for maintenance conflicts."""
@@ -117,8 +167,14 @@ class Collector:
         age = (timezone.now() - self.completed).total_seconds()
         return age < 0 or age >= config['STATISTICS_REFRESH_SECONDS']
 
-    def collect_step(self):
-        source = SOURCES[self.index]._meta.model_name
+    def collect_step(self, config):
+        model = SOURCES[self.index]
+        source = model if isinstance(model, str) else model._meta.model_name
+        if source == 'audio' and self.audio_pass is not None:
+            # Do not clear any invalidations raised since the first page.
+            if audio_stats.scope(self.audio_pass.config) == audio_stats.scope(config):
+                return self.advance_audio()
+            self.audio_pass = None
         # Consume *before* counting, in a separate short transaction. A
         # concurrent change either precedes our count or leaves a new flag.
         # Evict first so an exception cannot revive a stale value on retry.
@@ -126,17 +182,38 @@ class Collector:
         checked_at = timezone.now()
         removed, _ = StatisticsDirty.objects.filter(source=source).delete()
         reused = previous is not None and not removed
-        if reused and SOURCES[self.index] is ProviderCache:
+        if source == 'audio' and not (reused and previous['audio']['scope'] == audio_stats.scope(config)):
+            self.audio_pass = STEPS[self.index](config)
+            return self.advance_audio()
+        if reused and source == 'coverage':
+            reused = previous['coverage']['scope'] == collection_stats.scope(config)
+        if reused and model is ProviderCache:
             reused = reusable_cache(previous, checked_at)
             if reused:
                 previous = {**previous, 'cache_counted_at': checked_at.isoformat()}
-        if reused and SOURCES[self.index] is Job:
+        if reused and model is Attempt:
+            reused = datetime.fromisoformat(previous['attempt_counted_at']).date() == checked_at.date()
+        if reused and model is Job:
             reused = bool(previous.get('finish_counted_at') and
                 datetime.fromisoformat(previous['finish_counted_at']).date()==checked_at.date())
-        result = previous if reused else STEPS[self.index]()
+        if reused:
+            result = previous
+        elif source == 'coverage':
+            result = STEPS[self.index](config)
+        else:
+            result = STEPS[self.index]()
         self.previous[source] = result
         self.data.update(result)
         return reused
+
+    def advance_audio(self):
+        result = self.audio_pass.advance()
+        if result is None:
+            return None
+        self.previous['audio'] = result
+        self.data.update(result)
+        self.audio_pass = None
+        return False
 
     def tick(self, config):
         if not self.loaded:
@@ -152,8 +229,23 @@ class Collector:
         try:
             health('Counting', self.index, phase=LABELS[self.index])
             before = monotonic()
-            reused = self.collect_step()
+            reused = self.collect_step(config)
             seconds = monotonic() - before
+            if reused is None:
+                self.audio_seconds += seconds
+                if self.audio_pass.phase == 'assets':
+                    phase = 'Audio assets by role'
+                    processed = self.audio_pass.summaries['all'].count
+                else:
+                    phase = 'Collection placements'
+                    processed = sum(self.audio_pass.placement_counts.values())
+                health('Counting', self.index, phase=f'{phase} · {processed:,} counted')
+                if config['STATISTICS_BUSY_DELAY_SECONDS'] and Job.objects.filter(state='running').exists():
+                    self.busy_since = monotonic()
+                self.next_step = monotonic() + min(seconds, 60)
+                return
+            seconds += self.audio_seconds
+            self.audio_seconds = 0
             self.data['timings'].append({'phase': LABELS[self.index], 'seconds': round(seconds, 3), 'reused': reused})
             self.index += 1
             if self.index < len(STEPS):
@@ -167,7 +259,7 @@ class Collector:
                 return
             self.data['count_seconds'] = round(sum(row['seconds'] for row in self.data['timings']), 3)
             self.data['collection_seconds'] = round(monotonic() - self.started, 1)
-            row, _ = Statistics.objects.update_or_create(pk='library', defaults={'data': self.data})
+            row = publish_snapshot(self.data)
             self.completed = row.refreshed_at
             health('Complete', len(STEPS))
             self.reset()

@@ -3,8 +3,10 @@ import hashlib
 import json
 import re
 import subprocess
-from .formats import lossless_family, wavpack_pure
+from .formats import lossless_family, supported_lossy, wavpack_pure
 EXTENSIONS = {'.flac','.aiff','.aif','.aifc','.wav','.wave','.m4a','.mp4','.ape','.wv','.wma'}
+LOSSY_FAMILIES = frozenset({'mp3','aac','ogg','opus','wma'})
+LOSSY_NOT_APPLICABLE = 'LOSSY_AUDIO_NOT_APPLICABLE'
 PCM_VERSION = 'integer-mono-stereo-s32le-v1'
 LOCAL_INPUT = ['-protocol_whitelist','file,pipe','-format_whitelist','flac,mp3,aiff,wav,mov,mp4,m4a,3gp,3g2,mj2,aac,ogg,ape,wv,asf,matroska,webm']
 
@@ -12,11 +14,16 @@ def require(ok, message):
     if not ok:
         raise ValueError(message)
 
+from . import worker_runtime
+
+
 def command(args, timeout):
-    out = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout)
+    label = 'FFprobe: inspect stream' if str(args[0]).endswith('ffprobe') else 'FFmpeg: decode audio'
+    out = worker_runtime.run(label, subprocess.run, [str(a) for a in args], capture_output=True, text=True, timeout=timeout, result=lambda v: 'Exit OK' if v.returncode == 0 else 'Decoder failed')
     require(out.returncode == 0, 'Audio tool failed: ' + out.stderr[-2000:])
     return out.stdout
 
+@worker_runtime.decorate('Exact lossless PCM fingerprint', lambda v: 'Fingerprint ready' if v[0] else 'Not applicable')
 def pcm(path, ffmpeg, ffprobe, timeout=180):
     # Do not apply canonical lossless matching to compressed lossy or float PCM.
     if path.suffix.lower() not in EXTENSIONS:
@@ -26,8 +33,12 @@ def pcm(path, ffmpeg, ffprobe, timeout=180):
     if len(streams) != 1 or any(s.get('codec_type')=='video' and not s.get('disposition',{}).get('attached_pic') for s in data['streams']):
         return None, 'EXPECTED_ONE_AUDIO_STREAM'
     a = streams[0]
-    formats = set(data['format']['format_name'].split(','))
-    family = lossless_family(path.suffix.lower(), a.get('codec_name'), data['format']['format_name'])
+    container = data['format']['format_name']
+    extension = path.suffix.lower()
+    codec = a.get('codec_name')
+    if supported_lossy(extension,codec,container):
+        return None, LOSSY_NOT_APPLICABLE
+    family = lossless_family(extension,codec,container)
     if family == 'wavpack' and not wavpack_pure(path): return None, 'HYBRID_OR_INVALID_WAVPACK'
     if not family or a.get('sample_fmt') not in ('s16','s16p','s32','s32p'):
         return None, 'UNSUPPORTED_INTEGER_AUDIO'
@@ -48,6 +59,20 @@ def pcm(path, ffmpeg, ffprobe, timeout=180):
     return dict(version=PCM_VERSION, sample_rate=rate, channels=n, layout=layout,
                 pcm_sha256=match[1].lower()), None
 
+
+
+def display_reason(analysis):
+    # Existing v2 checkpoints used UNSUPPORTED_CONTAINER for valid lossy
+    # extensions and UNSUPPORTED_INTEGER_AUDIO for valid lossy MP4/ASF.
+    # Present the correct meaning without changing the historical evidence.
+    if not isinstance(analysis,dict):
+        return ''
+    reason=analysis.get('pcm_reason')
+    technical=analysis.get('technical') or {}
+    if (not analysis.get('canonical_pcm') and technical.get('format_family') in LOSSY_FAMILIES
+            and reason in (LOSSY_NOT_APPLICABLE,'UNSUPPORTED_CONTAINER','UNSUPPORTED_INTEGER_AUDIO')):
+        return 'Not applicable: exact lossless PCM matching is not performed for native lossy audio.'
+    return reason or ''
 
 
 def key(result):

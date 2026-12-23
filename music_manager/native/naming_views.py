@@ -1,103 +1,161 @@
-"""Staff-reviewed configuration, with exact proposed paths and a stale revision fence."""
+"""Independent naming policies with an explicit, signed one-role decision."""
 import hashlib
 import json
 import os
-from types import SimpleNamespace
+
 from django.contrib.auth.decorators import login_required
 from django.core import signing
 from django.core.exceptions import ValidationError
 from django.http import Http404, HttpResponseForbidden
-from django.shortcuts import render, redirect
+from django.shortcuts import redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
-from . import naming, configuration
-from .catalog_views import maintenance
-from .models import Setting, Event
 
-LABELS={'jellyfin':'Jellyfin','pre-share':'Pre-share','share':'Share'}
+from . import configuration, naming
+from .catalog_views import maintenance, maintenance_blockers
+from .models import Control, Event, Setting
+from .naming_examples import (DEFAULT_PROFILE, FILENAMES, FOLDERS, LABELS,
+                              PROFILES, SAMPLES, STARTERS, comparison, example)
 
-def state(role):
-    key=naming.KEYS[role]
-    config=configuration.effective()
-    saved=Setting.objects.filter(pk=key).first()
-    revision=hashlib.sha256(json.dumps([config[key],saved.updated_at.isoformat() if saved else None,
-        config[configuration.ROLES[role]]],sort_keys=True).encode()).hexdigest()
-    return config[key],revision,'Saved override' if saved else 'Environment' if key in os.environ else 'Default'
 
-def examples(role,rule):
-    rows=[]
-    for label,artist,album,date,disc,track,title,track_credit,local,multi in (
-        ('Single disc','Example Artist','First Album','2026',1,1,'Opening','Example Artist',False,False),
-        ('Compilation · multiple discs','Various Artists','Collection','2002',2,3,'Night Drive','Guest Artist',False,True),
-        ('Missing year','Example Artist','Undated recording','',1,2,'Second Track','',False,False),
-        ('Local draft · distinct UUID','Local Artist','Expanded edition','',2,15,'Bonus Track','',True,True),
-    ):
-        edition=SimpleNamespace(album_artist_credit=artist,title=album,date=date,pk='11111111-2222-4333-8444-555555555555',local_state='draft' if local else '')
-        t=SimpleNamespace(edition=edition,disc=disc,position=track,title=title,manual_fields=[],provenance={'track_artist_credit':track_credit},
-                          recording=SimpleNamespace(manual_fields=[],artist=None))
-        try:
-            ext='.flac'
-            if rule['preset']=='custom':
-                path=naming.relative(t,ext,rule)
-            elif local:
-                path=f'{artist}/{album} [Local {edition.pk}]/{disc}-{track:02d} - {title}{ext}'
-            elif not date:
-                raise ValueError('Release year required by Legacy layout')
-            elif role=='share':
-                path=f'{artist}/({date}) {album}/{disc}-{track:02d} - {title}{ext}'
-            else:
-                number=f'{disc}-{track:02d}' if multi else f'{track:02d}'
-                path=f'{artist}/{album} ({date})/{number} - {title}{ext}'
-            if role=='share':path='flac-24bit/'+path
-            rows.append({'label':label,'path':path})
-        except ValueError as exc:
-            rows.append({'label':label,'error':str(exc)})
-    return rows
+def fallback(role):
+    key = naming.KEYS[role]
+    origin = 'Environment' if key in os.environ else 'Default'
+    try:
+        return naming.validate(os.environ.get(key, naming.LEGACY)), origin
+    except (TypeError, ValueError, RecursionError):
+        # A saved override can mask an invalid environment policy.
+        return None, origin
+
+
+def snapshot(role):
+    config = configuration.effective()
+    keys = [*naming.KEYS.values(), *(configuration.ROLES[r] for r in LABELS)]
+    records = Setting.objects.in_bulk(keys)
+
+    def effective(key):
+        # Render labels, roots and revisions from one read of the relevant overrides.
+        value = records[key].value if key in records else os.environ.get(key, configuration.DEFAULTS[key])
+        return configuration.validate(key, value)
+
+    cards = []
+    for name, label in LABELS.items():
+        key = naming.KEYS[name]
+        record = records.get(key)
+        origin = 'Saved override' if record else 'Environment' if key in os.environ else 'Default'
+        rule = effective(key)
+        card = {'role': name, 'label': label, 'rule': rule, 'origin': origin,
+                'root': effective(configuration.ROLES[name])}
+        cards.append(card)
+        if name == role:
+            active = card
+            stamp = record.updated_at.isoformat() if record else None
+    revision = hashlib.sha256(json.dumps([active, stamp], sort_keys=True).encode()).hexdigest()
+    return active, revision, cards, config['MEDIA_WRITE_ENABLED']
+
+
+def blockers():
+    control = Control.objects.filter(pk=1).first()
+    return maintenance_blockers(control) if control else ['Processing state unavailable. Reload before saving.']
+
+
+def proposal(role, active, draft, clear):
+    if not clear:
+        return naming.validate(draft), 'Saved override'
+    if active['origin'] != 'Saved override':
+        raise ValueError('There is no saved override to clear.')
+    rule, origin = fallback(role)
+    if rule is None:
+        raise ValueError('The environment policy is invalid. Correct it before clearing the override.')
+    return rule, origin
+
+
+def commit(request, role, revision, draft, profile, salt):
+    reviewed = signing.loads(request.POST.get('ticket', ''), salt=salt, max_age=900)
+    clear = request.POST.get('clear') == '1'
+    with maintenance():
+        active, now, _, _ = snapshot(role)
+        if now != revision:
+            raise ValueError('The naming policy or destination root changed. Review the current policy again.')
+        rule, origin = proposal(role, active, draft, clear)
+        if reviewed != [role, now, draft, profile, clear, rule, origin]:
+            raise ValueError('The draft, profile or fallback changed. Review again before saving.')
+        key = naming.KEYS[role]
+        if clear:
+            Setting.objects.filter(pk=key).delete()
+        else:
+            Setting.objects.update_or_create(pk=key, defaults={'value': rule})
+        Event.objects.create(kind='naming_setting', message='Output naming changed without moving existing files',
+                             data={'role': role, 'old': active['rule'], 'new': rule,
+                                   'actor': request.user.pk, 'cleared': clear})
+
 
 @login_required
 @never_cache
-@require_http_methods(['GET','POST'])
+@require_http_methods(['GET', 'POST'])
 def settings(request, role):
-    if role not in naming.KEYS:raise Http404
-    current,revision,origin=state(role)
-    proposed=current
-    error=''
-    ticket=''
-    clearing=False
-    salt=f'native.naming.{request.user.pk}.{request.session.session_key}'
-    if request.method=='POST':
-        if not request.user.is_staff:return HttpResponseForbidden()
-        action=request.POST.get('action')
+    if role not in LABELS:
+        raise Http404
+    post = request.method == 'POST'
+    if post and not request.user.is_staff:
+        return HttpResponseForbidden()
+    active, revision, cards, writes = snapshot(role)
+    current = active['rule']
+    action = request.POST.get('action', '') if post else ''
+    profile = (request.POST if post else request.GET).get('profile', DEFAULT_PROFILE)
+    invalid_profile = profile not in PROFILES
+    if invalid_profile:
+        profile = DEFAULT_PROFILE
+    draft = {'preset': current['preset'], 'folder': current['folder'] or naming.DEFAULT_CUSTOM['folder'],
+             'filename': current['filename'] or naming.DEFAULT_CUSTOM['filename']}
+    if post:
+        draft = {key: request.POST.get(key, '') for key in draft}
+    context = {'section': 'settings', 'active': active, 'role': role, 'label': LABELS[role],
+               'current': current, 'cards': cards, 'expected': revision, 'draft': draft,
+               'profile': profile, 'profiles': PROFILES, 'writes': writes,
+               'samples': [row[0] for row in SAMPLES], 'folder_tokens': FOLDERS,
+               'filename_tokens': FILENAMES, 'starters': STARTERS}
+    salt = f'native.naming.workspace.v1.{request.user.pk}.{request.session.session_key}'
+    error = ''
+    proposed = None
+    if post:
         try:
-            if action in ('preview','preview_clear'):
-                clearing=action=='preview_clear'
-                if request.POST.get('expected')!=revision:
-                    raise ValueError('Naming settings changed. Reload and review the current policy.')
-                proposed=naming.validate(os.environ.get(naming.KEYS[role],naming.LEGACY) if clearing else {
-                    'preset':request.POST.get('preset'),'folder':request.POST.get('folder',''),'filename':request.POST.get('filename','')})
-                ticket=signing.dumps([role,revision,proposed,clearing],salt=salt)
-            elif action=='save':
-                target,expected,proposed,clearing=signing.loads(request.POST.get('ticket',''),salt=salt,max_age=900)
-                if target!=role:raise ValueError('Review this role before saving')
-                proposed=naming.validate(proposed)
-                with maintenance():
-                    old,now,_=state(role)
-                    if now!=expected:raise ValueError('Naming settings changed. Review again.')
-                    if clearing:
-                        if naming.validate(os.environ.get(naming.KEYS[role],naming.LEGACY))!=proposed:
-                            raise ValueError('Environment changed. Review again.')
-                        Setting.objects.filter(pk=naming.KEYS[role]).delete()
-                    else:
-                        Setting.objects.update_or_create(pk=naming.KEYS[role],defaults={'value':proposed})
-                    Event.objects.create(kind='naming_setting',message='Output naming changed without moving existing files',
-                        data={'role':role,'old':old,'new':proposed,'actor':request.user.pk,'cleared':clearing})
-                return redirect('naming-settings',role=role)
-            else:raise ValueError('Choose preview or save the reviewed layout')
-        except (ValueError,ValidationError,signing.BadSignature,TypeError) as exc:
-            error=str(exc) if not isinstance(exc, signing.BadSignature) else 'Confirmation expired or invalid. Preview again.'
-            ticket=''
-    return render(request,'native/naming.html',{'section':'settings','role':role,'label':LABELS[role],
-        'roles':LABELS.items(),'current':current,'origin':origin,'expected':revision,'rule':proposed,
-        'example_rows':examples(role,proposed),'ticket':ticket,'clearing':clearing,'error':error,
-        'custom_folder':proposed['folder'] or naming.DEFAULT_CUSTOM['folder'],
-        'custom_filename':proposed['filename'] or naming.DEFAULT_CUSTOM['filename']})
+            if invalid_profile:
+                raise ValueError('Choose a supported Share example profile.')
+            if request.POST.get('expected') != revision:
+                raise ValueError('The policy or root changed. Reload and compare the current settings again.')
+            if action == 'save':
+                commit(request, role, revision, draft, profile, salt)
+                request.session['naming_saved'] = role
+                return redirect('naming-settings', role=role)
+            if action not in ('illustrate', 'preview', 'preview_clear', 'back'):
+                raise ValueError('Review a layout before saving.')
+            clear = action == 'preview_clear'
+            proposed, origin = proposal(role, active, draft, clear)
+            if action in ('preview', 'preview_clear'):
+                token = signing.dumps([role, revision, draft, profile, clear, proposed, origin],
+                                      salt=salt, compress=True)
+                context.update(ticket=token, clearing=clear, proposed=proposed,
+                               proposed_origin=origin, blockers=blockers(),
+                               rows=comparison(role, current, proposed, profile))
+                return render(request, 'native/naming_review.html', context)
+        except signing.BadSignature:
+            error = 'The confirmation expired or was invalid. Review again before saving.'
+        except (ValidationError, ValueError, TypeError) as exc:
+            error = str(exc)
+    elif request.user.is_staff:
+        proposed = current
+
+    context.update(error=error, rows=comparison(role, current, proposed, profile))
+    for card in cards:
+        card['examples'] = [example(card['role'], card['rule'], profile, sample) for sample in SAMPLES]
+    if action == 'illustrate':
+        return render(request, 'native/naming_paths.html', context)
+    if request.user.is_staff:
+        context['blockers'] = blockers()
+        if active['origin'] == 'Saved override':
+            context['fallback'], context['fallback_origin'] = fallback(role)
+    context['saved'] = not post and request.session.get('naming_saved') == role
+    if context['saved']:
+        request.session.pop('naming_saved', None)
+    return render(request, 'native/naming.html', context)

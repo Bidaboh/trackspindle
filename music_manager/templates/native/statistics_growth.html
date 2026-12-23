@@ -1,0 +1,85 @@
+<section class="detail-panel">
+  <h2>Collection growth</h2>
+  <form method="get" class="se-controls">
+    <input type="hidden" name="tab" value="growth">
+    <label>Period<select name="range" class="form-select">{% for key,label in ranges %}<option value="{{ key }}"{% if period == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>Snapshot metric<select name="metric" class="form-select">{% for key,label in metrics %}<option value="{{ key }}"{% if metric == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>Group by<select name="interval" class="form-select">{% for key,label in intervals %}<option value="{{ key }}"{% if interval == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>Rows<select name="size" class="form-select">{% for n in sizes %}<option{% if size == n %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+    <label>Custom start<input class="form-control" type="date" name="start" max="{{ today }}" value="{{ start }}"></label>
+    <label>Custom end<input class="form-control" type="date" name="end" max="{{ today }}" value="{{ end }}"></label>
+    <button class="dashboard-button dashboard-button-primary" type="submit">Apply</button>
+    <a class="dashboard-button" href="?tab=growth">Reset</a>
+  </form>
+  <p class="detail-help">Select Custom dates to use the start and end fields. Both dates are included. All periods use UTC.</p>
+  {% if range_error %}<p role="alert" class="alert alert-warning">{{ range_error }}</p>{% endif %}
+</section>
+{% if not range_error %}
+<div id="growth-results">
+  <div class="section-head flex-wrap mb-2">
+    <h2 class="m-0">{{ metric_name }} · {{ start }} – {{ end }}</h2>
+    <span class="detail-help">{{ observed_days }} of {{ days }} days observed</span>
+  </div>
+  <div class="se-metrics">
+    <div class="detail-stat"><span>First {{ metric_name|lower }} count</span><strong>{{ first_value }}</strong><span>{{ first_date|default:"No observation" }}</span></div>
+    <div class="detail-stat"><span>Latest {{ metric_name|lower }} count</span><strong>{{ last_value }}</strong><span>{{ last_date|default:"No observation" }}</span></div>
+    <div class="detail-stat"><span>Edition registrations</span><strong>{{ added }}</strong><span>{{ inferred }} with inferred dates</span></div>
+    <div class="detail-stat"><span>Asset registrations</span><strong>{{ registered }}</strong><span>Distinct catalog asset records</span></div>
+  </div>
+  {% if scope_warning %}<p class="alert alert-warning">Some retention observations used a different folder configuration. The chart and table mark those period values with *.</p>{% endif %}
+  <section class="detail-panel">
+    <h2>Observed {{ metric_name|lower }}</h2>
+    <p class="detail-help">The latest complete snapshot per UTC day is saved{% if first_observation %} starting {{ first_observation|date:'Y-m-d' }}{% endif %}. Each {{ unit }} shows its last observation within the range. A dash means no observation. Catalog edition and track totals include drafts. Completion and retention exclude them.</p>
+    {% if no_samples %}<p>No recorded observations for this period.</p>
+    {% else %}
+    <div class="table-responsive" tabindex="0" role="region" aria-label="Historical counts, oldest first on this page">
+      <ol class="se-audio-columns se-growth">{% for row in chart_rows %}
+        <li><strong>{{ row.value }}{% if row.changed %} *{% endif %}</strong>
+          <span class="se-column" aria-hidden="true">{% if row.samples %}<i style="height:{{ row.height }}"></i>{% endif %}</span>
+          <span>{{ row.label }}</span></li>{% endfor %}</ol>
+    </div>
+    {% endif %}
+    <p class="detail-help">Charts show this page in chronological order. Scale uses the full selected range. Today and the boundary periods may be partial.</p>
+  </section>
+  <section class="detail-panel">
+    <h2>Registrations by {{ unit }}</h2>
+    {% if calendar_ready %}
+      <p class="detail-help">Current catalog records grouped by their registration date. {{ unknown }} editions across the catalog have no known date and are excluded. These counts can predate daily observations.</p>
+      <div class="se-line"><span class="se-legend">Editions</span><span class="se-legend se-asset">Audio assets</span></div>
+      <div class="table-responsive" tabindex="0" role="region" aria-label="Registrations, editions then assets">
+        <ol class="se-audio-columns se-growth">{% for row in chart_rows %}
+          <li><strong><span class="visually-hidden">Editions </span>{{ row.added }} / <span class="visually-hidden">Assets </span>{{ row.assets }}</strong>
+            <span class="se-column se-double" aria-hidden="true"><i style="height:{{ row.edition_height }}"></i><i style="height:{{ row.asset_height }}"></i></span>
+            <span>{{ row.label }}</span></li>{% endfor %}</ol>
+      </div>
+      <details><summary>Cumulative edition registrations</summary>
+        <p class="detail-help">Running total of dated edition records still in the catalog, including inferred registrations before and within the selected period.</p>
+        <div class="table-responsive" tabindex="0" role="region" aria-label="Cumulative registrations">
+          <ol class="se-audio-columns">{% for row in chart_rows %}<li><strong>{{ row.cumulative }}</strong>
+            <span class="se-column" aria-hidden="true"><i style="height:{{ row.cumulative_height }}"></i></span><span>{{ row.label }}</span></li>{% endfor %}</ol>
+        </div>
+      </details>
+    {% else %}<p>Waiting for a completed registration snapshot.</p>{% endif %}
+  </section>
+  {% if has_growth %}
+  <section class="detail-panel">
+    <h2>Period details</h2>
+    <p class="detail-help">Newest first. Cumulative editions include known registrations before this range. Inferred dates are included in registrations.{% if sparse %} Periods with neither a registration nor a snapshot are omitted.{% endif %}</p>
+    <div class="table-responsive"><table class="table se-table" aria-label="Registration and observation history">
+      <thead><tr><th scope="col">{{ unit|capfirst }}</th><th scope="col">Observed on</th><th scope="col">{{ metric_name }}</th><th scope="col">Editions added</th><th scope="col">Inferred</th><th scope="col">Cumulative editions</th><th scope="col">Assets added</th></tr></thead>
+      <tbody>{% for row in page %}<tr><th scope="row">{{ row.label }}</th><td>{{ row.observed|default:"—" }}</td><td>{{ row.value }}{% if row.changed %} *{% endif %}</td>
+        {% if calendar_ready %}<td>{{ row.added }}</td><td>{{ row.inferred }}</td><td>{{ row.cumulative }}</td><td>{{ row.assets }}</td>{% else %}<td colspan="4">Unavailable</td>{% endif %}
+      </tr>{% empty %}<tr><td colspan="7">No periods with data.</td></tr>{% endfor %}</tbody>
+    </table></div>
+    <div class="queue-pager">
+      <strong>Page {{ page.number }} of {{ page.paginator.num_pages }} · {{ page.paginator.count }} periods</strong>
+      <div role="navigation" aria-label="Growth history pages" class="dashboard-actions queue-page-links library-page-links">
+        {% if previous %}<a class="dashboard-button dashboard-button-small" href="{{ previous }}">Previous Page</a>{% else %}<button class="dashboard-button dashboard-button-small" disabled>Previous Page</button>{% endif %}
+        {% for n,url in nearby %}<a class="dashboard-button dashboard-button-small{% if n == page.number %} dashboard-button-primary{% endif %}" href="{{ url }}"{% if n == page.number %} aria-current="page"{% endif %}>{{ n }}</a>{% endfor %}
+        {% if following %}<a class="dashboard-button dashboard-button-small" href="{{ following }}">Next Page</a>{% else %}<button class="dashboard-button dashboard-button-small" disabled>Next Page</button>{% endif %}
+      </div>
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endif %}

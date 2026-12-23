@@ -1,4 +1,5 @@
 """Edition jobs in the common queue; complete staged albums installed without overwrite."""
+from . import worker_runtime
 from contextlib import ExitStack,contextmanager
 import ctypes
 from collections import Counter
@@ -23,6 +24,47 @@ from .models import MetadataCopy, AudioAsset, Control, Edition, Event, ExternalI
 
 log=logging.getLogger(__name__)
 
+def source_eligibility_issue(asset):
+    """Return the existing publication-screening issue, using recorded evidence only."""
+    if not upgrades.eligible_lossless(asset):
+        return 'The retained copy lacks valid lossless screening for publication.'
+    absent=[label for field,label in (('effective_bit_depth','effective bit depth'),
+            ('sample_rate','sample rate'),('channels','channel count')) if not asset.technical.get(field)]
+    return 'A screened source lacks ' + ', '.join(absent) + '.' if absent else ''
+
+
+def catalog_source_choice(track, options, parents):
+    """Existing per-placement publication decision. Options are screened, ordered by first location.
+    Never inspect live bytes, infer lineage, select a different placement, or modify anything.
+    """
+    if not options:
+        return None, 'No eligible pre-share source is recorded as present in the configured directory.'
+    first=next(iter(options.values()))
+    if len(options)==1:
+        return first, 'Only one eligible byte version is available.'
+    preference=track.provenance.get('preferred_pre_share_asset')
+    chosen=next((v for v in options.values() if str(v.asset_id)==preference),None)
+    preferred=chosen is not None
+    if not chosen:
+        reference=parents.get((track.pk,first.asset_id),set())
+        related=reference | {first.asset_id}
+        if all(a in reference or parents.get((track.pk,a),set()) & related
+               for a in options if a!=first.asset_id):
+            chosen=next((v for v in options.values() if upgrades.verified_genuine(v.asset)),first)
+    if not chosen:
+        reason=('The saved preference is unavailable or ineligible. ' if preference else 'No preference is set. ')
+        return None, reason+f'{len(options)} eligible versions lack a common verified metadata-copy relationship for this track.'
+    for candidate in options.values():
+        better,upgrade=upgrades.comparison(candidate.asset,chosen.asset)
+        if better:
+            return None, 'Another version outranks the selected source. '+upgrade+'.'
+    if preferred:why='Saved preference. No competing version outranks it.'
+    elif upgrades.verified_genuine(chosen.asset):why='Verified genuine audio selected among related metadata copies.'
+    else:why='First eligible version among related metadata copies.'
+    if preference and not preferred:why='Saved preference unavailable. '+why
+    return chosen,why
+
+
 def source_map(edition,config,*,preview=False,decisions=None):
     """Use the same placement and non-downgrade rules for preview and publication."""
     if edition.local_state == 'draft' and not preview:
@@ -39,14 +81,14 @@ def source_map(edition,config,*,preview=False,decisions=None):
     issues={}
     for loc in rows.iterator():
         key=str(loc.track_id)
-        info=loc.asset.technical
-        if not upgrades.eligible_lossless(loc.asset):
-            issues.setdefault(key,'The retained copy lacks valid lossless screening for publication.')
-            continue
-        absent=[label for field,label in (('effective_bit_depth','effective bit depth'),
-                ('sample_rate','sample rate'),('channels','channel count')) if not info.get(field)]
-        if absent:
-            issues[key]='A screened source lacks ' + ', '.join(absent) + '.'
+        issue=source_eligibility_issue(loc.asset)
+        if issue:
+            # Preserve prior precedence: missing technical properties replace
+            # weaker screening diagnostics, not the reverse.
+            if upgrades.eligible_lossless(loc.asset):
+                issues[key]=issue
+            else:
+                issues.setdefault(key,issue)
             continue
         # The first path for identical bytes remains the worker's choice.
         by.setdefault(loc.track_id,{}).setdefault(loc.asset_id,loc)
@@ -70,41 +112,14 @@ def source_map(edition,config,*,preview=False,decisions=None):
             issues.setdefault(key,'No eligible pre-share source is recorded as present in the configured directory.')
             continue
         issues.pop(key,None)
-        first=next(iter(options.values()))
         if decisions is not None:
             decisions[track.pk]={'versions':len(options)}
-        if len(options)==1:
+        chosen,reason=catalog_source_choice(track,options,parents)
+        if chosen is not None:
             if decisions is not None:
-                decisions[track.pk]['why']='Only one eligible byte version is available.'
-            selected[track.pk]=first
+                decisions[track.pk]['why']=reason
+            selected[track.pk]=chosen
             continue
-        preference=track.provenance.get('preferred_pre_share_asset')
-        chosen=next((v for v in options.values() if str(v.asset_id)==preference),None)
-        preferred=chosen is not None
-        if not chosen:
-            reference=parents.get((track.pk,first.asset_id),set())
-            related=reference | {first.asset_id}
-            if all(a in reference or parents.get((track.pk,a),set()) & related
-                   for a in options if a!=first.asset_id):
-                chosen=next((v for v in options.values() if upgrades.verified_genuine(v.asset)),first)
-        if not chosen:
-            reason=('The saved preference is unavailable or ineligible. ' if preference else 'No preference is set. ')
-            reason+=f'{len(options)} eligible versions lack a common verified metadata-copy relationship for this track.'
-        else:
-            for candidate in options.values():
-                better,upgrade=upgrades.comparison(candidate.asset,chosen.asset)
-                if better:break
-            else:
-                if decisions is not None:
-                    if preferred:why='Saved preference. No competing version outranks it.'
-                    elif upgrades.verified_genuine(chosen.asset):
-                        why='Verified genuine audio selected among related metadata copies.'
-                    else:why='First eligible version among related metadata copies.'
-                    if preference and not preferred:why='Saved preference unavailable. '+why
-                    decisions[track.pk]['why']=why
-                selected[track.pk]=chosen
-                continue
-            reason='Another version outranks the selected source. '+upgrade+'.'
         conflicts.append(key)
         issues[key]=reason
     return tracks,selected,missing,conflicts,issues
@@ -173,10 +188,8 @@ def album_relative(edition,profile,config=None):
     if edition.local_state:
         return str(Path(profile) / retention.component(retention.album_artist_name(edition)) /
                    retention.local_folder(edition))
-    if not re.match(r'^\d{4}(?:-|$)',edition.date):
-        raise ValueError('Release year required for publication')
     artist=retention.component(retention.album_artist_name(edition))
-    return str(Path(profile)/artist/('('+edition.date[:4]+') '+retention.component(edition.title)))
+    return str(Path(profile)/artist/('('+naming.folder_year(edition)+') '+retention.component(edition.title)))
 
 def external(kind,entity):
     ids=list(ExternalIdentity.objects.filter(provider='musicbrainz',kind=kind,entity_id=entity).values_list('external_id',flat=True).distinct()[:2])
@@ -604,6 +617,7 @@ def prior_issue(pid,tracks,selected,manifest,assets,refresh_only,directory):
     return ''
 
 
+@worker_runtime.decorate('Build and verify publication profile')
 def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
     root=retention.role_root(config,'share')
     relative=album_relative(job.edition,pub.profile_id,config)
@@ -858,6 +872,7 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
             # Unknown or partial unrecorded outputs are not removed automatically.
             raise
 
+@worker_runtime.decorate('Publish eligible edition')
 def process(job,config):
     if not config['MEDIA_WRITE_ENABLED']:
         with transaction.atomic():

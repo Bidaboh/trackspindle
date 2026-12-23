@@ -1,0 +1,16 @@
+<div id="safety-copies">
+{% if last_restore.details.pre_restore_backup %}<p>Last completed restore · Safety backup <code data-backup-id>{{ last_restore.details.pre_restore_backup }}</code>. If the restored directory changed, check the previous directory for this pair.</p>{% endif %}
+{% for copy in safety_copies %}
+<section class="detail-panel">
+<h2>Pre-restore safety backup</h2>
+<p>Restore attempt · {{ copy.state }} · <code data-backup-id class="text-break">{{ copy.id }}</code></p>
+{% if copy.available %}
+<p>{{ copy.timestamp|default:copy.created }} · {{ copy.size|filesizeformat }}. The signed manifest and size match the record from the safety check. Each download rechecks the full archive hash. Keep both files together.</p>
+<p><a class="dashboard-button dashboard-button-small" href="{% url 'backup-download' copy.id 'dump' %}?safety={{ copy.manifest_hash }}">Download safety archive</a>
+<a class="dashboard-button dashboard-button-small" href="{% url 'backup-download' copy.id 'manifest' %}?safety={{ copy.manifest_hash }}">Download signed manifest</a></p>
+{% else %}
+{% include 'native/status_notice.html' with level="warning" title="Safety backup pair could not be matched" body="Check the previous directory, file permissions and signing key. Preserve both files." watch="safety-pair" only %}
+{% endif %}
+</section>
+{% empty %}<p>No safety pair with recorded read-back for the latest attempts. <a class="dashboard-button dashboard-button-small" href="?tab=history&amp;kind=restore">Check restore history</a> before retrying.</p>{% endfor %}
+</div>

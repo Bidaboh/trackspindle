@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+{% block page_title %}Approved suggestions · {% endblock %}
+{% block content %}
+<div class="detail-page text-break">
+  <p><a href="{% url 'settings' %}#identification">Music identification</a>{% if item %} · <a href="{% url 'associations' %}">All saved suggestions</a>{% endif %}</p>
+  <h1 class="page-heading">Approved suggestions</h1>
+  <p>Save a completed human approval from Review Audio to highlight a matching candidate in future reviews. This cannot approve files, change tags or choose an edition. Earlier reviews keep their original evidence.</p>
+  {% if item %}
+    <section class="detail-panel">
+      <h2>{{ item.title }} · {{ item.artist|default:"Unknown artist" }}</h2>
+      <p>{{ item.album }} · Disc {{ item.disc }} · Track {{ item.position }}</p>
+      <p>Approval #{{ item.decision.pk }} · {{ item.decision.created_at }} · <a href="{% url 'review' item.decision.review_id %}">Open original review</a></p>
+      <p>Current scope · <strong>{{ item.current }}</strong></p>
+      {% if item.choices %}
+      <form method="post">{% csrf_token %}
+        <input type="hidden" name="ticket" value="{{ item.ticket }}">
+        <fieldset><legend>New scope</legend>
+        {% for value,label in item.choices %}<label class="d-block"><input required type="radio" name="scope" value="{{ value }}"> {{ label }}</label>{% endfor %}
+        </fieldset>
+        <label class="d-block my-3"><input type="checkbox" name="confirm" value="yes" required> I confirm this change for future reviews.</label>
+        <button class="dashboard-button" type="submit">Save change</button>
+      </form>
+      {% else %}<p>No eligible change. The original approval must have a successful matching placement and evidence for that scope.</p>{% endif %}
+    </section>
+    <p>Suggestions recorded in reviews · {{ usage }}</p><h2>Change history</h2>
+    {% for event in history %}<p>{{ event.created_at }} · Staff #{{ event.data.actor }} · {{ event.data.previous }} → {{ event.data.scope }}</p>{% empty %}<p>No scope changes yet.</p>{% endfor %}
+  {% else %}
+    {% for entry in page %}
+      <section class="detail-panel"><h2 class="h5"><a href="{% url 'association-edit' entry.pk %}">{{ entry.title|default:"Track" }} · Approval #{{ entry.pk }}</a></h2>
+      <p>{% if entry.scope == 'bytes' %}Identical file{% elif entry.scope == 'album' %}Decoded audio and album tags{% elif entry.scope == 'edition_alias' %}Album alias and position{% elif entry.scope == 'continuous' %}Continuous numbering in original folder{% elif entry.scope == 'credit' %}Artist, album and title{% elif entry.scope == 'placement' %}Album credit and placement{% elif entry.scope == 'recording' %}Recording, album and track{% elif entry.scope == 'folder' %}Original folder and credit{% else %}Revoked{% endif %} · {{ entry.updated_at }}</p></section>
+    {% empty %}<p>No suggestions saved yet.</p>{% endfor %}
+  {% endif %}
+  {% with page=paging %}{% if page.has_previous %}<a class="text-nowrap" href="?page={{ page.previous_page_number }}">Previous Page</a>{% endif %} Page {{ page.number }} of {{ page.paginator.num_pages }} {% if page.has_next %}<a class="text-nowrap" href="?page={{ page.next_page_number }}">Next Page</a>{% endif %}{% endwith %}
+</div>
+{% endblock %}

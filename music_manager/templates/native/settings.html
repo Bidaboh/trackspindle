@@ -1,53 +1,65 @@
-{% extends 'base.html' %}{% load static %}{% block content %}<div class="detail-page" id="settings"><h1>Settings</h1>
-<script defer src="{% static 'settings-search.js' %}"></script>
-<label class="w-100" hidden id="settings-search">Find a setting
-<input type="search" class="form-control mt-1" placeholder="Try workers, artwork or backup directory"></label>
-<div class="settings-links">{% if credentials %}<a class="btn btn-outline-secondary btn-sm" href="#credentials">Provider credentials</a>{% endif %}{% for key,title,rows in groups %}<a class="btn btn-outline-secondary btn-sm" href="#{{ key }}">{{ title }}</a>{% endfor %}
-<a class="btn btn-outline-secondary btn-sm" href="{% url 'naming-settings' 'jellyfin' %}">Directory &amp; file naming</a><a class="btn btn-outline-secondary btn-sm" href="#outputs">Metadata and artwork</a></div>
-<p role="status" id="settings-result"></p><p>Saved values override environment variables and defaults. Clear a saved value to use the environment again. Media path changes require processing to be paused and drained, no pending operations, and an existing directory. They trigger a read-only reconciliation; files are never moved automatically. Media writes also require the startup switch and writable mount. Worker count changes apply without restarting.</p>
-{% if error %}<p class="alert alert-danger">{{ error }}</p>{% endif %}
-{% if credentials %}
-<section class="detail-panel settings-section" id="credentials"><h2>Provider credentials</h2>
-<p>Keys are encrypted in PostgreSQL. Use HTTPS or localhost when entering them. Saving checks access with the provider first. The check uses no library data. Stored values are never shown. Clearing a key does not revoke it with its issuer.</p>
-<p><a href="{% url 'system' %}#provider-health">Provider health and cache</a> · <a href="{% url 'about' %}">Accounts and attribution</a></p>
-{% for item in credentials %}<div class="setting-row" id="credential-{{ item.id }}">
-<h3 class="h6">{{ item.label }}</h3>
-{% if notice.provider == item.id %}<p role="status" class="alert {% if notice.ok %}alert-success{% else %}alert-warning{% endif %}">{{ notice.message }}</p>{% endif %}
-<p>{{ item.help }} <a href="{{ item.url }}" target="_blank" rel="noopener noreferrer">{{ item.link }} ↗</a>{% if item.id == 'acoustid' %} · <a href="https://acoustid.org/new-application" target="_blank" rel="noopener noreferrer">Register an application ↗</a>{% endif %}</p>
-<p><strong>{{ item.state }}</strong> · Last response — {{ item.status }} · {{ item.requests }} request slots used{% if item.wait %} · Next request {{ item.wait }}{% endif %}</p>
-<form method="post" autocomplete="off" class="d-flex flex-wrap gap-2">{% csrf_token %}
-<input type="hidden" name="name" value="provider_credential"><input type="hidden" name="provider" value="{{ item.id }}">
-<input class="form-control w-auto flex-grow-1" type="password" name="credential" maxlength="512" {% if item.id != 'acoustid' %}required{% endif %} autocomplete="new-password" aria-label="{{ item.label }}" placeholder="Enter a new credential">
-{% if item.id == 'acoustid' %}
-<div class="w-100"><label for="acoustid-user">AcoustID user key · {{ item.user_state }}</label> · <a href="https://acoustid.org/api-key" target="_blank" rel="noopener noreferrer">Copy your user key ↗</a>
-<p class="small">Required for lookups from January 1, 2027. Blank fields keep the current keys. These credentials are shared by this installation.</p>
-<input id="acoustid-user" type="password" name="user_key" maxlength="512" autocomplete="new-password" class="form-control" placeholder="Enter a new user key"></div>
+{% extends 'base.html' %}{% load static %}{% block page_title %}Settings · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'settings.css' %}?v=set6b">
+<script defer src="{% static 'settings-search.js' %}?v=set6"></script>
+<div class="detail-page" id="settings" data-target="{% firstof target receipt.anchor %}">
+<div class="section-head flex-wrap"><div><h1 class="page-heading">Settings</h1><p class="detail-help page-purpose">Review effective settings and manage saved overrides.</p></div>
+<span class="detail-help">{% if user.is_staff %}Installation administrator{% else %}View only · Browser preferences remain available{% endif %}</span></div>
+<p>Saved overrides take priority over environment values, followed by application defaults. Browser preferences apply only to this browser.</p>
+{% if error %}<div class="alert alert-danger" role="alert" tabindex="-1">{{ error }} No changes saved. <a href="#{{ target }}">Return to setting</a></div>{% endif %}
+<div hidden id="settings-search">
+<label>Find a setting<input type="search" class="form-control" placeholder="Search workers, backup, artwork or a configuration key"></label>
+<label>Source<select class="form-select"><option value="">All sources</option><option>Saved override</option><option>Environment</option><option>Default</option><option>Browser</option>{% if credentials %}<option>Credentials</option>{% endif %}</select></label>
+<button type="button" class="dashboard-button">Clear filters</button></div>
+<p role="status" class="detail-help" id="settings-result"></p>
+<div hidden id="settings-mobile">
+<label>Category<select class="form-select" id="set-category"><option value="settings">All settings</option><option value="modified">Modified settings</option>
+{% for group in categories %}<option value="{{ group.id }}">{{ group.title }}</option>{% endfor %}</select></label>
+<label>Subcategory<select class="form-select" id="set-part"></select></label></div>
+<div class="settings-grid">
+<nav class="settings-categories" aria-label="Setting categories">
+<a href="#settings">All settings</a><a href="#modified" hidden>Modified settings</a>
+{% for group in categories %}
+<div class="set-nav-heading"><button hidden type="button" aria-label="Toggle {{ group.title }} subcategories" aria-controls="children-{{ group.id }}">›</button><a href="#{{ group.id }}" class="set-parent">{{ group.title }}</a></div>
+<div class="set-children" id="children-{{ group.id }}">
+{% for part in group.parts %}<a href="#{{ part.id }}">{{ part.label }}</a>{% endfor %}
+</div>{% endfor %}
+</nav>
+<div class="settings-panels">
+<div id="set-trail" role="navigation" aria-label="Current settings location"></div>
+<section class="detail-panel" id="modified" hidden><h2>Modified settings</h2>
+<p>Values that differ from their defaults. Saved overrides equal to a default still appear under the Saved override source filter. Credentials are managed separately.</p>
+<div id="modified-list"></div></section>
+{% for group in categories %}{% with key=group.id %}
+<section class="detail-panel settings-section" id="{{ key }}" data-aliases="{{ group.aliases }}">
+<h2>{{ group.title }}</h2>
+<div class="dashboard-actions set-expand" hidden><button type="button" class="dashboard-button">Expand all</button><button type="button" class="dashboard-button">Collapse all</button></div>
+{% if key == 'processing' %}<a href="{% url 'workers' %}">Worker Manager</a> · <a href="{% url 'queue' %}">Queue</a> · <a href="{% url 'dashboard' %}">Processing controls</a>{% endif %}
+{% if key == 'identification' %}
+{% if user.is_staff %}<a href="{% url 'associations' %}">Manage approved suggestions</a>{% endif %}
+<p>Choose which evidence workers use and how closely it must match. Exact local checks run first. Conflicting placements require review. Manual searches stay available.</p>
+<p class="detail-help">Review everything requires a person to confirm new identities and quality decisions. Custom controls add requirements to the normal safeguards. To avoid background identification requests, disable both MusicBrainz and AcoustID lookups.</p>
+{% elif key == 'review-actions' %}
+<p>Choose a default for quality reviews and override individual reasons below. Changes apply to new worker attempts. Existing pending reviews stay pending.</p>
+<p class="detail-help">Playback only requires an identified raw source and a validated scan. It cannot replace a different playback copy, bypass a better version or make audio eligible for lossless publication. Failed scans and ambiguous identities still need attention.</p>
 {% endif %}
-<button name="action" value="save">Check and save</button>{% if item.saved %}<button formnovalidate name="action" value="clear">Clear saved {{ item.label }}</button>{% endif %}
-{% if item.id == 'acoustid' and item.user_state != 'Not configured' %}<button formnovalidate name="action" value="clear_user">Clear saved user key</button>{% endif %}
-</form></div>{% endfor %}</section>{% endif %}
-{% for key,title,rows in groups %}<section class="detail-panel settings-section" id="{{ key }}"><h2>{{ title }}</h2>
-{% for row in rows %}<div class="setting-row" id="setting-{{ row.name }}">
-<h3 class="h6 text-break" id="label-{{ row.name }}">{{ row.label }}</h3>
-<code>{{ row.name }}</code><p class="small mb-1">{{ row.source }}</p><p>{{ row.help }}</p>{% if user.is_staff and row.editable %}<form method="post" class="d-flex flex-wrap gap-2">{% csrf_token %}<input type="hidden" name="name" value="{{ row.name }}">{% if row.choices %}<select name="value" aria-labelledby="label-{{ row.name }}" class="form-select w-auto">{% for choice in row.choices %}<option value="{{ choice.key }}" {% if choice.selected %}selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select>{% elif row.boolean %}<select name="value" aria-labelledby="label-{{ row.name }}"><option value="true" {% if row.value == 'true' %}selected{% endif %}>Enabled (true)</option><option value="false" {% if row.value == 'false' %}selected{% endif %}>Disabled (false)</option></select>{% else %}<input class="form-control w-auto flex-grow-1" name="value" aria-labelledby="label-{{ row.name }}" value="{{ row.value }}">{% endif %}<button name="action" value="save">Save</button><button name="action" value="clear">Clear override</button></form>{% else %}<p class="text-break">{{ row.value }}</p>{% endif %}</div>{% endfor %}</section>{% endfor %}
-<section id="outputs" class="detail-panel settings-section"><h2 class="h4 mt-4">Metadata and embedded artwork by output</h2>
-<p class="alert alert-info">Metadata categories, inheritance and artwork policies are applied to newly generated and explicitly updated files. Saving or clearing a policy never starts a library rewrite. Pre-share uses a rich common master policy. Optional artwork and measurements may be unavailable; safe existing files are preserved when a requested write cannot be verified.</p>
-<p>Core identification, exact placement and safe manually confirmed fields are always included. All optional categories are enabled by default. Privacy, rights and supported formats take precedence over preservation.</p>
-{% for output in metadata_policies %}
-<details id="policy-{{ output.name }}" class="output-setting border rounded p-3 mb-3">
-<summary><strong>{{ output.label }}</strong> · {% if output.saved %}Saved policy{% else %}Default policy{% endif %}</summary>
-<form method="post" class="mt-3">{% csrf_token %}<input type="hidden" name="name" value="METADATA_OUTPUT_POLICY"><input type="hidden" name="output" value="{{ output.name }}">
-<fieldset {% if not user.is_staff %}disabled{% endif %}><legend class="h6">Metadata to include</legend>
-<p class="small">Core is mandatory; safe manually confirmed fields also remain included.</p>
-{% for category in output.categories %}<label class="d-block form-check"><input type="checkbox" class="form-check-input" name="categories" value="{{ category.key }}" {% if category.checked %}checked{% endif %}> {{ category.label }}</label>{% endfor %}
-<label class="form-label mt-3">Inherited tags preservation <select class="form-select" name="inheritance">{% for choice in output.inheritance %}<option value="{{ choice.key }}" {% if choice.selected %}selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select></label>
-<p class="small">Only Standardized keeps recognized standard music fields. Preserve Useful also permits recognized useful nonstandard music fields. Preserve all also permits conservatively filtered custom text when every category is enabled; unknown binary content and unclassifiable fields are withheld. Unknown content can conceal private information. No mode overrides canonical values, disabled categories or privacy restrictions.</p>
-<h3 class="h6 mt-3">Embedded artwork</h3>
-<details class="context-help"><summary>How this works</summary><p class="small">Force Embed replaces the selected type with an available selected image; Force Remove removes that type and ignores targets; Upgrade Original adds missing art or replaces it only with demonstrably better art; Add If Missing retains originals; Ignore Embedded Artwork makes no elective change. Only approved exact-release front artwork is automatically fetched by default. Folder covers are separate. Size targets select the nearest available safe rendition, not an exact size or a limit; positive kB takes priority.</p></details>
-<p class="small">Target dimensions select the closest available image. A positive target size in decimal kB takes precedence, and may select an image larger or smaller than requested. Zero means no byte target. Neither setting is an exact requirement, hard cap or instruction to upscale.</p>
-<div class="table-responsive"><table class="table align-middle"><thead><tr><th>Artwork type</th><th>Embedding</th><th>Target dimensions</th><th>Target size (kB)</th></tr></thead><tbody>
-{% for art in output.artwork %}<tr><th scope="row">{{ art.label }}</th><td><select class="form-select" aria-label="{{ art.label }} embedding" name="{{ art.key }}_mode">{% for mode in art.modes %}<option value="{{ mode.key }}" {% if mode.selected %}selected{% endif %}>{{ mode.label }}</option>{% endfor %}</select></td><td><select class="form-select" aria-label="{{ art.label }} dimensions" name="{{ art.key }}_dimensions">{% for dimension in art.dimensions %}<option value="{{ dimension.key }}" {% if dimension.selected %}selected{% endif %}>{{ dimension.label }}</option>{% endfor %}</select></td><td><input class="form-control" type="number" min="0" step="1" required aria-label="{{ art.label }} target kB" name="{{ art.key }}_size_kb" value="{{ art.size }}"></td></tr>{% endfor %}
-</tbody></table></div>
-{% if user.is_staff %}<button name="action" value="save">Save desired policy</button> <button name="action" value="clear" formnovalidate>Restore defaults</button>{% endif %}</fieldset></form></details>
-{% endfor %}</section></div>{% endblock %}
+{% if key == 'storage' and user.is_staff %}<a data-way-related="Database backups" href="{% url 'database' %}">Database backups</a> · <a href="{% url 'system' %}?tab=storage">Inspect storage</a>{% endif %}
 
+{% if key == 'discovery' %}<a href="{% url 'permanent' %}">Permanent library findings</a>
+{% elif key == 'identification' %}<a href="{% url 'reviews' %}?kind=identity">Pending identities</a> · <a href="{% url 'statistics' %}?tab=identification">Identification statistics</a>{% if user.is_staff %} · <a href="{% url 'reconsider' %}">Reconsider pending files</a>{% endif %}
+{% elif key == 'review-actions' %}<a href="{% url 'reviews' %}">Open Reviews</a> · Choose a file to start Guided Review.
+{% elif key == 'providers' %}{% if user.is_staff %}<a data-way-related="Provider health and cache" href="{% url 'system' %}?tab=providers#provider-health">Provider health and cache</a> · {% endif %}<a href="{% url 'about' %}">Accounts and attribution</a>
+{% elif key == 'outputs' %}<p>Policies apply to new outputs and explicit updates. Saving never starts a library rewrite. Pre-share uses a common master policy. Core identity and protected fields stay included. Privacy, rights and format limits apply. Optional data may be unavailable. Existing files are preserved if a write cannot be verified.</p>
+{% elif key == 'naming' %}<p>Changes affect new outputs only. Examples use a fictional single-disc album and FLAC.</p>
+{% elif key == 'appearance-worker' %}<noscript>Enable JavaScript to use browser preferences.</noscript>
+{% endif %}
+{% for part in group.parts %}
+<details class="set-part" id="{{ part.id }}" data-aliases="{{ part.aliases }}" open>
+<summary>{{ part.label }}</summary>
+{% include 'native/settings_context.html' %}
+{% for row in part.rows %}{% include 'native/settings_row.html' %}{% endfor %}
+{% if part.credential %}{% include 'native/settings_credential.html' with item=part.credential %}{% endif %}
+{% if part.output %}{% include 'native/settings_output.html' with output=part.output %}{% endif %}
+</details>
+{% endfor %}</section>{% endwith %}{% endfor %}
+</div></div></div>{% endblock %}

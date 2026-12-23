@@ -1,0 +1,18 @@
+<div data-live-key="metadata-history" class="table-responsive">
+  <table class="table metadata-table align-middle"><thead><tr><th scope="col"><span class="visually-hidden">Details</span></th><th scope="col">Subject / scope</th><th scope="col">Action</th><th scope="col">State</th><th scope="col">Track outcomes</th><th scope="col">Created</th></tr></thead><tbody>
+  {% for r in page %}<tr data-metadata-row="{{ r.pk }}" class="metadata-expandable">
+    <td><button type="button" class="dashboard-button dashboard-button-small metadata-toggle" data-metadata-toggle aria-label="Details for {{ r.subject_label }}" aria-controls="metadata-row-{{ r.pk }}" aria-expanded="false" hidden>Details ▾</button></td>
+    <td><a class="fw-semibold" href="{% url 'metadata-request' r.pk %}?back={{ back|urlencode }}">{{ r.subject_label }}</a><span class="metadata-subline">{{ r.scope_label }}</span></td>
+    <td>{{ r.mode_label }}</td><td>{% include 'native/status_badge.html' with state=r.state only %}</td>
+    <td><strong>{{ r.resolved }} / {{ r.discovered }}</strong> resolved<span class="metadata-subline">{{ r.succeeded_tracks }} succeeded · {{ r.issue_tracks }} issues{% if r.stopped_tracks %} · {{ r.stopped_tracks }} stopped{% endif %}</span><span class="metadata-subline">{{ r.selection_label }}</span></td>
+    <td>{{ r.created_at|date:'M j, Y' }}<span class="metadata-subline">{{ r.created_at|date:'H:i T' }}</span></td>
+  </tr>
+  <tr id="metadata-row-{{ r.pk }}" data-metadata-expanded><td colspan="6">
+    <div class="metadata-quick">
+      <div><strong>{{ r.subject_label }}</strong><p class="detail-help mb-0">{{ r.selection_label }} · Existing share refresh {% if r.refresh_share %}requested{% else %}not requested{% endif %} · Safe restart {% if r.restart_failed %}requested{% else %}not requested{% endif %}</p>{% if r.finished_at %}<p class="detail-help mb-0">Finished {{ r.finished_at }}</p>{% endif %}</div>
+      <div class="detail-action-bar"><a class="dashboard-button dashboard-button-primary dashboard-button-small" href="{% url 'metadata-request' r.pk %}?back={{ back|urlencode }}">Request details</a>{% if r.is_active %}{% include 'native/metadata_stop.html' with record=r back=back only %}{% endif %}</div>
+    </div>
+  </td></tr>
+  {% empty %}<tr><td colspan="6">No requests match these filters.</td></tr>{% endfor %}
+  </tbody></table>
+</div>

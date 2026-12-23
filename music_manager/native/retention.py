@@ -94,8 +94,8 @@ def local_folder(edition):
 
 
 def target(track,ext,config=None,role=None):
+    from . import naming
     if config is not None:
-        from . import naming
         rule=naming.policy(config,role)
         if rule['preset']=='custom':return naming.relative(track,ext,rule)
     edition=track.edition
@@ -103,10 +103,8 @@ def target(track,ext,config=None,role=None):
         number = f'{track.disc}-{track.position:02d}'
         return str(Path(component(album_artist_name(edition))) / local_folder(edition) /
                    (number + ' - ' + component(track.title) + ext.lower()))
-    if not re.match(r'^\d{4}(?:-|$)',edition.date):
-        raise ValueError('Missing release year')
     artist=component(album_artist_name(edition))
-    album=component(edition.title)+' ('+edition.date[:4]+')'
+    album=component(edition.title)+' ('+naming.folder_year(edition)+')'
     number=str(track.position).zfill(2)
     if Track.objects.filter(edition=edition,disc__gt=1).exists():
         number=f'{track.disc}-{number}'

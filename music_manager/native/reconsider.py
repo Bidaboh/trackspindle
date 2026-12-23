@@ -1,0 +1,228 @@
+"""Staff-initiated, resumable previews. Only existing jobs perform identification."""
+import uuid
+from django.contrib.auth import get_user_model
+from django.contrib.auth.decorators import login_required
+from django.core.paginator import Paginator
+from django.db import transaction
+from django.db.models import Count
+from django.http import HttpResponseForbidden, QueryDict
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_http_methods
+from . import reviews, associations, identification_policy as policy, local_identity
+from .configuration import effective
+from .models import (AlbumObservation, ApprovedAssociation, AudioAsset, Control, Job,
+                     MaintenanceEvent, Reconsideration, ReconsiderItem, Review)
+
+
+def eligible(scope):
+    kind = scope['kind']
+    rows = Review.objects.filter(state='pending',job__state='review',
+        job__step='identity_review',job__kind__in=['raw','adopt'])
+    if kind=='changed':
+        rows=rows.filter(identityprogress__outcome='Pending').exclude(identityprogress__status__in=['','Watching'])
+    elif kind=='filtered':
+        rows=rows.filter(pk__in=reviews.inbox_listing(scope['filters'])[1].values('pk'))
+    elif kind=='selected':
+        rows=rows.filter(pk__in=scope['ids'])
+    elif kind=='file':
+        rows=rows.filter(pk=scope['file'])
+    elif kind=='folder':
+        loc=Review.objects.select_related('job__location').get(pk=scope['file']).job.location
+        prefix=loc.relative_path.rpartition('/')[0]
+        rows=rows.filter(pk__in=reviews.folder_cases(loc,prefix+'/' if prefix else '').values('pk'))
+    elif kind=='album':
+        rows=rows.filter(job__albumobservation__album=scope['album'])
+    elif kind!='all':
+        raise ValueError
+    return rows
+
+
+def inbox_previews(filters, page_ids):
+    """Global scopes span the inbox, even when filters or pagination hide them."""
+    if not eligible({'kind': 'all'}).exists():
+        return {}
+    result = {'all': True, 'changed': eligible({'kind': 'changed'}).exists()}
+    if filters['state'] == 'pending':
+        result['filtered'] = (not (filters['kind'] or filters['q']) or
+                              eligible({'kind': 'filtered', 'filters': filters}).exists())
+        if result['filtered'] and page_ids:
+            result['selectable'] = set(eligible({'kind': 'selected', 'ids': page_ids})
+                                       .values_list('pk', flat=True))
+    return result
+
+
+def selection(request):
+    kind=request.POST.get('scope')
+    scope=dict(kind=kind)
+    if kind=='selected':
+        ids=request.POST.getlist('review')
+        if not 1<=len(ids)<=reviews.BULK_LIMIT:
+            raise ValueError
+        scope['ids']=[str(uuid.UUID(key)) for key in ids]
+    elif kind=='filtered':
+        query=reviews.inbox_query(request)
+        if not query:
+            raise ValueError
+        params=QueryDict(query)
+        scope['filters']=reviews.inbox_listing(params)[0]
+    elif kind in ('file','folder','album'):
+        row=eligible({'kind':'all'}).get(pk=uuid.UUID(request.POST.get('file','')))
+        scope['file']=str(row.pk)
+        if kind=='album':
+            scope['album']=AlbumObservation.objects.filter(job=row.job).values_list('album',flat=True).first()
+            if not scope['album']:
+                raise ValueError
+    elif kind not in ('all','changed'):
+        raise ValueError
+    return scope
+
+
+@login_required
+@never_cache
+@require_http_methods(['GET','POST'])
+def view(request,pk=None):
+    if not request.user.is_staff:
+        return HttpResponseForbidden()
+    plans=Reconsideration.objects.filter(actor=request.user.pk)
+    if request.method=='POST':
+        if request.POST.get('action')!='cancel' and (Control.objects.get(pk=1).review_sweeping or
+                MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists()):
+            return reviews.review_problem(request, 'Preview temporarily unavailable',
+                                          'Wait for the pending review scan or restore to finish.')
+        if not pk:
+            try:
+                scope=selection(request)
+            except (ValueError, Review.DoesNotExist):
+                return reviews.review_problem(request, 'Refresh your selection',
+                    'Reopen Reviews and choose pending identity cases. Album previews also require a known album.')
+            total=eligible(scope).count()
+            if not total:
+                request.session['review_notice'] = {
+                    'filtered': 'No pending identity reviews match these filters. Try another file path or review type.',
+                    'changed': 'No pending identity reviews have new evidence.',
+                    'all': 'There are no pending identity reviews. Quality reviews are handled separately.',
+                    'selected': 'Select at least one pending identity review. Quality reviews are handled separately.',
+                }.get(scope['kind'], 'No pending identity reviews remain in this selection.')
+                return redirect(reviews.inbox_url(request))
+            plan=plans.create(scope=scope,total=total,actor=request.user.pk,policy=policy.snapshot(effective()))
+        else:
+            with transaction.atomic():
+                plan=get_object_or_404(plans.select_for_update(),pk=pk)
+                action=request.POST.get('action')
+                if action=='cancel' and plan.state in ('previewing','ready','queuing'):
+                    plan.state='cancelled'
+                elif action=='confirm' and plan.state=='ready' and plan.policy==policy.snapshot(effective()):
+                    plan.state='queuing'
+                else:
+                    return reviews.review_problem(request, 'Preview or settings changed',
+                                                  'Start a fresh preview from Reviews.')
+                plan.save()
+        return redirect('reconsider-plan',pk=plan.pk)
+    plan=get_object_or_404(plans,pk=pk) if pk else None
+    items=plan.reconsideritem_set.order_by('pk').select_related('review__job__location') if plan else plans.order_by('-created_at')
+    sizes=(25,50,100)
+    size=next((n for n in sizes if request.GET.get('size')==str(n)),25)
+    page=Paginator(items,size).get_page(request.GET.get('page'))
+    outcomes=[]
+    if plan:
+        outcomes=plan.reconsideritem_set.filter(state='queued').values(
+            'review__job__state','review__job__step').annotate(n=Count('pk'))
+    return render(request,'native/reconsider.html',dict(section='reviews',plan=plan,page=page,outcomes=outcomes,size=size,sizes=sizes))
+
+
+def predict(row, config):
+    data=row.job.result.get('analysis') or {}
+    if not reviews.available(row,config):
+        return 'Source unavailable'
+    group=data.get('album_context') or {}
+    asset=AudioAsset.objects.filter(sha256=data.get('sha256')).first()
+    if asset and 'tags' in data and 'technical' in data:
+        exact=local_identity.matches(asset,data,row.job.location_id)
+        from . import catalog_agreement, catalog_search
+        choice=local_identity.choose(exact,data)
+        if choice and 'identifiers' in data and 'disc_evidence' in data and catalog_agreement.local_block(choice,data,config):
+            choice=None
+        if not choice and config['IDENTIFY_CATALOG'] and 'identifiers' in data and 'disc_evidence' in data:
+            _,known=catalog_search.find(data,config,exact)
+            if known and config['IDENTIFY_PROFILE']!='review':
+                return 'Potential catalog placement'
+        if choice and config['IDENTIFY_PROFILE']!='review' and (
+                config['IDENTIFY_EXACT_BYTES'] if choice['exact_bytes'] else
+                config['IDENTIFY_EXACT_PCM'] and choice['duration_delta_ms']<=config['IDENTIFY_DURATION_MS']):
+            return 'Potential exact placement'
+        if exact or ApprovedAssociation.objects.filter(lookup__in=associations.scopes(data).values()).exists():
+            return 'Additional evidence to compare'
+    if group.get('temporary_provider') or group.get('provider_retries') or (data.get('acoustid') or {}).get('transient'):
+        return 'Earlier provider unavailable'
+    if not data.get('sections') and config['IDENTIFY_SECTIONS'] and config['IDENTIFY_LOCAL_ACOUSTIC']:
+        return 'New section analysis available'
+    return 'Still ambiguous'
+
+
+def tick(stop):
+    plan=Reconsideration.objects.filter(state__in=['previewing','queuing']).order_by('updated_at').first()
+    if not plan or stop.is_set() or Control.objects.get(pk=1).review_sweeping:
+        return
+    config=effective()
+    actor=get_user_model().objects.filter(pk=plan.actor,is_active=True,is_staff=True).first()
+    preview=plan.state=='previewing'
+    batch=[]
+    if actor and plan.policy==policy.snapshot(config):
+        if preview:
+            rows=eligible(plan.scope).filter(updated_at__lte=plan.created_at)
+            if plan.cursor:
+                rows=rows.filter(pk__gt=plan.cursor)
+            for row in rows.select_related('job__location').order_by('pk')[:8]:
+                if stop.is_set():
+                    return
+                try:
+                    result=predict(row,config)
+                except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
+                    result='Evidence needs inspection'
+                batch.append(ReconsiderItem(plan=plan,review=row,version=reviews.version(row,row.job),
+                    prediction=result,state='skipped' if result=='Evidence needs inspection' else 'unavailable' if result=='Source unavailable' else 'pending'))
+        else:
+            batch=list(plan.reconsideritem_set.filter(state='pending').select_related(
+                'review__job__location').order_by('pk')[:8])
+            for item in batch:
+                if stop.is_set():
+                    return
+                row=item.review
+                item.state=('changed' if reviews.version(row,row.job)!=item.version else
+                            'queued' if reviews.sources_current([row],config) else 'unavailable')
+    with transaction.atomic():
+        control=Control.objects.select_for_update().get(pk=1)
+        if stop.is_set() or control.review_sweeping or MaintenanceEvent.objects.filter(
+                kind='restore',state__in=['queued','running']).exists():
+            return
+        locked=Reconsideration.objects.select_for_update().get(pk=plan.pk)
+        if locked.updated_at!=plan.updated_at or locked.state!=plan.state:
+            return
+        if not actor or config!=effective() or plan.policy!=policy.snapshot(config) or not (
+                get_user_model().objects.filter(pk=plan.actor,is_active=True,is_staff=True).exists()):
+            plan.state='stale'
+        elif not batch:
+            plan.state='ready' if preview else 'done'
+        elif preview:
+            ReconsiderItem.objects.bulk_create(batch)
+            plan.cursor=batch[-1].review_id
+        else:
+            for item in sorted(batch,key=lambda x:x.review.job_id):
+                job=Job.objects.select_for_update().get(pk=item.review.job_id)
+                row=Review.objects.select_for_update().get(pk=item.review_id)
+                if (reviews.version(row,job)!=item.version or row.state!='pending' or
+                        job.state!='review' or job.step!='identity_review'):
+                    item.state='changed'
+                elif item.state=='queued':
+                    reviews.retry_or_dismiss(actor,row,job,'retry',batch=plan.pk.hex,reconsider=True)
+                item.save(update_fields=['state'])
+        if plan.state!='stale':
+            for item in batch:
+                key=item.prediction if preview else item.state
+                plan.counts[key]=plan.counts.get(key,0)+1
+            if any(item.state=='unavailable' for item in batch):
+                control.review_sweeping=True
+                control.save(update_fields=['review_sweeping'])
+        plan.save()
+

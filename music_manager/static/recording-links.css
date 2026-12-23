@@ -1,0 +1,33 @@
+.rl{overflow-wrap:anywhere;min-width:0}
+.rl [hidden]{display:none!important}
+.rl-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem;background:linear-gradient(110deg,#123949,#076456);color:white;border-radius:1rem;padding:1.35rem}
+.rl-banner h2{font-size:clamp(1.4rem,3vw,2.1rem);margin:.3rem 0}
+.rl-banner p{margin:.3rem 0}
+.rl-banner a{color:white;font-weight:600}
+.rl-banner small{letter-spacing:.06em;color:#c9f3e8}
+.rl-grid,.rl-pair{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(19rem,1fr);gap:1rem;align-items:start}
+.rl-grid>*{min-width:0}
+.rl-pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.rl-impact{border-top:4px solid #14896e}
+.rl-impact button{width:100%;margin-top:.45rem}
+.rl-ready,.rl [aria-current=page]{background:var(--bs-success-bg-subtle);color:var(--bs-success-text-emphasis);border-radius:.5rem;padding:.6rem}
+.rl summary,.rl label{font-weight:600}
+.rl summary{cursor:pointer}
+.rl details{margin:.8rem 0}
+.rl input,.rl select{display:block;width:100%;min-width:0;background:var(--bs-body-bg);color:var(--bs-body-color);border:1px solid var(--line);border-radius:.5rem;padding:.55rem;margin-top:.25rem}
+.rl label{display:block;min-width:0;margin-bottom:.75rem}
+.rl-filters{display:flex;flex-wrap:wrap;align-items:end;gap:.7rem;margin:1rem 0}
+.rl-filters label{margin:0;flex:1 1 8rem}
+.rl-filters label:first-of-type{flex:3 1 14rem}
+.rl-table{min-width:27rem}
+.rl-table td{max-width:16rem}
+.rl-row{border:1px solid var(--line);border-radius:.7rem;padding:.85rem}
+.rl-row summary{display:grid;grid-template-columns:auto 10rem minmax(0,1fr) 14rem;gap:.7rem;align-items:center}
+.rl-row summary:before{content:'＋'}
+.rl-row[open] summary:before{content:'−'}
+.rl-row summary span{font-weight:500}
+.rl-row small{display:block;color:var(--bs-secondary-color)}
+.rl-row[open]{border-inline-start:4px solid #14896e}
+.rl code{overflow-wrap:anywhere;white-space:normal}
+.rl-copy{margin-inline-start:.5rem}
+@media(max-width:1050px){.rl-grid{grid-template-columns:minmax(0,1fr)}.rl-row summary{grid-template-columns:auto minmax(0,1fr);gap:.3rem}.rl-row summary>*{grid-column:2}}

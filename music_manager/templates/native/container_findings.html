@@ -1,0 +1,19 @@
+{% load music_privacy %}
+{% if layout.blocked or layout.final_appl_pad %}
+  <div class="alert {% if layout.blocked %}alert-warning{% else %}alert-info{% endif %} text-break">
+    <strong>{% if destination %}{{ destination }} · {% endif %}{% if layout.blocked %}Container check blocked metadata writing{% else %}AIFF padding recognized{% endif %}</strong>
+    {% if layout.delta_bytes %}
+      <p>{{ layout.container }} · Header implies {{ layout.declared_bytes }} bytes including the header. The file contains {{ layout.actual_bytes }} bytes (difference {% if layout.delta_bytes > 0 %}+{% endif %}{{ layout.delta_bytes }} byte{% if layout.delta_bytes != 1 and layout.delta_bytes != -1 %}s{% endif %}).</p>
+    {% endif %}
+    {% if layout.final_appl_pad %}
+      <p>The final APPL chunk has an odd length. Its zero padding byte falls just outside the declared FORM length. TrackSpindle can remove this application metadata and its padding on a staged copy.</p>
+      {% if status == 'verified_tag_only_copy' %}<p class="mb-0">The tagged copy passed audio checks. See the retention result for its destination.</p>{% else %}<p class="mb-0">This finding alone does not confirm that a copy was saved.</p>{% endif %}
+    {% else %}
+      {% for reason in layout.blocked %}<p>{{ reason|safe_diagnostic }}</p>{% endfor %}
+      {% if 'Unsupported or inconsistent RIFF/FORM layout' in layout.blocked %}
+        <p>This older record has no byte counts. Possible causes include an invalid header or a length mismatch, including a trailing padding byte. Check Embedded text in File Details for a fresh reading.</p>
+      {% endif %}
+      <p class="mb-0">Keep the original. Changing catalog tags or approving the track again will not repair the file structure.</p>
+    {% endif %}
+  </div>
+{% endif %}

@@ -1,0 +1,4 @@
+<div data-live-key="manager-admission" class="manager-admission-status">
+  <p class="detail-help">Policy source: {{ sources.PAUSED_JOB_TYPES }} · Queue sample: {% if estimate.sampled_at %}<time datetime="{{ estimate.sampled_at|date:'c' }}">{{ estimate.sampled_at|date:'M j, H:i:s T' }}</time>{% if not estimate.fresh %} · Stale; counts may have changed{% endif %}{% else %}Not collected yet{% endif %}.</p>
+  {% if adoption_paused %}<p class="dashboard-notice">Library adoption is paused. Other job types can be held by unfinished initial adoption.</p>{% endif %}
+</div>

@@ -1,0 +1,27 @@
+{% if control.setup_phase != 'ready' %}
+<div class="dashboard-notice">
+  {% if control.setup_phase == 'hold' %}
+    <strong>Setup complete</strong>
+    <p>Restarting keeps processing paused. Automatic music scans and job scheduling begin only after confirmation.</p>
+    {% if user.is_staff %}
+      <div class="dashboard-actions">
+        <a class="dashboard-button" href="{% url 'settings' %}">Review all settings</a>
+        <a class="dashboard-button dashboard-button-primary" href="{% url 'first-start' %}">Start processing…</a>
+      </div>
+      <details data-live-disclosure="first-start-review"><summary>Optional review checklist</summary>
+        <ul>
+          <li><a href="{% url 'settings' %}#music">Music directories</a></li>
+          <li><a href="{% url 'settings' %}#naming">Directory naming</a></li>
+          <li><a href="{% url 'workers' %}">Worker count and job types</a></li>
+          <li><a href="{% url 'profiles' %}">Publication Profiles</a></li>
+          <li><a href="{% url 'settings' %}#credentials">Provider credentials</a></li>
+          <li><a href="{% url 'database' %}">Database backups</a></li>
+        </ul>
+      </details>
+    {% endif %}
+  {% else %}
+    <strong>Processing remains paused.</strong> Finish setup before starting workers.
+    {% if user.is_superuser %}<a class="dashboard-button" href="{% url 'first-setup' %}">Continue setup</a>{% endif %}
+  {% endif %}
+</div>
+{% endif %}

@@ -1,0 +1,23 @@
+<div class="way" id="way" role="navigation" aria-label="Page navigation"
+     {% if way.expired %}data-expired{% endif %} data-route="{{ way.route }}" data-section="{{ way.parent }}" data-label="{{ way.title|default:way.label }}"
+     data-source="{{ way.source }}" data-scope="{{ way.scope }}" data-page="{{ way.page|default:'' }}">
+  <div class="way-line">
+    <div class="way-place">
+      {% if way.title %}<a href="{{ way.home }}" data-way-home aria-label="Browse {{ way.label }}"><span class="way-browse">Browse&nbsp;</span>{{ way.label }}</a> <span aria-hidden="true">›</span>{% endif %}
+      <strong aria-current="page">{{ way.title|default:way.label }}</strong>
+    </div>
+    <button type="button" id="ak-help-open" hidden aria-haspopup="dialog" aria-controls="ak-help">Keyboard help</button>
+    {% if way.related %}
+      <details class="way-related">
+        <summary>Related</summary>
+        <div class="way-list">{% for url, name in way.related %}<a href="{{ url }}">{{ name }}</a>{% endfor %}</div>
+      </details>
+    {% endif %}
+  </div>
+  <div class="way-line" data-way-return hidden>
+    <a data-way-back></a>
+    <details hidden><summary>Navigation history</summary><div class="way-list"></div></details>
+  </div>
+  {% if way.expired %}<p role="status">The previous inbox link expired or is invalid. <a href="{% url 'reviews' %}">Browse Reviews</a> to choose a current view.</p>{% endif %}
+  <p hidden role="status" data-way-message></p>
+</div>

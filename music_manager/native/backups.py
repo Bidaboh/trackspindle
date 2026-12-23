@@ -35,14 +35,17 @@ def restore_blocker(control, current=None):
         return 'Another maintenance operation is active'
     from .metadata_requests import active
     if active().exists():return 'Finish or stop active metadata requests before restoring'
+    from .models import BulkRetryRequest
+    if BulkRetryRequest.objects.filter(state__in=['preparing','queued','running']).exists():
+        return 'Finish or stop active bulk retry requests before restoring'
     return ''
 
 
 ID=re.compile(r'^[0-9a-f]{32}$')
-SCHEMA='0023_local_editions'
+SCHEMA='0040_primary_key_serialization'
 # 0004 was incorrectly labeled by several earlier source increments. Do
 # not guess an archive's actual schema or silently relabel it.
-SUPPORTED_SCHEMAS=('0007_operational_indexes','0008_metadata_copies','0009_managed_locations','0010_online_reconciliation','0011_worker_job_related_name','0012_alter_album_merged_into_alter_artist_merged_into','0013_location_portable_signature','0014_job_finished_at','0015_metadata_facts','0016_metadata_enrichment','0017_metadata_requests','0018_archive_index','0019_scheduling_indexes','0020_permanent_changes','0021_statistics_dirty','0022_permanent_move_evidence',SCHEMA)
+SUPPORTED_SCHEMAS=('0007_operational_indexes','0008_metadata_copies','0009_managed_locations','0010_online_reconciliation','0011_worker_job_related_name','0012_alter_album_merged_into_alter_artist_merged_into','0013_location_portable_signature','0014_job_finished_at','0015_metadata_facts','0016_metadata_enrichment','0017_metadata_requests','0018_archive_index','0019_scheduling_indexes','0020_permanent_changes','0021_statistics_dirty','0022_permanent_move_evidence','0023_local_editions','0024_bulk_retry','0025_edition_added_at','0026_retention_statistics','0027_audio_statistics','0028_collection_history','0029_operational_statistics','0030_fact_decisions','0031_first_setup','0032_album_observation','0033_approved_association','0034_identification_outcome','0035_identification_scope','0036_reconsideration','0037_profile_outcomes','0038_catalog_search','0039_identity_progress',SCHEMA)
 
 def require_supported(data):
     if data.get('schema') not in SUPPORTED_SCHEMAS:
@@ -353,8 +356,9 @@ def install_archive(archive,identifier,rescue_id,source_schema,event_id,expected
            "IS DISTINCT FROM convert_from(decode('"+expected_hex+"','hex'),'UTF8')::jsonb THEN "
            "RAISE EXCEPTION 'Restored migration history does not match installed application'; END IF; "
            "IF NOT EXISTS (SELECT 1 FROM native_control WHERE id=1) THEN RAISE EXCEPTION 'Missing restored control row'; END IF; END $mm$;\n")
-    tail=("\nSET LOCAL search_path TO public, pg_catalog;\n"+guard+"UPDATE native_control SET paused=true, adoption_scanned=false, adoption_error='', review_sweeping=false;\n"
+    tail=("\nSET LOCAL search_path TO public, pg_catalog;\n"+guard+"UPDATE native_control SET paused=true, setup_phase='ready', setup_access='{}'::jsonb, adoption_scanned=false, adoption_error='', review_sweeping=false;\n"
           "UPDATE native_maintenanceevent SET state='interrupted', updated_at=now() WHERE state IN ('queued','running');\n"
+          "UPDATE native_bulkretryrequest SET state='interrupted', message='Restored request was not resumed', finished_at=now(), updated_at=now() WHERE state IN ('preparing','ready','queued','running');\n"
           "INSERT INTO native_maintenanceevent(kind,state,details,created_at,updated_at) VALUES ('restore','succeeded',convert_from(decode('"
           +details_hex+"','hex'),'UTF8')::jsonb,now(),now());\nCOMMIT;\n").encode()
     connections.close_all()

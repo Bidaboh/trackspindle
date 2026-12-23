@@ -14,7 +14,11 @@ class Setting(models.Model):
 
 class Control(models.Model):
     id = models.PositiveSmallIntegerField(primary_key=True, default=1)
-    paused = models.BooleanField(default=False)
+    # Existing installations are established. Only supervisor initialization
+    # of a new control row can grant the one-time browser setup capability.
+    setup_phase = models.CharField(max_length=16, default='ready')
+    setup_access = models.JSONField(default=dict, blank=True)
+    paused = models.BooleanField(default=True)
     adoption_scanned = models.BooleanField(default=False)
     adoption_error = models.TextField(default='', blank=True)
     review_sweeping = models.BooleanField(default=False)
@@ -69,6 +73,9 @@ class Album(models.Model):
 class Edition(models.Model):
     # Empty for provider editions. Local tracklists start sparse and become immutable on confirmation.
     local_state = models.CharField(max_length=12, blank=True, default='')
+    # Existing editions without creation evidence remain unknown.
+    added_at = models.DateTimeField(null=True, blank=True, default=timezone.now, editable=False)
+    added_at_inferred = models.BooleanField(default=False, editable=False)
     publication_dirty = models.BooleanField(default=True, db_index=True)
     artwork_retry_at = models.DateTimeField(null=True,blank=True,db_index=True)
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -84,6 +91,7 @@ class Edition(models.Model):
     class Meta:
         indexes = [
             models.Index(fields=['id'],condition=models.Q(publication_dirty=True),name='native_dirty_edition_order'),
+            models.Index(models.F('added_at').desc(nulls_last=True), models.F('id').desc(), name='native_edition_added_order'),
             GinIndex(OpClass(Upper('title'),name='gin_trgm_ops'),name='native_edition_title_trgm'), GinIndex(OpClass(Upper('album_artist_credit'),name='gin_trgm_ops'),name='native_edition_credit_trgm')]
 
 
@@ -199,6 +207,7 @@ class Job(models.Model):
     signature = models.CharField(max_length=64)
     kind = models.CharField(max_length=16)
     blocking_adoption = models.BooleanField(default=True)
+    identification_scope = models.CharField(max_length=64, null=True, blank=True)
     state = models.CharField(max_length=24, default='queued')
     priority = models.IntegerField(default=0)
     step = models.CharField(max_length=48, default='queued')
@@ -222,6 +231,9 @@ class Job(models.Model):
             models.UniqueConstraint(fields=['enrichment_artist'],condition=models.Q(kind='enrich_artist',state__in=['queued','running']),name='native_active_artist_enrich'),
             models.CheckConstraint(condition=models.Q(kind='publish',edition__isnull=False,location__isnull=True,enrichment_track__isnull=True,enrichment_artist__isnull=True)|models.Q(kind='enrich',edition__isnull=False,location__isnull=True,enrichment_track__isnull=False,enrichment_artist__isnull=True)|models.Q(kind='enrich_artist',edition__isnull=True,location__isnull=True,enrichment_track__isnull=True,enrichment_artist__isnull=False)|(~models.Q(kind__in=['publish','enrich','enrich_artist']) & models.Q(location__isnull=False,enrichment_track__isnull=True,enrichment_artist__isnull=True)),name='native_job_source_or_edition')]
         indexes = [
+            models.Index(fields=['identification_scope','state'],
+                         condition=models.Q(state__in=['queued','running'],identification_scope__isnull=False),
+                         name='native_id_wait_scope'),
             models.Index(fields=['available_at','id'],condition=models.Q(state='queued'),name='native_queued_wait'),
             models.Index(fields=['id'],condition=models.Q(state__in=['queued','failed']),name='native_stale_cursor'),
             models.Index(fields=['id'],condition=models.Q(kind='adopt',state='review'),name='native_adopt_review_cursor'),
@@ -236,6 +248,7 @@ class Attempt(models.Model):
     started_at = models.DateTimeField(auto_now_add=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     outcome = models.CharField(max_length=24, default='running')
+    failure_category = models.CharField(max_length=24, default='', blank=True)
     error = models.TextField(default='', blank=True)
 
     class Meta:
@@ -250,7 +263,10 @@ class Event(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        indexes = [models.Index(fields=["job","created_at"], name='native_event_history')]
+        indexes = [models.Index(fields=["job","created_at"], name='native_event_history'),
+            models.Index(KeyTransform('subject', 'data'), KeyTransform('scope', 'data'),
+                         KeyTransform('field', 'data'), models.F('id').desc(),
+                         condition=models.Q(kind='manual_metadata_fact'), name='native_fact_decision_history')]
 
 
 class Worker(models.Model):
@@ -316,6 +332,9 @@ class Publication(models.Model):
 
 
 class Artwork(models.Model):
+    class Meta:
+        indexes=[models.Index(fields=['sha256'],name='native_cover_digest')]
+
     edition = models.ForeignKey('native.edition', on_delete=models.PROTECT)
     relative_path = models.TextField(default='', blank=True)
     sha256 = models.CharField(max_length=64, blank=True, default='')
@@ -364,6 +383,13 @@ class MaintenanceEvent(models.Model):
             models.Index(fields=['kind','-id'],name='native_recent_maintenance'),
             models.Index(fields=['kind','state','-id'],name='native_maintenance_state')]
 
+
+
+class StatisticsDay(models.Model):
+    """Latest complete library observation on a UTC date. Never synthesize skipped dates."""
+    day = models.DateField(primary_key=True)
+    recorded_at = models.DateTimeField()
+    data = models.JSONField(default=dict)
 
 
 class Statistics(models.Model):
@@ -431,7 +457,8 @@ class MetadataFact(models.Model):
             models.CheckConstraint(condition=models.Q(confidence__isnull=True) | models.Q(confidence__gte=0,confidence__lte=1),
                 name='native_metadata_confidence'),
         ]
-        indexes = [models.Index(fields=['field','selected'],name='native_metadata_field')]
+        indexes = [models.Index(fields=['field','selected'],name='native_metadata_field'),
+                   GinIndex(fields=['values'],condition=models.Q(selected=True),name='native_selected_values')]
 
 
 
@@ -551,3 +578,134 @@ class StatisticsDirty(models.Model):
     """One pending invalidation per aggregate and PostgreSQL writer session."""
     key = models.CharField(max_length=48, primary_key=True)
     source = models.CharField(max_length=24)
+
+
+class BulkRetryRequest(models.Model):
+    """A prepared selection, not a new media-processing queue."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    actor = models.PositiveBigIntegerField()
+    state = models.CharField(max_length=24, default='preparing')
+    scope = models.JSONField(default=dict)
+    cutoff = models.DateTimeField(default=timezone.now)
+    cursor = models.UUIDField(null=True, blank=True)
+    expected_count = models.PositiveBigIntegerField(default=0)
+    selected_count = models.PositiveBigIntegerField(default=0)
+    queued_count = models.PositiveBigIntegerField(default=0)
+    skipped_count = models.PositiveBigIntegerField(default=0)
+    failed_count = models.PositiveBigIntegerField(default=0)
+    back = models.TextField(default='', blank=True)
+    message = models.TextField(default='', blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['state','created_at','id'], name='native_retry_req_state'),
+                   models.Index(fields=['actor','-created_at','id'], name='native_retry_req_actor')]
+
+
+class BulkRetryItem(models.Model):
+    request = models.ForeignKey('native.bulkretryrequest', on_delete=models.PROTECT, related_name='items')
+    job = models.ForeignKey('native.job', on_delete=models.PROTECT)
+    expected_state = models.CharField(max_length=24)
+    expected_updated_at = models.DateTimeField()
+    outcome = models.CharField(max_length=24, default='pending')
+    message = models.TextField(default='', blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['request','job'], name='native_retry_item_unique')]
+        indexes = [models.Index(fields=['request','outcome','id'], name='native_retry_item_state')]
+
+
+class AlbumObservation(models.Model):
+    """Replaceable search projection. Original job evidence is immutable."""
+    job = models.OneToOneField(Job, primary_key=True, on_delete=models.CASCADE)
+    folder = models.CharField(max_length=64, blank=True, db_index=True)
+    album = models.CharField(max_length=64, blank=True, db_index=True)
+    release = models.CharField(max_length=64, blank=True, db_index=True)
+    barcode = models.CharField(max_length=64, blank=True, db_index=True)
+    evidence = models.JSONField(default=dict)
+
+
+class ApprovedAssociation(models.Model):
+    decision = models.OneToOneField(ReviewDecision, primary_key=True, on_delete=models.PROTECT)
+    scope = models.CharField(max_length=16)
+    lookup = models.CharField(max_length=64, db_index=True)
+    target = models.CharField(max_length=96)
+    revision = models.PositiveBigIntegerField(default=1)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class IdentificationOutcome(models.Model):
+    """First completed automatic decision per source job, before human intervention."""
+    job = models.OneToOneField(Job, primary_key=True, on_delete=models.CASCADE)
+    route = models.CharField(max_length=48)
+    reason = models.CharField(max_length=96, blank=True)
+    second_pass = models.BooleanField(default=False)
+    family = models.CharField(max_length=32)
+    missing = models.PositiveSmallIntegerField(default=0)
+    acoustic = models.CharField(max_length=24)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+    profile = models.CharField(max_length=16,default='unknown')
+    gates = models.JSONField(default=dict)
+    initial_track = models.UUIDField(null=True)
+    revised = models.BooleanField(default=False)
+
+    class Meta:
+        indexes = [models.Index(fields=['-created_at','job'],name='native_recent_decisions')]
+
+
+class Reconsideration(models.Model):
+    id = models.UUIDField(primary_key=True,default=uuid.uuid4,editable=False)
+    actor = models.PositiveBigIntegerField(db_index=True)
+    scope = models.JSONField()
+    policy = models.JSONField()
+    state = models.CharField(max_length=20,default='previewing',db_index=True)
+    cursor = models.UUIDField(null=True)
+    total = models.PositiveBigIntegerField(default=0)
+    counts = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class ReconsiderItem(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    plan = models.ForeignKey('native.reconsideration',on_delete=models.CASCADE)
+    review = models.ForeignKey('native.review',on_delete=models.PROTECT)
+    version = models.JSONField()
+    prediction = models.CharField(max_length=64)
+    state = models.CharField(max_length=24,default='pending')
+
+    class Meta:
+        indexes = [models.Index(fields=['plan','state','id'],name='native_reconsider_pending')]
+
+
+class IdentityProgress(models.Model):
+    job = models.OneToOneField('native.job',primary_key=True,on_delete=models.CASCADE)
+    review = models.ForeignKey('native.review',null=True,on_delete=models.PROTECT)
+    keys = models.JSONField(default=list)
+    status = models.CharField(max_length=48,default='')
+    reason = models.CharField(max_length=64,default='')
+    profile = models.CharField(max_length=16,default='')
+    family = models.CharField(max_length=32,default='')
+    category = models.CharField(max_length=24,default='')
+    stage = models.CharField(max_length=24,default='')
+    outcome = models.CharField(max_length=24,default='')
+    revision = models.CharField(max_length=64,default='')
+    automatic = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [GinIndex(fields=['keys'],name='native_identity_signals'),
+                   models.Index(fields=['status','job'],name='native_identity_changed')]
+
+
+class IdentityNotice(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    keys = models.JSONField(default=list)
+    reason = models.CharField(max_length=64)
+    cursor = models.UUIDField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)

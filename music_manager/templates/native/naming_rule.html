@@ -1,0 +1,7 @@
+{% if rule.preset == 'custom' %}
+<div class="dn-rule"><span>Folder</span><code>{{ rule.folder }}</code><span>Filename</span><code>{{ rule.filename }}</code></div>
+{% elif role == 'share' %}
+<p class="small">Fixed profile / Album artist / (Year) Album / Disc-Track - Title</p>
+{% else %}
+<p class="small">Album artist / Album (Year) / Track - Title · Disc prefix for multi-disc editions</p>
+{% endif %}

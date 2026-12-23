@@ -5,6 +5,7 @@ import argparse
 import json
 import re
 import subprocess
+from . import worker_runtime
 import sys
 import tempfile
 
@@ -52,6 +53,7 @@ RANK_LABELS = {
 }
 
 
+@worker_runtime.decorate('FFprobe: inspect source stream')
 def run_ffprobe(path, executable):
     command = [
         executable,
@@ -184,6 +186,7 @@ def get_bitrate(stream, probe, audio):
     return bitrate
 
 
+@worker_runtime.decorate('FFmpeg: infer PCM precision')
 def infer_pcm_precision(path, ffmpeg):
     """
     Decode audio as signed 32-bit PCM and determine the minimum

@@ -1,0 +1,27 @@
+<div class="table-responsive manager-worker-table">
+  <table class="table align-middle">
+    <thead><tr><th scope="col">Worker</th><th scope="col">Current assignment</th><th scope="col">Utilization</th><th scope="col">Terminal</th><th scope="col">Succeeded</th><th scope="col">Failed</th><th scope="col">Details</th></tr></thead>
+    <tbody>{% for slot in slots %}
+      <tr>
+        <th scope="row" title="{{ slot.id }}">{{ slot.name }}<span class="manager-slot-status">{{ slot.status }}</span></th>
+        <td class="manager-assignment">{% if slot.job_id %}<a class="dashboard-button dashboard-button-small" href="{% url 'job' slot.job_id %}" title="{{ slot.job_label }}">{{ slot.job_label }}</a>{% elif slot.status == 'Idle' %}No assigned job{% elif not slot.online %}—{% else %}Not confirmed{% endif %}</td>
+        <td><div class="manager-utilization">
+          <meter min="0" max="100" value="{{ slot.utilization|stringformat:'d' }}" aria-label="{{ slot.name }} session utilization">{{ slot.utilization }}%</meter>
+          <strong>{{ slot.utilization }}%</strong>
+        </div></td>
+        <td class="manager-number">{{ slot.completed }}</td>
+        <td class="manager-number">{{ slot.succeeded }}</td>
+        <td class="manager-number">{{ slot.failed }}</td>
+        <td><details data-live-disclosure="manager-slot-{{ slot.id }}">
+          <summary>More</summary>
+          <dl class="manager-slot-details">
+            <dt>Busy time</dt><dd title="{{ slot.busy_seconds }} seconds">{{ slot.busy_time }}</dd>
+            <dt>Online time</dt><dd title="{{ slot.online_seconds }} seconds">{{ slot.online_time }}</dd>
+            <dt>Finished attempts</dt><dd>{{ slot.attempts }}</dd>
+            <dt>Requeued</dt><dd>{{ slot.waits }}</dd>
+          </dl>
+        </details></td>
+      </tr>
+    {% endfor %}</tbody>
+  </table>
+</div>

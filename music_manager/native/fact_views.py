@@ -4,13 +4,14 @@ import uuid
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.http import Http404,HttpResponseForbidden
-from django.db.models import Q
+from django.db.models import Q, Count
+from .configuration import effective
 from django.shortcuts import get_object_or_404,render,redirect
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 from . import credits, metadata_fields as fields, metadata_facts as facts, structured_tags
-from .catalog_views import maintenance
-from .models import Event,MetadataFact,MetadataLink
+from .catalog_views import maintenance, maintenance_blockers
+from .models import Control, Event,MetadataFact,MetadataLink
 from .pagination import page as keyset_page
 
 CONFIRM='SAVE METADATA'
@@ -107,10 +108,10 @@ def work_relationships(request,scope,subject):
                | Q(target_work_id=subject.pk,work__isnull=False)
                | Q(target_work_id=subject.pk,recording__isnull=False,role='performance'))
     else:return None,[]
-    page=keyset_page(MetadataLink.objects.filter(query).select_related(
+    page=numbered(MetadataLink.objects.filter(query).select_related(
         'recording','work','target_work').only('id','role','source_entity','target_external','details','created_at',
         'recording_id','recording__title','work_id','work__title','target_work_id','target_work__title'),
-        request,('pk',),size=25,param='work_cursor')
+        request,('pk',),param='work_cursor')
     rows=[]
     for edge in page:
         source=edge.work if edge.work_id else edge.recording
@@ -129,6 +130,184 @@ def work_relationships(request,scope,subject):
             'target_external':fields.safe_display(edge.target_external) or '',
             'created_at':edge.created_at})
     return page,rows
+
+
+CATEGORIES = {
+    'core': 'Identity', 'extended': 'Titles and release information',
+    'industry': 'Identifiers and industry', 'credits': 'Artists and credits',
+    'works': 'Works and movements', 'genres': 'Genres, styles and moods',
+    'lyrics_notes': 'Lyrics and notes', 'analysis': 'Audio analysis', 'links': 'External links',
+}
+ACTIONS = {'edit': 'Save manual value', 'select': 'Select and protect',
+           'withhold': 'Keep catalog-only', 'unlock': 'Use without protection'}
+SOURCES = {'musicbrainz': 'MusicBrainz', 'local_analysis': 'Local audio analysis',
+           'manual': 'Manual', 'inherited': 'Inherited'}
+
+
+def people(post):
+    names, roles = post.getlist('person'), post.getlist('role')
+    if len(names) != len(roles):
+        raise ValueError('Incomplete credit')
+    return [{'name': name, 'role': role} for name, role in zip(names, roles)
+            if name.strip() or role.strip()]
+
+
+def label_for(scope, subject):
+    if scope == 'medium':
+        return f'Disc {subject.position}'
+    return fields.safe_display(getattr(subject, 'name', None) or getattr(subject, 'title', None)) or str(subject.pk)
+
+
+def proposal(request, scope, subject):
+    """Build the same typed, rights-checked decision for preview and locked save."""
+    if getattr(subject, 'merged_into_id', None):
+        raise ValueError('Use the canonical identity to make a decision.')
+    field, action = request.POST.get('field', ''), request.POST.get('action', '')
+    spec = fields.FIELDS.get(field)
+    if not spec or scope not in spec.scopes or not decidable(spec):
+        raise ValueError('Core identity and measurements have separate controls.')
+    if action not in ACTIONS:
+        raise ValueError('Choose a metadata action.')
+    query = MetadataFact.objects.filter(**{scope: subject, 'field': field})
+    current = query.filter(selected=True).first()
+    if str(current.pk if current else '') != request.POST.get('expected', ''):
+        raise ValueError('The selected evidence changed. Reload the field and compare again.')
+    if action != 'edit':
+        try:
+            key = int(request.POST.get('fact', ''))
+            if not 0 < key < 2**63:
+                raise ValueError()
+            origin = query.get(pk=key)
+            values = fields.normalize(field, scope, origin.values)
+        except (MetadataFact.DoesNotExist, ValueError, TypeError, KeyError, OverflowError):
+            raise ValueError('Choose valid evidence from this field.') from None
+        if action == 'unlock' and origin.manual:
+            raise ValueError('Select nonmanual evidence to release protection.')
+        rights = 'withheld' if action == 'withhold' else origin.rights
+        return current, origin, values, rights
+    if not editable(spec):raise ValueError('This field can only be selected from existing evidence.')
+    try:
+        if field in structured_tags.TEXT_KEYS and request.POST.get('lyric_mode')=='tracks':
+            parsed=lyric_input(field,request.POST)
+        elif spec.kind=='performer_credit' and request.POST.get('credit_mode')=='people':
+            parsed=people(request.POST)
+        elif request.POST.get('multi')=='1' and spec.multiple and spec.kind=='text':
+            parsed=[v for v in request.POST.getlist('entry') if v.strip()]
+        else:parsed=parse_values(spec,request.POST.get('values',''))
+        values=fields.normalize(field,scope,parsed)
+    except (ValueError,TypeError,KeyError,OverflowError,RecursionError):
+        if spec.kind=="performer_credit":raise ValueError("Enter a name and role together for each credit.") from None
+        if field in ('timed_lyrics','syncedlyrics'):
+            raise ValueError('Use distinct language and description pairs and ordered, nonnegative times. Inline word timing requires one line timestamp per line.') from None
+        if field=='lyrics_detail':
+            raise ValueError('Enter nonempty text and distinct language and description pairs.') from None
+        raise ValueError('Enter valid, safe values for the selected field') from None
+    if field in structured_tags.TEXT_KEYS and not structured_tags.frame_unique(values):
+        raise ValueError('Use a distinct language and description for each lyric track.')
+    rights='allowed' if request.POST.get('authorized')=='1' else 'withheld'
+    # Retyping an already restricted provider value is not a
+    # way to grant it new redistribution rights.
+    if rights=='allowed' and query.filter(source='musicbrainz',values=values,rights__in=['unreviewed','withheld']).exists() and not query.filter(source='musicbrainz',values=values,rights='allowed').exists():
+        raise ValueError('Existing provider evidence has restricted or unreviewed rights. Select or retain it without output permission.')
+    if rights=='allowed' and field in structured_tags.TEXT_KEYS:
+        # Changing the surrounding set must not upgrade a
+        # restricted track. Compare each complete JSON record.
+        provider=query.filter(source='musicbrainz')
+        for record in values:
+            containing=provider.filter(values__contains=[record])
+            if (containing.filter(rights__in=['unreviewed','withheld']).exists()
+                    and not containing.filter(rights='allowed').exists()):
+                raise ValueError('A lyric track has restricted provider rights. Keep this set catalog-only.')
+    return current, None, values, rights
+
+
+def summary(fact, scope):
+    if fact is None:
+        return 'No selection'
+    return '\n'.join(safe_display(fact, scope)[0]) + '\n' + ' · '.join([
+        SOURCES.get(fact.source, 'Unknown source'),
+        'Protected' if fact.manual else 'No manual lock', 'Redistribution ' + fact.rights])
+
+
+def confirmation(request, scope, pk):
+    subject = get_subject(scope, pk)
+    current, origin, values, rights = proposal(request, scope, subject)
+    field, action = request.POST['field'], request.POST['action']
+    choices = [('Field', fields.FIELDS[field].label), ('Decision', ACTIONS[action]),
+               ('Current', summary(current, scope)),
+               ('Origin', f'{SOURCES.get(origin.source, "Evidence")} · #{origin.pk}' if origin else 'Manual entry'),
+               ('Proposed', '\n'.join(fields.display_values(field, values))),
+               ('Protection', 'No manual lock' if action == 'unlock' else 'Protected'),
+               ('Redistribution', rights.capitalize())]
+    return f'{scope.capitalize()} · {label_for(scope, subject)} · {subject.pk}', choices
+
+
+def describe(fact, scope):
+    if not fact:
+        return None
+    values, valid = safe_display(fact, scope)
+    return {'fact': fact, 'values': values, 'valid': valid,
+            'source': SOURCES.get(fact.source, 'Unknown source'),
+            'external': fields.safe_display(fact.source_entity)}
+
+
+def numbered(qs, request, order, param):
+    size = int(request.GET.get('size')) if request.GET.get('size') in ('25','50','100','200') else 25
+    total = qs.count()
+    page = keyset_page(qs, request, order, size=size, param=param, numbered=True)
+    page.total_pages = max(1, (total + size - 1) // size)
+    page.nearby = [(n, url) for n, url in page.nearby if n <= page.total_pages]
+    page.size = size
+    return page
+
+
+def decisions(request, scope, subject, field, query):
+    qs = Event.objects.filter(kind='manual_metadata_fact', data__scope=scope,
+                              data__subject=str(subject.pk), data__field=field)
+    page = numbered(qs, request, ('-pk',), 'decision_cursor')
+    keys = ('previous_fact', 'origin_fact', 'selected_fact')
+    ids = {event.data.get(key) for event in page for key in keys
+           if type(event.data.get(key)) is int and 0 < event.data[key] < 2**63}
+    found = {row.pk: summary(row, scope) for row in query.filter(pk__in=ids)}
+    rows = []
+    for event in page:
+        data = event.data
+        def item(key):
+            value = data.get(key)
+            if type(value) is int:
+                return f'#{value} · ' + found.get(value, 'Unavailable')
+            return 'None recorded'
+        actor = data.get('actor')
+        rows.append({'date': event.created_at, 'actor': actor if type(actor) is int else None,
+                     'action': ACTIONS.get(str(data.get('action')), 'Recorded decision'),
+                     'before': item('previous_fact'), 'after': item('selected_fact'),
+                     'origin': item('origin_fact')})
+    return page, rows
+
+
+def navigation(query, specs, historical):
+    # Compare ordered JSON values separately from provenance or permission changes.
+    counts = {r['field']: r for r in query.values('field').annotate(
+        entries=Count('pk'), variants=Count('values', distinct=True))}
+    selected = {r.field: r for r in query.filter(selected=True).only('field','rights','manual')}
+    groups = {key: [] for key in CATEGORIES}
+    for name, spec in sorted(specs.items(), key=lambda pair: pair[1].label):
+        current = selected.get(name)
+        group = 'works' if name.startswith(('work','movement')) or name in ('showmovement','musicbrainz_workid') else spec.category
+        flags = []
+        if counts.get(name, {}).get('variants', 0) > 1:
+            flags.append('Different values')
+        if current and current.manual:
+            flags.append('Protected')
+        if current and current.rights != 'allowed':
+            flags.append(current.rights.capitalize())
+        if not current:
+            flags.append('Missing')
+        if historical or not decidable(spec):
+            flags.append('Read-only')
+        groups[group].append({'key': name, 'label': spec.label, 'flags': flags,
+                              'count': counts.get(name, {}).get('entries', 0)})
+    return [(CATEGORIES[k], rows) for k, rows in groups.items() if rows]
 
 
 @login_required
@@ -165,81 +344,50 @@ def detail(request,scope,pk):
             with maintenance():
                 locked=facts.SUBJECTS[scope].objects.select_for_update().get(pk=subject.pk)
                 if getattr(locked,'merged_into_id',None):raise ValueError('Catalog entity was merged; reopen the canonical identity')
-                query=MetadataFact.objects.filter(**{scope:locked,'field':field})
-                current=query.filter(selected=True).first()
-                if str(current.pk if current else '')!=request.POST.get('expected',''):
-                    raise ValueError('The selected evidence changed. Reload the page before choosing again.')
-                origin=None
-                if action in ('select','withhold','unlock'):
-                    try:
-                        fact_id=int(request.POST.get('fact',''))
-                        if not 0<fact_id<2**63:raise ValueError()
-                        origin=query.get(pk=fact_id)
-                    except (MetadataFact.DoesNotExist,ValueError,TypeError):raise ValueError('Choose evidence from this field')
-                    values=fields.normalize(field,scope,origin.values)
-                    if action=='unlock':
-                        if origin.manual:raise ValueError('Select nonmanual evidence to release the manual lock')
-                        if current and current.pk!=origin.pk:query.filter(pk=current.pk).update(selected=False)
-                        origin.selected=True;origin.save(update_fields=['selected'])
-                        result=origin
-                    else:
-                        # Preserve original source/rights in the original fact;
-                        # record a protected selection, not a new provider claim.
-                        result=facts.record(locked,field,values,source='manual',manual=True,
-                            rights=origin.rights if action=='select' else 'withheld',
-                            precision=origin.precision,confidence=origin.confidence)
-                elif action=='edit':
-                    if not editable(spec):raise ValueError('This field can only be selected from existing evidence.')
-                    try:
-                        if field in structured_tags.TEXT_KEYS and request.POST.get('lyric_mode')=='tracks':
-                            parsed=lyric_input(field,request.POST)
-                        else:parsed=parse_values(spec,request.POST.get('values',''))
-                        values=fields.normalize(field,scope,parsed)
-                    except (ValueError,TypeError,KeyError,OverflowError):
-                        if field in ('timed_lyrics','syncedlyrics'):
-                            raise ValueError('Use distinct language and description pairs and ordered, nonnegative times. Inline word timing requires one line timestamp per line.') from None
-                        if field=='lyrics_detail':
-                            raise ValueError('Enter nonempty text and distinct language and description pairs.') from None
-                        raise ValueError('Enter valid, safe values for the selected field') from None
-                    if field in structured_tags.TEXT_KEYS and not structured_tags.frame_unique(values):
-                        raise ValueError('Use a distinct language and description for each lyric track.')
-                    rights='allowed' if request.POST.get('authorized')=='1' else 'withheld'
-                    # Retyping an already restricted provider value is not a
-                    # way to grant it new redistribution rights.
-                    if rights=='allowed' and query.filter(source='musicbrainz',values=values,rights__in=['unreviewed','withheld']).exists() and not query.filter(source='musicbrainz',values=values,rights='allowed').exists():
-                        raise ValueError('Existing provider evidence has restricted or unreviewed rights. Select or retain it without output permission.')
-                    if rights=='allowed' and field in structured_tags.TEXT_KEYS:
-                        # Changing the surrounding set must not upgrade a
-                        # restricted track. Compare each complete JSON record.
-                        provider=query.filter(source='musicbrainz')
-                        for record in values:
-                            containing=provider.filter(values__contains=[record])
-                            if (containing.filter(rights__in=['unreviewed','withheld']).exists()
-                                    and not containing.filter(rights='allowed').exists()):
-                                raise ValueError('A lyric track has restricted provider rights. Keep this set catalog-only.')
-                    result=facts.record(locked,field,values,source='manual',manual=True,rights=rights)
-                else:raise ValueError('Choose a metadata action')
+                current, origin, values, rights = proposal(request, scope, locked)
+                if action == 'unlock':
+                    if current and current.pk != origin.pk:
+                        current.selected = False
+                        current.save(update_fields=['selected'])
+                    origin.selected = True
+                    origin.save(update_fields=['selected'])
+                    result = origin
+                else:
+                    result = facts.record(locked, field, values, source='manual', manual=True,
+                                          rights=rights, precision=origin.precision if origin else '',
+                                          confidence=origin.confidence if origin else None)
                 Event.objects.create(kind='manual_metadata_fact',message='Staff supplementary metadata decision',
                     data={'scope':scope,'subject':str(locked.pk),'field':field,'action':action,'actor':request.user.pk,
                           'previous_fact':current.pk if current else None,'origin_fact':origin.pk if origin else None,
                           'selected_fact':result.pk,'rights':result.rights})
+            request.session['fact_saved'] = [scope, str(subject.pk), field]
             return redirect(request.path+'?field='+field)
         except (ValueError,ValidationError,OverflowError) as exc:error=str(exc)
     qs=MetadataFact.objects.filter(**{scope:subject})
-    if chosen in specs:qs=qs.filter(field=chosen)
-    else:chosen=''
-    page=keyset_page(qs,request,('field','-pk'),size=50)
-    current={r.field:r for r in MetadataFact.objects.filter(**{scope:subject},selected=True,
-        field__in=set([v.field for v in page]+([chosen] if chosen else [])))}
-    rows=[]
-    for fact in page:
-        spec=specs.get(fact.field)
-        if not spec:continue
-        values,valid=safe_display(fact,scope)
-        rows.append({'fact':fact,'label':spec.label,'values':values,'valid':valid,
-                     'decidable':decidable(spec) and not historical,'expected':current[fact.field].pk if fact.field in current else ''})
-    selected=current.get(chosen)
-    spec=specs.get(chosen)
+    groups = navigation(qs, specs, historical)
+    if chosen not in specs:
+        chosen = next((r['key'] for _, group in groups for r in group if 'Different values' in r['flags']), None)
+        chosen = chosen or next((r['key'] for _, group in groups for r in group if r['count']), None)
+        chosen = chosen or next(r['key'] for _, group in groups for r in group)
+    spec = specs[chosen]
+    query = qs.filter(field=chosen)
+    selected = query.filter(selected=True).first()
+    page = numbered(query, request, ('-pk',), 'cursor')
+    rows = [describe(row, scope) for row in page]
+    key = request.GET.get('compare', '')
+    candidate = None
+    if key.isascii() and key.isdigit() and len(key) <= 19 and 0 < int(key) < 2**63:
+        candidate = query.filter(pk=int(key)).first()
+    if not candidate and not key:
+        # Show a comparison, never silently commit a choice.
+        candidate = query.filter(selected=False).exclude(values=selected.values).order_by('-pk').first() if selected else None
+        candidate = candidate or query.filter(selected=False).order_by('-pk').first() or selected
+    decision_page, timeline = decisions(request, scope, subject, chosen, query)
+    control = Control.objects.filter(pk=1).first()
+    blockers = maintenance_blockers(control) if control else ['Processing status unavailable. Reload before saving.']
+    saved = request.session.get('fact_saved') == [scope, str(subject.pk), chosen]
+    if saved:
+        request.session.pop('fact_saved', None)
     # Never put unsafe pre-existing values into a form.
     raw=edit_text(selected) if selected and safe_display(selected,scope)[1] else ''
     lyric=lyric_editor(chosen,selected,raw)
@@ -258,10 +406,20 @@ def detail(request,scope,pk):
     if scope=='recording':link('Recording artist','artist',subject.artist_id)
     if scope=='medium':link('Album edition','edition',subject.edition_id)
     work_page,work_rows=work_relationships(request,scope,subject)
-    label=getattr(subject,'name',None) or getattr(subject,'title',None) or str(subject.pk)
-    if scope=='medium':label=f'Disc {subject.position}'
-    return render(request,'native/facts.html',{'subject':subject,'label':label,'scope':scope,
-        'codes':codes,'comparison':comparison,'related':related,'page':page,'rows':rows,'work_context':scope in ('track','recording','work'),
-        'work_page':work_page,'work_rows':work_rows,'options':sorted(specs.items(),key=lambda i:i[1].label),
-        'field':chosen,'spec':spec,'editable':bool(spec and editable(spec) and not historical), 'raw':raw,'lyric':lyric,'roles':sorted(structured_tags.INVOLVEMENT_ROLES),'historical':historical,
-        'selected':selected,'error':error,'section':'metadata_requests'},status=400 if error else 200)
+    allowed = not historical and decidable(spec)
+    return render(request, 'native/facts.html', {
+        'subject': subject, 'label': label_for(scope,subject), 'scope': scope,
+        'codes': codes, 'comparison': comparison, 'related': related, 'page': page, 'rows': rows,
+        'work_context': scope in ('track','recording','work'), 'work_page': work_page,
+        'work_rows': work_rows, 'groups': groups, 'field': chosen, 'spec': spec,
+        'editable': allowed and editable(spec), 'decidable': allowed,
+        'raw': raw, 'lyric': lyric, 'roles': sorted(structured_tags.INVOLVEMENT_ROLES),
+        'historical': historical, 'selected': selected, 'current_row': describe(selected, scope),
+        'candidate': describe(candidate, scope), 'invalid_candidate': bool(key and not candidate),
+        'error': error, 'section': 'metadata_requests', 'blockers': blockers,
+        'timeline': timeline, 'decision_page': decision_page, 'saved': saved,
+        'sizes': (25,50,100,200), 'writes': effective()['MEDIA_WRITE_ENABLED'],
+        'scoped': not historical and scope in ('artist','edition','track'),
+        'entry_rows': selected.values if raw else [],
+        'multitext': spec.multiple and spec.kind == 'text' and spec.label not in ('Lyrics','Synchronized lyrics','Music notes'),
+    }, status=400 if error else 200)

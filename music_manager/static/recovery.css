@@ -1,0 +1,16 @@
+.er-card {border-inline-start:4px solid currentColor;overflow-wrap:anywhere}
+.er-label {font-size:.83rem;font-weight:650;margin-bottom:.25rem}
+.er-card p {margin:.3rem 0}
+.er-card pre {white-space:pre-wrap;overflow-wrap:anywhere;color:inherit}
+.er-next {padding-top:.55rem;margin-top:.65rem;border-top:1px solid var(--bs-border-color)}
+.er-card summary {padding:.55rem 0;cursor:pointer;font-weight:600}
+.er-card a {color:inherit;text-decoration:underline}
+.er-card [hidden] {display:none!important}
+@media(max-width:599px){.er-card {padding:.8rem}.er-card button {width:100%;min-height:44px}}
+@media(forced-colors:active){.er-card {border:2px solid CanvasText}}
+
+.er-history {margin-block:.6rem;overflow-wrap:anywhere;max-inline-size:46rem}
+.er-history summary {cursor:pointer;padding-block:.65rem;font-weight:600}
+.er-history ul {padding-inline-start:1.3rem}
+.er-history a {display:inline-block;padding-block:.35rem;text-decoration:underline}
+@media(pointer:coarse),(max-width:767px){.er-history a,.er-history summary {min-height:44px;padding-block:.7rem}}

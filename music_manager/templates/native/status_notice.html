@@ -1,0 +1,11 @@
+{% comment %}Pass fixed presentation labels and escaped text only. Live fragments use watch for change announcements. Persistent conditions never get a dismiss control.{% endcomment %}
+<div class="sf-notice sf-{{ level|default:'info' }}" data-sf-notice{% if watch %} data-sf-watch="{{ watch }}"{% elif level == 'error' %} role="alert" tabindex="-1"{% else %} role="status"{% endif %}>
+  <span class="sf-symbol" aria-hidden="true">{% if level == 'success' %}✓{% elif level == 'warning' %}!{% elif level == 'error' %}×{% elif level == 'progress' %}…{% else %}i{% endif %}</span>
+  <div class="sf-copy"><strong>{{ title }}</strong>
+    {% if body %}<div>{{ body }}</div>{% endif %}
+    {% if detail %}<div>{{ detail }}</div>{% endif %}
+    {% if href and link %}<a href="{{ href }}">{{ link }}</a>{% endif %}
+    {% if extra_href and extra_link %}<a href="{{ extra_href }}">{{ extra_link }}</a>{% endif %}
+  </div>
+  {% if dismiss and not watch %}{% if level == 'success' or level == 'info' %}<button type="button" data-sf-dismiss hidden aria-label="Dismiss notice — {{ title }}">×</button>{% endif %}{% endif %}
+</div>

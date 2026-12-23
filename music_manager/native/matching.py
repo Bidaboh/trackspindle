@@ -149,8 +149,22 @@ def candidate_assessment(recording, existing, duration_ms, minimum_score):
 def compare_tag(key, existing, expected):
     if not existing or not expected:
         return None
+    if key=='albumartist' and {discovery_text(existing),discovery_text(expected)} <= {'various artists','various'}:
+        return True
+    if key=='title':
+        relation=title_relation(existing,expected)
+        if relation=='version difference':
+            return False
+        if relation=='same':
+            return True
+    if key in ('artist','albumartist') and discovery_text(existing) and discovery_text(existing)==discovery_text(expected):
+        return True
     if key == "date":
-        return expected.startswith(existing) or existing.startswith(expected)
+        if existing==expected:
+            return True
+        if not all(re.fullmatch(r'\d{4}(?:-\d\d(?:-\d\d)?)?',v) for v in (expected,existing)):
+            return False
+        return expected.startswith(existing+'-') or existing.startswith(expected+'-')
     if key in ("tracknumber", "discnumber", "tracktotal", "disctotal"):
         existing = existing.split("/")[0].strip() if key in ("tracknumber", "discnumber") else existing.strip()
         expected = expected.split("/")[0].strip() if key in ("tracknumber", "discnumber") else expected.strip()
@@ -161,6 +175,102 @@ def compare_tag(key, existing, expected):
 
 def number_key(value):
     value = str(value or '').split('/')[0].strip()
-    return str(int(value)) if value.isdecimal() else value.casefold()
+    return str(int(value)) if value.isdecimal() and len(value)<64 else value.casefold()
 
 
+
+
+# Discovery only. compare_tag remains the stricter automation boundary.
+QUALIFIER = re.compile(
+    r'\b(?:live|studio|demo|acoustic|instrumental|radio edit|edit|extended|'
+    r'remaster(?:ed)?|re[- ]?mix|mix|mono|stereo|version|karaoke|alternate|'
+    r'clean|explicit|dub|unplugged|rerecorded|sped up|slowed)\b', re.I)
+
+
+def discovery_text(value):
+    text = unicodedata.normalize('NFKC', str(value or '')).casefold()
+    text = re.sub(r'\b(?:ft|feat|featuring)\b\.?', ' feat ', text)
+    return normalize(text.replace('&', ' and ').translate(str.maketrans('', '', "'’‘ʼ")))
+
+
+def credit_matches(credit, value):
+    target = discovery_text(value)
+    if not target or not isinstance(credit, list):
+        return False
+    if any(not isinstance(item,(str,dict)) or isinstance(item,dict) and (
+            not isinstance(item.get('artist') or {},dict) or
+            any(not isinstance(v,str) for v in (item.get('name') or '',item.get('joinphrase') or '',
+                                                  (item.get('artist') or {}).get('name') or ''))) for item in credit):
+        return False
+    canonical = ''.join(item if isinstance(item, str) else
+                        ((item.get('artist') or {}).get('name') or item.get('name') or '') +
+                        (item.get('joinphrase') or '') for item in credit)
+    return target in (discovery_text(artist_credit(credit)), discovery_text(canonical))
+
+
+def version_key(value):
+    key=discovery_text(value)
+    key=re.sub(r'\bremastered\b','remaster',key)
+    return re.sub(r'\bremaster (\d{4})\b',r'\1 remaster',key)
+
+
+def versions(value):
+    """Compare complete version descriptions, including named mixes and venues."""
+    text=str(value or '')[:2048]
+    descriptors=re.findall(r'[\[(]([^\[\]()]{1,240})[\])]',text)
+    descriptors.extend(re.split(r'\s+[-–—]\s+',text)[1:])
+    tail=re.search(r'\s+((?:live (?:at|from|in)|radio edit|extended mix|'
+                   r'(?:\d{4} )?remastered|demo version|instrumental version)\b.*)$',text,re.I)
+    if tail:
+        descriptors.append(tail[1])
+    bare=re.search(r'\s+(live|acoustic|demo|instrumental|mono|stereo|clean|explicit|karaoke|unplugged)$',text,re.I)
+    if bare:
+        descriptors.append(bare[1])
+    return sorted({version_key(item) for item in descriptors if QUALIFIER.search(item)})
+
+
+def search_credit(value):
+    # Limited transliteration for local discovery only. It cannot satisfy
+    # the tag comparison or select a recording.
+    groups={'a':'аα','b':'бβ','v':'в','g':'гγ','d':'дδ','e':'еэε','z':'зζ',
+            'i':'иіι','k':'кκ','l':'лλ','m':'мμ','n':'нν','o':'оοω','p':'пπ',
+            'r':'рρ','s':'сσς','t':'тτ','u':'у','f':'фφ','h':'х','zh':'ж',
+            'ch':'ч','sh':'ш','shch':'щ','yu':'ю','ya':'я','th':'θ','ps':'ψ'}
+    mapping={letter:replacement for replacement,letters in groups.items() for letter in letters}
+    return ''.join(mapping.get(letter,letter) for letter in discovery_text(value))
+
+
+def credit_variants(value):
+    raw=str(value or '')[:512].strip()
+    main=re.split(r'\s+[\[(]?(?:feat(?:uring)?|ft)\.?\s+',raw,1,flags=re.I)[0].strip()
+    return list(dict.fromkeys(v for v in (raw,main) if v))
+
+
+def title_relation(source, proposed, fragment=''):
+    left, right = discovery_text(source), discovery_text(proposed)
+    if not left or not right:
+        prefix = discovery_text(fragment)
+        return 'fragment' if len(prefix) >= 4 and right.startswith(prefix) else 'missing'
+    # A bare trailing qualifier is meaningful when the other title is its
+    # exact base. Avoid treating ordinary words in a longer title as versions.
+    for full, base in ((left,right),(right,left)):
+        if full.startswith(base+' ') and QUALIFIER.fullmatch(full[len(base)+1:]):
+            return 'version difference'
+    if left==right:
+        return 'same'
+    if versions(source)!=versions(proposed):
+        return 'version difference'
+    if versions(source) and version_key(source)==version_key(proposed):
+        return 'same'
+    if str(source).rstrip().endswith(('...', '…')) and len(left) >= 4 and right.startswith(left):
+        return 'fragment'
+    return 'different'
+
+
+def version_conflict(tags,title):
+    flags={normalize(v) for v in tags.get('edition_version',[])}
+    descriptors=set(versions(title))
+    for pair in ({'clean','explicit'},{'live','studio'},{'mono','stereo'}):
+        if flags & pair and len((flags|descriptors) & pair)>1:
+            return True
+    return False

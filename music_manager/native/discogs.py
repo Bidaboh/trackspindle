@@ -87,7 +87,7 @@ def lookup(config, path, release, page):
     client = HTTPSConnection('api.discogs.com', timeout=config['PROVIDER_REQUEST_TIMEOUT_SECONDS'])
     try:
         client.request('GET', path, headers={'Authorization': 'Discogs token=' + token,
-                       'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)',
+                       'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/music-manager)',
                        'Accept': 'application/json', 'Cache-Control': 'no-cache'})
         with client.getresponse() as response:
             if response.status != 200:

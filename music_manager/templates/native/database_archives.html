@@ -1,0 +1,60 @@
+<section class="detail-panel">
+  <div class="section-head flex-wrap">
+    <h2 class="m-0">Stored archives</h2>
+    <form class="mb-0" method="post" action="{% url 'backup-rescan' %}">{% csrf_token %}
+      <button class="dashboard-button dashboard-button-small" data-exclusive {% if active %}disabled{% endif %}>Rescan directory</button>
+    </form>
+  </div>
+  <p class="detail-help mt-2">Keep the archive and signed manifest together. Downloads and restores recheck files. Rescan after external changes.</p>
+  <form class="db-filters" method="get">
+    <input type="hidden" name="tab" value="archives">
+    <label>Backup ID<input class="form-control" name="q" type="search" value="{{ filters.q }}" placeholder="All or part of an ID" maxlength="32"></label>
+    <label>Compatibility<select class="form-select" name="schema">{% for key,name in schemas.items %}<option value="{{ key }}" {% if filters.schema == key %}selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+    <label>Sort by<select class="form-select" name="order"><option value="newest">Newest first</option><option value="oldest" {% if filters.order == 'oldest' %}selected{% endif %}>Oldest first</option></select></label>
+    {% include 'native/database_filter_actions.html' %}
+  </form>
+  <div id="db-results">
+    {% if marker %}
+      <p class="detail-help">Directory last scanned {{ marker.refreshed_at }} · Current schema {{ current_schema }}</p>
+      {% if page %}
+        <div class="db-line db-head" aria-hidden="true"><span>Created / ID</span><span>Size / schema</span><span>Compatibility</span><span>Restore</span><span>Details</span></div>
+        {% for entry in page %}{% with b=entry.details %}
+          <article class="db-entry" id="pair-{{ b.id }}">
+            <div class="db-line">
+              <div><strong>{% if entry.timestamp %}{{ entry.timestamp|date:"M j, Y · H:i T" }}{% else %}{{ entry.created|default:"Time unavailable" }}{% endif %}</strong><small>…{{ b.id|slice:"-8:" }}</small></div>
+              <div>{{ b.size|filesizeformat }}<small>Schema {{ b.schema|slice:":4"|default:"unknown" }}</small></div>
+              <div>{% if entry.compatibility == 'current' %}<span class="album-status album-status-good">Current</span>{% elif entry.compatibility == 'upgrade' %}<span class="album-status album-status-warning">Upgrade required</span>{% else %}<span class="album-status album-status-neutral">Unsupported</span>{% endif %}</div>
+              {% if entry.compatibility != 'unsupported' %}
+                <form method="post" action="{% url 'backup-restore' b.id %}">{% csrf_token %}
+                  <button class="dashboard-button dashboard-button-small" name="action" value="review">Review restore</button>
+                  <small data-blocker-link {% if not restore_blocker %}hidden{% endif %}><a href="#db-live">Restore blocked</a></small>
+                </form>
+              {% else %}<small>Restore unavailable · unsupported schema</small>{% endif %}
+              <details id="archive-{{ b.id }}"><summary><span class="at-open">Details</span><span class="at-close">Close</span><span class="visually-hidden"> for backup {{ b.id }}</span></summary>
+                <div class="db-more">
+                  <div>Backup ID · <code data-backup-id>{{ b.id }}</code></div>
+                  <p>Schema · {{ b.schema|default:"Unknown" }}{% if entry.compatibility == 'upgrade' %} · Requires an isolated upgrade before replacement.{% endif %}</p>
+                  <div class="dashboard-actions">
+                    <a class="dashboard-button dashboard-button-small" href="{% url 'backup-download' b.id 'dump' %}">Download archive</a>
+                    <a class="dashboard-button dashboard-button-small" href="{% url 'backup-download' b.id 'manifest' %}">Download signed manifest</a>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </article>
+        {% endwith %}{% endfor %}
+      {% elif page.number > 1 %}<p>This page changed. <a href="{{ page.first_url }}">First page</a></p>
+      {% elif filters.q or filters.schema %}<p>No matching archives. <a class="dashboard-button" href="?tab=archives">Clear filters</a></p>
+      {% else %}<p>No complete signed pairs in this index.</p>{% endif %}
+      {% include 'native/library_pager.html' %}
+    {% else %}<p>Waiting for the first successful scan of this directory. Rescan to request one.</p>{% endif %}
+    {% if issues or has_issues %}
+      <div id="db-issues" class="alert alert-warning mt-3">
+        <h3 class="h5">Files needing inspection</h3>
+        <p>Preserve these files. Check for a matching pair and review operation history before retrying. Scans never delete files.</p>
+        {% for entry in issues %}<p><code>{{ entry.name }}</code> · {{ entry.details.problem }}</p>{% empty %}<a href="?tab=archives#db-issues">First issues</a>{% endfor %}
+        {% include 'native/pager.html' with page=issues pager_label="Archive issues" %}
+      </div>
+    {% endif %}
+  </div>
+</section>

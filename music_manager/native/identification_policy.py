@@ -1,0 +1,171 @@
+"""Installation policy for worker identification and prospective review actions."""
+
+METHODS = {
+    'IDENTIFY_WATCH': (True, 'Flag new evidence for pending identities', 'Mark affected pending identities when related evidence becomes available. No media changes.'),
+    'IDENTIFY_WATCH_PROVIDER': (True, 'Watch provider recovery', 'Flag cases affected by a temporary outage when the provider returns.'),
+    'IDENTIFY_WATCH_ALBUM': (True, 'Watch related albums', 'Flag relevant new album placements and local editions.'),
+    'IDENTIFY_WATCH_RULES': (True, 'Watch approved suggestions', 'Flag new scoped suggestions and recording links.'),
+    'IDENTIFY_WATCH_RETRY': (False, 'Automatically reconsider pending identities', 'Opt in to ordinary processing of changed pending identities. Can result in automatic placement and normal media retention. At most one automatic retry per source job. Approvals and dismissals stay protected.'),
+    'IDENTIFY_CATALOG': (True, 'Search established placements', 'Compare known tracklists, including confirmed local editions. Automatic matches require independent recording and edition support.'),
+    'IDENTIFY_SECTIONS': (True, 'Compare audio sections', 'With local similarity enabled, compare short tracks or the start, middle and end. Extra decoding takes time. Edge silence affects suggestions only.'),
+    'IDENTIFY_SECOND_PASS': (True, 'Reconsider after related tracks', 'When nearby jobs are still processing, allow one extra identification pass before opening a review. Wait up to five minutes of scheduled delay. Standard MusicBrainz discovery and folder hints must be enabled.'),
+    'IDENTIFY_PROFILE': ('balanced', 'Identification profile', 'Balanced keeps the existing acceptance rules. Strict also requires corroboration, filename agreement and a clear lead. Permissive widens suggestions only. Review everything requires human identity and quality decisions. Custom uses the additional limits below. All profiles respect disabled methods and saved tolerances.'),
+    'IDENTIFY_SIDECARS': (True, 'Local disc and playlist hints', 'Read bounded CUE, playlist and extraction log evidence beside the original file. Never open referenced files.'),
+    'IDENTIFY_REQUIRE_RECORDING': (False, 'Custom · require recording support', 'Require independent recording evidence even if edition and position agree.'),
+    'IDENTIFY_REQUIRE_EDITION': (False, 'Custom · require edition support', 'Require edition evidence even when the audio matches.'),
+    'IDENTIFY_REQUIRE_POSITION': (False, 'Custom · require position support', 'Require position evidence beyond a suggested assignment.'),
+    'IDENTIFY_CORROBORATION': (0, 'Custom · minimum evidence families', '0–3. Count independently supported recording, edition and position. Extra restrictions only.'),
+    'IDENTIFY_COVERAGE': (0, 'Custom · minimum tracklist coverage (%)', '0–100. Zero allows incomplete albums without a coverage requirement. Positive values require a compared tracklist.'),
+    'IDENTIFY_MARGIN': (0, 'Custom · minimum lead (points)', '0–50. Require separation from both another assignment and a competing edition with equal matched coverage. Zero adds no minimum.'),
+    'IDENTIFY_GROUP_MS': (2000, 'Custom · tracklist tolerance (ms)', '0–10000. Only for joint comparisons. The separate automatic duration limit still applies.'),
+    'IDENTIFY_EXACT_BYTES': (True, 'Exact file matches', 'Allow automatic placement for identical bytes with a single unconflicted catalog placement. Disabled matches still guard against conflicting editions.'),
+    'IDENTIFY_EXACT_PCM': (True, 'Exact decoded audio', 'Allow a unique exact PCM match with independent edition tags and compatible duration. Conflicts still require review.'),
+    'IDENTIFY_LOCAL_ACOUSTIC': (True, 'Similar recordings in this library', 'Compare local acoustic fingerprints for review suggestions. Similarity alone never selects an edition.'),
+    'IDENTIFY_LOCAL_SIMILARITY': (88, 'Minimum local similarity (%)', '88–100. Raise this to show fewer near matches. The fingerprint index and exact audio checks stay intact.'),
+    'IDENTIFY_MUSICBRAINZ': ('standard', 'Automatic MusicBrainz lookup', 'Control background searches and placement. Manual searches and explicitly approved release checks remain available.'),
+    'IDENTIFY_FILENAME_HINTS': (True, 'Filename and folder hints', 'Use filenames and parent folders to fill search gaps and flag differences during discovery. Original evidence stays available.'),
+    'IDENTIFY_ACOUSTID': (True, 'AcoustID lookup', 'Allow background fingerprint requests with your configured credential. Turning this off also excludes saved AcoustID hits from automatic discovery.'),
+    'IDENTIFY_ACOUSTID_MIN': (80, 'Minimum AcoustID score (%)', '50–100. Only recording hits at or above this score can seed MusicBrainz discovery. This score does not establish a release.'),
+    'IDENTIFY_DURATION_MS': (2000, 'Maximum duration difference (ms)', '0–5000. Applies to provider placement and exact PCM. Above 2000 ms only corroborated provider IDs can use the extra tolerance. Exact PCM and text matches stay capped at 2000 ms. Identical bytes are unaffected.'),
+    'IDENTIFY_FILENAME_REVIEW': (False, 'Require review for filename conflicts', 'When filename hints are enabled, send automatic MusicBrainz matches with filename discrepancies to review.'),
+}
+ACTIONS = {
+    'IDENTITY_REVIEW_ACTION': ('review', 'Unresolved identity', 'When discovery has one valid MusicBrainz release, optionally include every track on it for comparison. A person still chooses the placement.'),
+    'QUALITY_REVIEW_ACTION': ('review', 'Quality reviews', 'Apply to identified raw audio with a validated scan that would otherwise need quality review. Playback only allows Jellyfin retention and never grants lossless eligibility.'),
+    'QUALITY_SUSPICIOUS_ACTION': ('inherit', 'Suspicious audio', 'Override the quality action for a validated SUSPICIOUS verdict.'),
+    'QUALITY_TRANSCODED_ACTION': ('inherit', 'Transcoded audio', 'Override the quality action for a validated TRANSCODED verdict.'),
+    'QUALITY_TECHNICAL_ACTION': ('inherit', 'Below lossless technical requirements', 'Override the quality action when validated audio falls short of the sample rate or effective precision requirement.'),
+}
+FIELDS = {**METHODS, **ACTIONS}
+RANGES = {'IDENTIFY_CORROBORATION': (0,3), 'IDENTIFY_COVERAGE': (0,100),
+          'IDENTIFY_MARGIN': (0,50), 'IDENTIFY_GROUP_MS': (0,10000), 'IDENTIFY_LOCAL_SIMILARITY': (88, 100), 'IDENTIFY_ACOUSTID_MIN': (50, 100),
+          'IDENTIFY_DURATION_MS': (0, 5000)}
+QUALITY = {'review': 'Send to review', 'playback_only': 'Approve playback only'}
+CHOICES = {
+    'IDENTIFY_PROFILE': {'strict':'Strict','balanced':'Balanced','permissive':'Permissive',
+                         'review':'Review everything','custom':'Custom'},
+    'IDENTIFY_MUSICBRAINZ': {'standard': 'Standard discovery and matching',
+        'ids': 'Only look up embedded release IDs', 'suggest': 'Search for suggestions only',
+        'off': 'Disable background MusicBrainz lookup'},
+    'IDENTITY_REVIEW_ACTION': {'review': 'Review matching candidates', 'expand': 'Include the full release tracklist'},
+    'QUALITY_REVIEW_ACTION': QUALITY,
+    **{k: {'inherit': 'Use quality review setting', **QUALITY} for k in ACTIONS if ACTIONS[k][0] == 'inherit'},
+}
+
+
+def snapshot(config):
+    return {k: config.get(k, spec[0]) for k, spec in FIELDS.items()}
+
+
+def playback_rule(config, analysis, asset):
+    """Return a reason-specific rule only for the actual validated source."""
+    if config.get('IDENTIFY_PROFILE') == 'review':
+        return None
+    if (not analysis or analysis.get('sha256') != asset.sha256 or analysis.get('scanner_error')
+            or asset.quality.get('publication_derivative')):
+        return None
+    basis = (analysis.get('quality') or {}).get('lossless') or {}
+    verdict = basis.get('verdict')
+    if (basis != asset.quality.get('lossless') or basis.get('scan_validated') is not True
+            or basis.get('album_eligible') is not False
+            or (analysis.get('scanner') or {}).get('transcode_verdict') != verdict):
+        return None
+    if verdict in ('SUSPICIOUS', 'TRANSCODED'):
+        key = 'QUALITY_' + verdict + '_ACTION'
+    elif verdict in ('GENUINE', 'INCONCLUSIVE') and basis.get('eligibility_reason') in (
+            'BELOW_SAMPLE_RATE_MINIMUM', 'INSUFFICIENT_EFFECTIVE_PRECISION'):
+        key = 'QUALITY_TECHNICAL_ACTION'
+    else:
+        return None
+    rule = key if config.get(key, 'inherit') != 'inherit' else 'QUALITY_REVIEW_ACTION'
+    if config.get(rule) == 'playback_only':
+        return {'rule': rule, 'verdict': verdict, 'reason': basis.get('eligibility_reason'),
+                'action': 'playback_only'}
+    return None
+
+
+def limits(config):
+    profile = config.get('IDENTIFY_PROFILE','balanced')
+    duration = config.get('IDENTIFY_DURATION_MS',2000)
+    if profile == 'custom':
+        return dict(families=config.get('IDENTIFY_CORROBORATION',0),
+                    coverage=config.get('IDENTIFY_COVERAGE',0), lead=config.get('IDENTIFY_MARGIN',0),
+                    tolerance=config.get('IDENTIFY_GROUP_MS',2000))
+    strict = profile=='strict'
+    return dict(families=2 if strict else 0, coverage=0, lead=2 if strict else 0,
+                tolerance=min(duration,1000) if strict else max(duration,5000) if profile=='permissive' else duration)
+
+
+def assess(option, data):
+    tags = data['tags']
+    fields = set(option.get('matched_fields',[]))
+    if option.get('local_track_id'):
+        fields = set(tags)-set(option.get('conflicts',[]))
+    codes = option.get('identifiers',{})
+    sound = (option.get('method') in ('exact_pcm','exact_bytes') or option.get('recording_match')
+             or option.get('unique_acoustic') or codes.get('isrc')=='match')
+    edition = bool(option.get('consensus_jobs')) or option.get('edition_match') or any(codes.get(k)=='match' for k in (
+        'barcode','Disc ID','Sector table')) or all(k in fields and tags.get(k) for k in ('album','albumartist','date'))
+    position = option.get('placement_match') or (option.get('single_medium') and 'tracknumber' in fields) or all(k in fields and tags.get(k) for k in ('discnumber','tracknumber'))
+    result = {'recording':'supported' if sound else 'text only' if tags.get('title') and 'title' in fields else 'missing',
+              'edition':'supported' if edition else 'missing',
+              'position':'supported' if position else 'suggested' if option.get('joint_assignment') else 'missing'}
+    conflicts = set(option.get('mismatches',[]))
+    if 'title' in conflicts or codes.get('isrc')=='different' or option.get('recording_conflict'):
+        result['recording']='different'
+    if conflicts.intersection(('album','albumartist','date','releasecountry')) or any(
+            v=='different' for k,v in codes.items() if k!='isrc'):
+        result['edition']='different'
+    if conflicts.intersection(('tracknumber','discnumber')) or option.get('totals_conflict'):
+        result['position']='different'
+    option['assessment']=result
+    return result
+
+
+def review_reason(policy, option, data, summary):
+    profile = policy['IDENTIFY_PROFILE']
+    if profile=='review':
+        return 'Review everything requires a manual placement'
+    if summary.get('context_limited') and not (option.get('placement_match') and option.get('edition_match')
+            or option.get('local_track_id') and profile!='strict'):
+        return 'Album evidence window incomplete'
+    if summary.get('incomplete') and (profile=='strict' or not option.get('local_track_id')):
+        return 'Incomplete identification evidence. Inspect available alternatives.'
+    if summary.get('conflicts'):
+        return 'Conflicting source or duplicate placement evidence'
+    if option.get('version_conflict'):
+        return 'Embedded version differs from the proposed recording'
+    if option.get('title_relation')=='version difference':
+        return 'Conflicting version descriptions'
+    if policy['IDENTIFY_FILENAME_HINTS'] and (profile=='strict' or
+            (not option.get('local_track_id') and policy['IDENTIFY_FILENAME_REVIEW'])):
+        if data['filename']['conflicts'] or option.get('filename_conflicts'):
+            return 'Filename or folder claims differ'
+    if profile=='custom':
+        for family in ('recording','edition','position'):
+            if policy.get('IDENTIFY_REQUIRE_'+family.upper()) and option['assessment'].get(family)!='supported':
+                return 'Custom profile requires independent '+family+' evidence'
+    thresholds = limits(policy)
+    if list(option['assessment'].values()).count('supported') < thresholds['families']:
+        return 'Insufficient independent evidence under the selected profile'
+    if profile=='strict' and (data['identifiers']['invalid'] or data['disc_evidence']['incomplete']
+            or data['disc_evidence']['skipped']):
+        return 'Strict identification requires valid and complete source evidence'
+    reports = summary.get('editions',[])
+    if reports:
+        report = next((r for r in reports if r['release']==option.get('release_id')),None)
+        if not report or report.get('incomplete') or report['focus']!=option.get('track_id') or report['tied'] or report.get('excluded_by') or (report['competing'] and not report.get('country_resolved')):
+            return 'Tracklist evidence is unresolved or differs from the proposed placement'
+        if len(reports)>1 and report['rank']!=1:
+            return 'A competing edition ranks higher in the album comparison'
+        if (report['collisions'] or report['order_breaks']) and not report.get('isolated') or summary['conflicts']:
+            return 'Conflicting album positions need review'
+        if report['coverage'] < thresholds['coverage']:
+            return 'Tracklist coverage is below the selected minimum'
+        separation = report.get('distinct_separation', report['separation'])
+        if report['margin'] < thresholds['lead'] or (
+                separation is not None and separation < thresholds['lead']):
+            return 'Too little separation between competing placements'
+    elif thresholds['coverage'] or thresholds['lead'] and profile=='custom':
+        return 'This profile requires a measured tracklist comparison'
+    return ''

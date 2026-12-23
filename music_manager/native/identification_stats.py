@@ -1,0 +1,218 @@
+"""Prospective decision diagnostics. No media or provider reads."""
+from collections import Counter
+from django.db.models import Count
+from . import matching
+from .models import IdentificationOutcome, StatisticsDirty
+
+FIELDS = ('title','artist','album','albumartist','date','discnumber','tracknumber','releasecountry')
+LABELS = ('Title','Artist','Album','Album artist','Date','Disc','Track','Country')
+
+
+def diagnose(data, options, reason, summary):
+    tags = data['tags']
+    missing = [label for key,label in zip(FIELDS,LABELS) if not tags.get(key)]
+    counts = Counter()
+    for option in options:
+        for field in set(option.get('mismatches',())):
+            counts['Different '+field] += 1
+        for field,status in option.get('identifiers',{}).items():
+            if status=='different':
+                counts['Different '+field] += 1
+        for field,flag in (
+            ('Conflicting disc or track totals',option.get('totals_conflict')),
+            ('Acoustic recording disagreement',option.get('recording_conflict')),
+            ('Identifier conflict',option.get('id_conflict')),
+            ('Version difference',option.get('title_relation')=='version difference'),
+            ('Missing timing',option.get('duration_delta_ms') is None),
+            ('Outside duration tolerance',option.get('outside_tolerance')),
+            ('Multiple tag claims',option.get('conflicting_tags')),
+            ('Tied assignment',option.get('assignment_tied'))):
+            if flag:
+                counts[field]+=1
+    if summary.get('context_limited'):
+        label='Album context limit'
+    elif summary.get('patterns') and summary.get('conflicts'):
+        label='Systematic tag conflict'
+    elif summary.get('temporary_provider'):
+        label='Temporary provider failure'
+    elif 'Too many' in reason:
+        label='Search budget'
+    elif summary.get('incomplete') or 'incomplete' in reason.lower():
+        label='Incomplete evidence'
+    elif summary.get('conflicts') or 'conflict' in reason.lower():
+        label='Conflicting claims'
+    elif 'settings' in reason or 'profile' in reason or 'Review everything' in reason:
+        label='Review policy'
+    elif not options:
+        label='No candidates'
+    elif 'placements fit' in reason or 'competing' in reason.lower():
+        label='Competing placements'
+    elif 'Local exact' in reason:
+        label='Local placement comparison'
+    elif 'independent' in reason:
+        label='Insufficient corroboration'
+    elif 'meets all' in reason and counts:
+        label=counts.most_common(1)[0][0]
+    else:
+        label='Placement requirements'
+    return dict(category=label, missing=missing, differences=dict(counts), alternatives=len(options))
+
+
+def record(row, choice=None, track_id=None):
+    # Caller holds the owned job lock. Human approvals and quality decisions
+    # never replace an earlier observation.
+    data=row.result.get('analysis') or {}
+    group=data.get('album_context') or {}
+    diagnostics=group.get('diagnostics')
+    if diagnostics is None:
+        return
+    tags=data.get('tags',{})
+    route=(choice.get('route') or choice.get('method') or 'Embedded IDs' if choice else 'Review')
+    route={'exact_pcm':'Exact decoded audio','exact_bytes':'Identical file'}.get(route,route)
+    _,created=IdentificationOutcome.objects.get_or_create(job=row, defaults=dict(
+        profile=group.get('profile','unknown'), gates=group.get('gate_input',{}), initial_track=track_id,
+        route=route, reason='' if choice else diagnostics['category'],
+        second_pass=bool(group.get('second_pass')),
+        family=str(data['technical'].get('format_family') or 'unknown')[:32],
+        missing=sum(1<<i for i,k in enumerate(FIELDS) if not tags.get(k)),
+        acoustic=group.get('acoustic_status','disabled')))
+    if created:
+        StatisticsDirty.objects.update_or_create(key='identification', defaults={'source':'identification'})
+
+
+def snapshot():
+    methods, reasons, absent = Counter(), Counter(), Counter()
+    formats, lookups, profiles = {}, {}, {}
+    revised=tracked=0
+    total=automatic=second=rescued=0
+    rows=IdentificationOutcome.objects.values('route','reason','second_pass','missing','family','acoustic','profile','revised')
+    for row in rows.annotate(n=Count('job')).iterator():
+        n=row['n']
+        total+=n
+        ok=row['route']!='Review'
+        methods[row['route']]+=n
+        automatic+=n*ok
+        second+=n*row['second_pass']
+        rescued+=n*row['second_pass']*ok
+        tracked+=n*(row['profile']!='unknown' and ok)
+        revised+=n*row['revised']
+        for dimension,field in ((profiles,'profile'),(formats,'family'),(lookups,'acoustic')):
+            pair=dimension.setdefault(row[field],[0,0])
+            pair[0]+=n*ok
+            pair[1]+=n
+        if not ok:
+            reasons[row['reason']]+=n
+            for i,label in enumerate(LABELS):
+                if row['missing'] & (1<<i):
+                    absent[label]+=n
+    def bars(values):
+        return [dict(label=k,count=v) for k,v in values.most_common()]
+    from .identity_progress import snapshot as lifecycle
+    return {'identification':dict(lifecycle=lifecycle(),total=total,automatic=automatic,second=second,rescued=rescued,
+        methods=bars(methods),reasons=bars(reasons),absent=bars(absent),formats=formats,lookups=lookups,profiles=profiles,revised=revised,tracked=tracked)}
+
+
+def revision(row, track_id):
+    changed=IdentificationOutcome.objects.filter(job=row,initial_track__isnull=False,
+        revised=False).exclude(initial_track=track_id).update(revised=True)
+    if changed:
+        StatisticsDirty.objects.update_or_create(key='identification',defaults={'source':'identification'})
+
+
+def gate_input(option, data, summary):
+    """Keep the final decision inputs without audio, provider payloads or tag values."""
+    candidate={key:option.get(key) for key in ('local_track_id','title_relation','version_conflict','assessment','explicit_ids','placement_match','edition_match',
+                                                'track_id','release_id')}
+    candidate['filename_conflicts']=bool(option.get('filename_conflicts'))
+    source=dict(filename=dict(conflicts=bool(data['filename']['conflicts'])),
+                identifiers=dict(invalid=bool(data['identifiers']['invalid'])),
+                disc_evidence={key:bool(data['disc_evidence'].get(key)) for key in ('incomplete','skipped')})
+    reports=summary.get('editions',[])
+    match=next((r for r in reports if r.get('release')==candidate['release_id']),None)
+    editions=[]
+    if match:
+        editions.append({k:match.get(k) for k in ('release','focus','incomplete','tied','competing',
+            'rank','isolated','collisions','order_breaks','coverage','margin','separation','country_resolved','excluded_by')})
+        if 'distinct_separation' in match:
+            editions[0]['distinct_separation'] = match['distinct_separation']
+    if len(reports)>len(editions):
+        editions.append({'release':'other','incomplete':True})
+    return dict(option=candidate,data=source,summary=dict(editions=editions,context_limited=bool(summary.get('context_limited')),
+        incomplete=bool(summary.get('incomplete')),conflicts=bool(summary.get('conflicts'))))
+
+
+def compare_profiles(config, facts):
+    from . import identification_policy as policy
+    return {label:policy.review_reason({**config,'IDENTIFY_PROFILE':key},**facts)
+            for key,label in policy.CHOICES['IDENTIFY_PROFILE'].items()}
+
+
+def recent_profiles():
+    from .configuration import effective
+    from . import identification_policy as policy
+    config=effective()
+    totals={label:[0,0,0] for label in policy.CHOICES['IDENTIFY_PROFILE'].values()}
+    for facts,route in IdentificationOutcome.objects.order_by('-created_at','job').values_list('gates','route')[:500]:
+        if not facts:
+            continue
+        for label,reason in compare_profiles(config,facts).items():
+            counts=totals[label]
+            counts[0]+=1
+            counts[1]+=int(not reason and route=='Review')
+            counts[2]+=int(bool(reason) and route!='Review')
+    return totals
+
+
+def preview(before, after):
+    from . import identification_policy as policy
+    counts=Counter(total=0,measured=0,passed=0,additional=0,held=0)
+    sample=IdentificationOutcome.objects.order_by('-created_at','job').values_list('gates','route')[:500]
+    for facts,route in sample:
+        counts['total']+=1
+        if not facts:
+            continue
+        counts['measured']+=1
+        old=policy.review_reason(before,**facts)
+        new=policy.review_reason(after,**facts)
+        counts['passed']+=int(not new)
+        counts['additional']+=int(bool(old) and not new and route=='Review')
+        counts['held']+=int(not old and bool(new))
+    return dict(counts)
+
+
+def focus(options,summary,reason):
+    if summary.get('temporary_provider'):
+        return 'A provider was unavailable. Reconsider when it recovers.'
+    if summary.get('supported_recording'):
+        return 'Recording supported. Compare the edition and track position before approval.'
+    if not options:
+        return 'No usable placement found. Search by recording or compare a local edition.'
+    if summary.get('conflicts'):
+        return 'Inspect the conflicting source claims before choosing an edition.'
+    supported=[v for v in options if v.get('assessment',{}).get('recording')=='supported']
+    recordings={v.get('recording_id') or v.get('evidence_recording_id') for v in supported}
+    if len(recordings)==1 and None not in recordings:
+        if len({v.get('release_id') or v.get('edition_uuid') for v in supported})>1:
+            return 'One supported recording appears on several editions. Compare release date, country and disc.'
+        if len(supported)>1:
+            return 'Compare track positions and neighboring recordings on the proposed edition.'
+    return reason
+
+
+def special(data):
+    tags=data['tags']
+    notes=[]
+    if tags.get('movement') or tags.get('work_id') or tags.get('composer'):
+        notes.append('Work or composer evidence available. Compare movement, performer and conductor separately.')
+    if any(v.strip().lower() in ('explicit','clean','instrumental','karaoke')
+           for v in tags.get('edition_version',[])):
+        notes.append('A specific version is tagged. Check that the candidate uses the same edit.')
+    if any('mix' in matching.normalize(v).split() for v in tags.get('album',[])) and data.get('sections',{}).get('partial'):
+        notes.append('Possible continuous mix. Compare the start and end before choosing a separate recording.')
+    if tags.get('discsubtitle'):
+        notes.append('Disc subtitle available. Check the disc within this set.')
+    if any(c.get('image') for c in data['disc_evidence']['claims']):
+        notes.append('A CUE sheet describes multiple tracks in one file. Do not assign the whole image to one track.')
+    if data.get('sections',{}).get('partial'):
+        notes.append('Only part of the audio agrees. Check for a shortened edit, mixed track or different boundaries.')
+    return notes

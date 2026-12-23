@@ -1,0 +1,60 @@
+/* Keep keyboard focus distinct from selection, hover and return highlights. */
+html {--ak-ring:#114bc8;--ak-halo:white;--ak-width:3px}
+html[data-bs-theme=dark] {--ak-ring:#ffda73;--ak-halo:#101e28}
+html[data-ak-focus=strong] {--ak-width:5px}
+html body :focus-visible,html body .ak-target:focus {
+  outline:var(--ak-width) solid var(--ak-ring)!important;
+  outline-offset:2px!important;
+  box-shadow:0 0 0 2px var(--ak-halo)!important;
+}
+html body :is(.table-responsive,.queue-pager,.main-navigation) :focus-visible {outline-offset:-3px!important}
+body :is(input,select,button,textarea,summary,a,[tabindex]) {scroll-margin-block:1rem}
+#ak-jumps:not(:focus-within) {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+#ak-jumps:focus-within {position:fixed;inset:0 0 auto;z-index:1100;display:flex;gap:.7rem;flex-wrap:wrap;padding:.8rem;background:var(--bs-body-bg);max-height:50dvh;overflow:auto}
+body > .skip-link:focus {position:fixed}
+.ak-tools {display:flex;align-items:center;flex-wrap:wrap;gap:.6rem;margin:.6rem 0}
+.ak-tools [hidden],#ak-jumps[hidden] {display:none}
+
+[data-ak-navigator] {background:var(--surface);padding:.6rem .9rem;border:1px solid var(--line);border-radius:.6rem;margin-bottom:1rem}
+[data-ak-navigator] summary {font-weight:600;cursor:pointer}
+[data-ak-navigator] select {width:min(36rem,100%);max-width:100%;color:var(--bs-body-color);background:var(--bs-body-bg)}
+[data-ak-navigator] option {padding:.3rem}
+
+#ak-help-open {margin-inline-start:auto;font-size:.875rem}
+#ak-help {max-width:min(32rem,94vw);max-height:86dvh;overflow:auto;padding:1.35rem;border:1px solid var(--line);border-radius:.8rem;color:var(--bs-body-color);background:var(--bs-body-bg)}
+#ak-help::backdrop {background:#081b18aa}
+#ak-help form {justify-content:space-between}
+#ak-help form h2 {margin:0}
+
+#accessibility[hidden],[data-ak-navigator][hidden],#ak-guidance[hidden] {display:none!important}
+.ak-preferences {display:grid;gap:.35rem}
+.ak-preferences label {display:flex;align-items:center;gap:.7rem;min-height:44px}
+.ak-preferences input {width:1.25rem;height:1.25rem;flex:none}
+html[data-ak-motion=reduce],html[data-ak-motion=reduce] *,
+html[data-ak-motion=reduce] *::before,html[data-ak-motion=reduce] *::after {
+  animation:none!important;transition:none!important;scroll-behavior:auto!important;
+}
+@media (prefers-reduced-motion:reduce) {
+  html,html *,html *::before,html *::after {
+    animation:none!important;transition:none!important;scroll-behavior:auto!important;
+  }
+}
+@media (forced-colors:active) {
+  html {--ak-ring:Highlight!important;--ak-halo:Canvas!important}
+  html body :focus-visible,html body .ak-target:focus {outline-color:Highlight!important}
+  .main-navigation [aria-current],#rm-tabs [aria-current],#rm-tabs [data-way-active] {
+    border:2px solid LinkText!important;text-decoration:underline;
+  }
+  .way-origin {outline:2px dashed CanvasText}
+  button[aria-expanded=true],button[aria-pressed=true],button[aria-selected=true] {
+    border:2px solid Highlight;text-decoration:underline;
+  }
+}
+
+#ak-help-open[hidden] {display:none!important}
+#ak-help-open {min-height:44px}
+@media (max-width:599px) {
+  .way .way-line {gap:.25rem .5rem}
+  .way .way-place {max-width:100%}
+  #ak-help-open {margin-inline-start:0}
+}

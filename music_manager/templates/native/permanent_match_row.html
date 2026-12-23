@@ -1,4 +1,4 @@
-<td class="text-break">
+<td class="library-path">
     <span class="text-nowrap">{{ loc.role }}</span> · <a href="{% url 'permanent' %}?view=history&amp;location={{ loc.pk }}">{{ loc.relative_path }}</a>
     <div class="small">{{ loc.root }}</div>
     {% if loc.previous_root %}<span class="badge text-bg-warning">Previous directory</span>{% endif %}
@@ -28,7 +28,7 @@
     {% if loc.different_track %}<div><strong>Different recorded track placement. Identity is not established by matching audio.</strong></div>{% endif %}
     {% if loc.different_bytes and loc.stat_match or loc.different_bytes and loc.portable_match %}
     <div>Observation signature matches but recorded byte hashes differ. Do not treat this as an exact move.</div>{% endif %}
-    <details><summary>Recorded identifiers</summary>
+    <details data-at-detail><summary>Recorded identifiers</summary>
         <div class="small text-break">Asset: {{ loc.asset_id|default:"Unknown" }}<br>
         SHA-256: {{ loc.asset.sha256|default:"Unknown" }}<br>
         PCM key: {{ loc.asset.pcm_sha256|default:"Unknown" }}<br>

@@ -1,11 +1,14 @@
-{% extends 'base.html' %}{% block content %}
-<div class="detail-page">
+{% extends 'base.html' %}{% load static %}{% block content %}
+<script defer src="{% static 'database.js' %}?v=3"></script>
+<div class="detail-page db-page">
 <p><a href="{% url 'database' %}">Database backups</a></p>
-<h1>Review database restore</h1>
+<div class="cf-label">Step 1 of 2 · Verify backup and storage</div><h1 class="h3">Review database restore</h1>
+<p>Review expires after 15 minutes. Replacement requires a separate confirmation.</p>
+{% if issue %}<p class="alert alert-warning">Restore blocked · {{ issue }} <a href="{% url 'dashboard' %}">Dashboard</a> · <a href="{% url 'system' %}">System</a></p>{% endif %}
 <section class="detail-panel">
 <h2>Selected backup</h2>
-<p>{{ archive.created_at }} · {{ archive.size|filesizeformat }}</p>
-<p>Identifier <code class="text-break">{{ archive.id }}</code></p>
+<p>{{ archive_time|default:archive.created_at }} · {{ archive.size|filesizeformat }}</p>
+<p>Backup ID · <code data-backup-id class="text-break">{{ archive.id }}</code></p>
 <p>Signed SHA-256 <code class="text-break">{{ archive.sha256 }}</code></p>
 <p>The signature, archive size and installed migration history have been checked. The supervisor checks the full archive hash after confirmation.</p>
 {% if upgrade %}<p>Upgrade {{ archive.schema }} → {{ target }}. PostgreSQL needs space for an isolated copy and the replacement transaction. The backup directory also needs room for a migrated archive.</p>
@@ -13,7 +16,7 @@
 </section>
 <section class="detail-panel">
 <h2>Restore space estimate</h2>
-<h3 class="h5">PostgreSQL host</h3>
+<div class="db-pair mb-3"><div><h3>PostgreSQL host</h3>
 <p>Current database · {% if storage.live %}{{ storage.live|filesizeformat }}{% else %}Unavailable{% endif %}</p>
 {% if storage.source %}
 <p>Incoming database · about <strong>{{ storage.source|filesizeformat }}</strong> based on its signed size measurement before export, including indexes.</p>
@@ -23,29 +26,28 @@
 {% if storage.combined %}<p>Current and incoming data together · roughly {{ storage.combined|filesizeformat }} before additional overhead.</p>{% endif %}
 {% if upgrade %}<p>The temporary upgrade database is released before live replacement. Migration can change the size of the incoming data.</p>{% endif %}
 <p>Check PostgreSQL free space separately. Allow additional room for transaction logs, migration changes, index builds and temporary files. The application cannot measure free space on the database host.</p>
-<h3 class="h5">Backup directory</h3>
-<p>{{ free|filesizeformat }} free · {{ reserve|filesizeformat }} reserved · {{ storage.minimum|filesizeformat }} minimum free space to start, including the reserve.</p>
+</div><div><h3>Backup directory</h3>
+<p>{{ free|filesizeformat }} free · {{ reserve|filesizeformat }} reserved.</p><p><strong>Required to start · {{ storage.minimum|filesizeformat }}</strong> including reserve.</p>
 {% if upgrade %}<p>Allow about {{ storage.migrated|filesizeformat }} for a migrated archive based on the selected dump size.</p>{% endif %}
 {% if storage.safety %}
 <p>Safety backup · roughly {{ storage.safety|filesizeformat }} based on the last successful export{% if storage.scaled %}, scaled for database growth{% endif %}.</p>
-<p>Estimated free space needed including reserve · <strong>{{ storage.planned|filesizeformat }}</strong>. Compression and database changes can affect the actual size.</p>
+<p>Advisory estimate including reserve · <strong>{{ storage.planned|filesizeformat }}</strong>. Compression and database changes can affect the actual size.</p>
 {% if storage.shortfall %}<p class="alert alert-warning">About {{ storage.shortfall|filesizeformat }} below the estimate. Free additional backup space before proceeding.</p>{% endif %}
 {% else %}<p>No previous export size available. Allow extra room for a complete safety backup beyond the starting minimum.</p>{% endif %}
-<p class="small text-body-secondary">Estimates do not guarantee capacity. If both locations share storage, budget for both at once.</p>
+</div></div><p class="small text-body-secondary">Estimates do not guarantee capacity. If both locations share storage, budget for both at once.</p>
 </section>
 <section class="detail-panel">
-<h2>What will change</h2>
-<p>Restoring replaces accounts, passwords, settings, catalog, jobs and history. Music and artwork stay on disk. Have the restored administrator credentials available.</p>
+{% include 'native/confirmation_effect.html' with effect="Restoring replaces accounts, passwords, settings, catalog, jobs and history. Have the restored administrator credentials available." protection="Music and artwork stay on disk. A safety backup is required before replacement." danger=True only %}
 <p>The supervisor exports the current database and reads the resulting safety archive in full. This adds one archive read. A signature, size or hash mismatch stops replacement. Keep the backup directory mounted and leave both pairs unchanged until the restore finishes.</p>
 <p>After restart, Database shows the recorded safety backup and checks for it in the active backup directory. If restored settings change this directory, retain access to the previous one.</p><p> Web access switches to a progress page. After restart, sign in and check Database for permanent inventory progress and System for file conflicts. Processing stays paused until you resume it.</p>
 {% if issue %}<p class="alert alert-warning">{{ issue }} <a href="{% url 'system' %}">Open System</a></p>
 {% else %}
-<form data-confirm method="post" action="{% url 'backup-restore' archive.id %}">
+<form data-cf-page method="post" action="{% url 'backup-restore' archive.id %}">
 {% csrf_token %}<input type="hidden" name="ticket" value="{{ ticket }}">
 
-<button class="btn btn-danger">Replace database</button>
+<button class="btn btn-danger">Continue to replacement confirmation</button>
 </form>
 {% endif %}
-<p><a href="{% url 'database' %}">Return without restoring</a></p>
+<p><a class="dashboard-button" href="{% url 'database' %}">Return without restoring</a></p>
 </section></div>
 {% endblock %}

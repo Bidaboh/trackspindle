@@ -1,1 +1,19 @@
-{% extends 'base.html' %}{% block content %}<h1>Artists</h1><p>Search canonical artist names and aliases by prefix. Artist credits on individual editions remain separate.</p><form method="get"><label>Name <input name="q" value="{{ query }}"></label><button>Search</button></form><table class="table"><thead><tr><th>Name</th><th>Internal identity</th></tr></thead><tbody>{% for artist in page %}<tr><td><a href="{% url 'artist' artist.pk %}">{{ artist.name }}</a></td><td>{{ artist.pk }}</td></tr>{% empty %}<tr><td colspan="2">No artists</td></tr>{% endfor %}</tbody></table>{% include 'native/pager.html' with filter_key='q' filter_value=query %}{% endblock %}
+{% extends 'base.html' %}
+{% block page_title %}Artists · {% endblock %}
+{% block content %}
+<div class="detail-page artist-workflow">
+  <div class="artist-heading"><div><h1 class="page-heading">Artists</h1><p class="detail-help">Find an internal artist identity, its recorded album and recording associations, or its aliases.</p></div></div>
+  <section class="detail-panel">
+    <form method="get" class="artist-filters">{% include 'native/artist_filters.html' %}<a class="dashboard-button" href="{% url 'artists' %}">Clear filters</a></form>
+    <p class="detail-help">Names and aliases use normalized prefix matching; an exact internal UUID opens the matching directory record. Same-name artists remain separate. Provider mappings are recorded evidence, not proof of equivalence or a live provider search.</p>
+    <div class="table-responsive"><table class="table artist-table"><thead><tr><th scope="col">Artist</th><th scope="col">Recorded identity</th><th scope="col">Associations</th><th scope="col">Actions</th></tr></thead>
+    <tbody>{% for artist in page %}<tr data-at-native data-way-row="artist-{{ artist.pk }}">
+      <td class="artist-name"><a class="artist-main-link" href="{{ artist.detail_url }}">{{ artist.name|default:"Unnamed artist" }}</a>{% include 'native/artist_alias_preview.html' %}<details data-at-detail class="artist-id"><summary>Internal ID: {{ artist.pk|slugify|truncatechars:13 }}</summary><code>{{ artist.pk }}</code></details></td>
+      <td>{% include 'native/artist_summary.html' %}</td>
+      <td>{% include 'native/artist_association.html' %}</td>
+      <td><div class="artist-actions"><a class="dashboard-button dashboard-button-small" href="{{ artist.detail_url }}">Open artist</a>{% if user.is_staff %}<a class="dashboard-button dashboard-button-small" href="{% url 'metadata-request-scope' 'artist' artist.pk %}">Metadata request</a>{% endif %}</div></td>
+    </tr>{% empty %}<tr><td colspan="4">No matching canonical artists. Try a different name, UUID or filter.</td></tr>{% endfor %}</tbody></table></div>
+    {% include 'native/library_pager.html' %}
+  </section>
+</div>
+{% endblock %}

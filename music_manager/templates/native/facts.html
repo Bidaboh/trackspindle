@@ -1,105 +1,81 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page">
-<p class="detail-breadcrumb"><a href="{% url 'metadata-requests' %}">Metadata requests</a></p>
-<div class="detail-heading"><h1>Catalog metadata evidence</h1>
-<p>{{ scope|capfirst }} · {{ label }}{% if historical %} · Historical identity (read only){% endif %}</p></div>
-{% if related %}<p>Related catalog metadata: {% for name,kind,pk in related %}<a href="{% url 'metadata-facts' kind pk %}">{{ name }}</a>{% if not forloop.last %} · {% endif %}{% endfor %}</p>{% endif %}
-<p>Selected values are catalog decisions, not current embedded tags. Alternatives and provenance remain in history. Pause and drain processing and finish or stop active metadata requests before saving a decision. No files are changed by editing here; use an explicit Apply request afterwards.</p>
+{% extends 'base.html' %}{% load static %}{% block page_title %}Catalog Metadata Evidence · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'fact-desk.css' %}">
+<div class="detail-page cme" data-facts>
+<div class="detail-heading"><h1>Catalog Metadata Evidence</h1><h2 class="h4">{{ label }}</h2>
+<p><strong>{{ scope|capfirst }}</strong> · {{ subject.pk }}{% if historical %} · Historical identity (read only){% endif %}</p></div>
+{% if related %}<p>Related catalog metadata: {% for name,kind,pk in related %}<a data-way-related="{{ name }}" href="{% url 'metadata-facts' kind pk %}">{{ name }}</a>{% if not forloop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+
+{% if saved %}<p role="status" class="alert alert-success">Catalog updated for {{ spec.label }}. Existing files are unchanged. Review another field or open Metadata Requests.</p>{% endif %}
+{% if error %}<p role="alert" class="alert alert-warning">{{ error }}</p>{% endif %}
+<section class="detail-panel">
+{% if historical %}<strong>Read only · Open the canonical identity to make decisions.</strong>
+{% elif blockers %}<strong class="text-warning-emphasis">Saving unavailable</strong> {{ blockers|join:" " }} <a href="{% url 'workers' %}">Worker Manager</a> · <a href="{{ request.get_full_path }}">Check again</a>
+{% else %}<strong class="text-success-emphasis">Catalog ready · Processing must stay paused to save</strong>{% endif %}
+<p>Selections here belong to this {{ scope }}. They do not show current embedded tags. Saving changes the catalog only. Apply separately to update eligible managed copies.</p>
+<div class="cme-tools">
+{% if not writes %}<strong>Read-only media · Apply unavailable</strong>
+{% elif scoped %}<a class="dashboard-button" href="{% url 'metadata-request-scope' scope subject.pk %}?mode=apply">Review Apply request for this {{ scope }}</a>
+{% elif not historical %}<span>Choose a track, edition or artist in Metadata Requests.</span>{% endif %}
+<a href="{% url 'metadata-requests' %}">Open Metadata Requests</a></div>
+</section>
+<div class="cme-layout">
+<section class="detail-panel cme-nav" aria-label="Catalog fields">
+<h2 class="h5">{{ scope|capfirst }} fields</h2>
+<div data-search hidden><label>Find a field<input type="search" class="form-control" placeholder="Name or category"></label>
+<label>Show<select class="form-select"><option value="">All fields</option><option>Different values</option><option>Protected</option><option value="restricted">Withheld or unreviewed</option><option>Missing</option><option>Read-only</option></select></label>
+<p class="small" aria-live="polite" data-results></p></div>
+<div class="cme-fields">
+{% for category,items in groups %}<div data-group>
+<h3 class="small">{{ category }}</h3>
+{% for item in items %}<a href="?field={{ item.key }}&amp;size={{ page.size }}#comparison" data-flags="{{ item.flags|join:'|' }}" {% if field == item.key %}aria-current="page"{% endif %}>
+<strong>{{ item.label }}</strong><small>{{ item.count }} record{{ item.count|pluralize }}{% for flag in item.flags %} · {{ flag }}{% endfor %}</small></a>{% endfor %}
+</div>{% endfor %}</div></section>
+<div class="cme-body">
+<section class="detail-panel" id="comparison" tabindex="-1">
+<div class="cme-tools"><h2>{{ spec.label }}</h2><a href="#evidence" data-open="evidence">Browse evidence</a></div>
+{% if invalid_candidate %}<p class="alert alert-warning">This comparison is unavailable. Choose another entry below.</p>{% endif %}
+<div class="cme-pair">
+<div><h3 class="h6">Current selection</h3>{% include 'native/fact_value.html' with row=current_row %}</div>
+<div><h3 class="h6">{% if candidate and candidate.fact.pk == selected.pk %}Current evidence · review protection{% else %}Evidence to compare{% endif %}</h3>
+{% if candidate %}{% include 'native/fact_value.html' with row=candidate %}{% else %}No comparison selected.{% endif %}</div>
+</div>
+{% if not decidable %}<p>Read-only evidence. Historical identities, core identity and analysis have separate controls.</p>
+{% elif candidate.valid %}
+<form data-confirm method="post" class="cme-choices">{% csrf_token %}
+<input type="hidden" name="fact" value="{{ candidate.fact.pk }}"><input type="hidden" name="field" value="{{ field }}"><input type="hidden" name="expected" value="{{ selected.pk|default_if_none:'' }}">
+<fieldset {% if blockers %}disabled{% endif %}><legend class="h6">How should TrackSpindle use this evidence?</legend>
+<label><input type="radio" name="action" value="select" required> <strong>Select and protect</strong> · Keep redistribution {{ candidate.fact.rights }}.</label>
+<label><input type="radio" name="action" value="withhold"> <strong>Keep catalog-only</strong> · Protect this value and prevent competing fallback.</label>
+{% if not candidate.fact.manual %}<label><input type="radio" name="action" value="unlock"> <strong>Use without protection</strong> · Select this evidence without a manual lock. Keep rights unchanged.</label>{% endif %}
+<button class="dashboard-button dashboard-button-primary">Review catalog change</button></fieldset></form>
+{% endif %}
+{% if decidable and not editable %}<p>Only existing evidence can be selected for this field.</p>{% endif %}
+<details class="context-help"><summary>Protection, rights and scope</summary>
+<p>Manual protection keeps provider updates from replacing a selection. Only allowed values can qualify for redistribution. Format, identity and output safeguards still apply. Different values can be historical alternatives. Repeated observations alone are not a disagreement.</p>
 {% if scope == 'medium' %}<p>Disc details apply to tracks on this disc. The edition track list determines Tracks on disc. A different medium count appears in the file comparison without changing that total.</p>
 {% elif scope == 'work' %}<p>Work-specific aliases, language, type and credits can be written when the recording links to one work and its approved title matches the output. Recordings with multiple works keep the separate work relationships and scoped details in the catalog.</p>
 {% elif scope == 'track' or scope == 'recording' %}<p>Use Movement for the title. Enter Movement number and Total movements together on the same catalog page as separate decisions. Track and disc positions are independent. Show work and movement is an optional player display preference; it is written only with an explicit allowed catalog decision and eligible work and movement names.</p>{% endif %}
-{% if error %}<p class="alert alert-warning">{{ error }}</p>{% endif %}
-{% if scope == 'recording' or scope == 'track' %}
-<section class="detail-panel" id="credits-comparison">
-<h2>Compare with Credits.fm</h2>
-{% if codes %}
-<p>Choose one selected recording code. If there is no fresh cached result, TrackSpindle sends only that ISRC as music data to Credits.fm. This preview leaves catalog decisions and files unchanged.</p>
-<form method="post" action="#credits-comparison">{% csrf_token %}
-<label for="credits-isrc">ISRC</label>
-<select class="form-select w-auto mb-2" name="isrc" id="credits-isrc" required>
-{% if codes|length > 1 %}<option value="">Choose a code</option>{% endif %}
-{% for code in codes %}<option value="{{ code }}"{% if comparison.code == code %} selected{% endif %}>{{ code }}</option>{% endfor %}
-</select>
-<button class="btn btn-outline-primary" type="submit" name="action" value="credits_preview">Look up credits</button>
-</form>
-{% if comparison %}
-{% if comparison.error %}<p class="alert alert-warning mt-2">{{ comparison.error }}</p>
-{% else %}
-<p class="mt-2">{{ comparison.code }} · {% if comparison.cached %}Cached{% else %}Live lookup{% endif %} · Cache expires {{ comparison.expires }}</p>
-{% with entry=comparison.data %}
-<dl class="text-break">
-{% if entry.title %}<dt>Title</dt><dd>{{ entry.title }}</dd>{% endif %}
-{% if entry.artist %}<dt>Artist</dt><dd>{{ entry.artist }}</dd>{% endif %}
-{% if entry.iswc %}<dt>Work code (ISWC)</dt><dd>{{ entry.iswc }}</dd>{% endif %}
-<dt>Songwriters</dt><dd>{% for writer in entry.writers %}<div>{{ writer.name }}{% if writer.role %} · {{ writer.role }}{% endif %}</div>{% empty %}No supported writer names in this response.{% endfor %}</dd>
-</dl>
-{% endwith %}
-<p>Selected fields from Credits.fm under <a href="https://creativecommons.org/licenses/by/4.0/" rel="noreferrer">CC BY 4.0</a>. Credits may be incomplete. Check the recording and work before relying on them.</p>
-{% endif %}
-<p><a href="https://isrc.fm/{{ comparison.code }}" target="_blank" rel="noopener noreferrer">View {{ comparison.code }} on Credits.fm</a></p>
-{% endif %}
-{% elif scope == 'track' %}<p>No selected track ISRC. Check the related recording for its codes.</p>
-{% else %}<p>A selected ISRC is needed for a recording lookup.</p>{% endif %}
-</section>
-{% endif %}
-{% if work_context %}<section class="detail-panel"><h2>Recorded work relationships</h2>
-<p>These are MusicBrainz relationship observations, not accepted movement sequences. A recording can have several performed works, and a work can have parts, a parent or medley components. Recorded relationship order is not a track number, movement number or total.</p>
-<div class="table-responsive"><table class="table"><thead><tr><th>Response subject</th><th>Relationship evidence</th><th>Related work</th></tr></thead><tbody>
-{% for row in work_rows %}<tr>
-<td><a href="{% url 'metadata-facts' row.source_kind row.source_pk %}">{{ row.source_title }}</a><div class="small text-break">{{ row.source_external }}</div></td>
-<td>{{ row.role }}{% if row.direction %} · {{ row.direction }}{% endif %}
-{% if row.attributes %}<div>{{ row.attributes|join:", " }}</div>{% endif %}
-{% if row.order %}<div>Recorded relationship order: {{ row.order }}</div>{% endif %}
-<div class="small">{{ row.created_at }}</div></td>
-<td><a href="{% url 'metadata-facts' 'work' row.target_pk %}">{{ row.target_title }}</a><div class="small text-break">{{ row.target_external }}</div></td>
-</tr>{% empty %}<tr><td colspan="3">No matching work relationship evidence on this page. An explicit enrichment request may add available provider evidence.</td></tr>{% endfor %}
-</tbody></table></div>
-{% include 'native/pager.html' with page=work_page %}
-<p class="small">Relationships are shown as originally observed, including competing or repeated evidence. Use each work's own metadata page to inspect its facts. No relationship changes an accepted track placement or authorizes portable tags by itself.</p>
-</section>{% endif %}
 
-<form method="get"><label>Field <select name="field"><option value="">All fields</option>{% for key,entry in options %}<option value="{{ key }}" {% if field == key %}selected{% endif %}>{{ entry.label }}</option>{% endfor %}</select></label> <button>Show</button></form>
-{% if editable %}<section class="detail-panel"><h2 class="h5">Edit {{ spec.label }}</h2>
-<p>Manual values take precedence over provider evidence and optional category settings, but never bypass identity, rights, safety or format support.</p>
-<form data-confirm method="post">{% csrf_token %}<input type="hidden" name="action" value="edit"><input type="hidden" name="field" value="{{ field }}"><input type="hidden" name="expected" value="{{ selected.pk|default_if_none:'' }}">
-{% if field == 'movementnumber' or field == 'movementtotal' %}<p>Enter one positive whole number. A total is written only with a movement number at or below that total.</p>
-{% elif field == 'showmovement' %}<p>Enter Yes or No. Yes may cause compatible players to display work and movement rather than the ordinary track title; no track title is changed. No flag is inferred from a relationship or an inherited tag.</p>
-{% elif field == 'contributor_credit' %}<p class="small">Enter a JSON list of people and their specific roles, for example [{"name":"Contributor name","role":"mastering engineer"}]. A list containing an unsupported role stays in the catalog.</p><details><summary>Supported contributor roles</summary><p>{{ roles|join:", " }}</p></details>
-{% elif spec.kind == 'performer_credit' %}<p class="small">Enter a JSON list of person and role pairs, for example [{"name":"Performer name","role":"guitar (guest)"}].</p>
-{% elif field == 'timed_lyrics' or field == 'lyrics_detail' %}
-<label>Input format <select name="lyric_mode">
-{% if lyric %}<option value="tracks" selected>Language tracks</option>{% endif %}
-<option value="json" {% if not lyric %}selected{% endif %}>Advanced JSON</option>
-</select></label>
-<p class="small">Save replaces the full set using the selected input format. The previous version stays in history. Use three letters such as eng, spa or und. Give each language and description pair a unique combination. ID3 supports multiple tracks. Other targets with a single slot withhold competing tracks.</p>
-{% for row in lyric %}
-<fieldset class="mb-3"><legend class="h6">{% if forloop.last %}Add a track{% if not forloop.first %} (optional){% endif %}{% else %}Track {{ forloop.counter }}{% endif %}</legend>
-<label>Language <input name="lyric_language" value="{{ row.lang }}" placeholder="und" size="4" maxlength="3"></label>
-<label>Description <input name="lyric_description" value="{{ row.description }}"></label>
-<label class="d-block">{% if field == 'timed_lyrics' %}Timed LRC{% else %}Lyrics{% endif %}<textarea class="form-control" rows="5" name="lyric_body">{{ row.body }}</textarea></label>
-{% if not forloop.last %}<label><input type="checkbox" name="remove_lyric" value="{{ forloop.counter0 }}"> Remove this track from the selection</label>{% endif %}
-</fieldset>{% endfor %}
-<details {% if not lyric %}open{% endif %}><summary>Advanced JSON values</summary>
-<p class="small">Enter a list with lang, description and {% if field == 'timed_lyrics' %}entries containing ms and text{% else %}text{% endif %} for each track. Choose Advanced JSON above to save this list.</p>
-<label class="d-block">JSON <textarea name="values" rows="6" class="form-control">{{ raw }}</textarea></label></details>
-{% elif spec.label == 'Lyrics' or spec.label == 'Synchronized lyrics' or spec.label == 'Music notes' %}<p class="small">Enter the text as it should appear.</p>
-{% else %}<p class="small">Enter one value per line{% if not spec.multiple %}; this field accepts only one value{% endif %}.</p>{% endif %}
-{% if field == 'timed_lyrics' or field == 'syncedlyrics' %}<p class="small">Start each LRC line with a timestamp such as [01:23.456]. Repeated timestamps are supported. An optional first line [offset:+250] moves all timestamps 250 ms earlier. A negative offset moves them later. For word timing, use one line time and ordered absolute word times, for example [00:10.000]First &lt;00:10.450&gt;second. Preserve spaces between words. Repeated line times apply only to plain LRC.</p>{% endif %}
-{% if spec.category == 'lyrics_notes' %}<p class="small">Only enter text you are authorized to use. Share copies require an approved catalog source. Embedded lyrics alone do not grant permission to share.</p>{% endif %}
-{% if field != 'timed_lyrics' and field != 'lyrics_detail' %}<label class="d-block">Values <textarea name="values" rows="6" class="form-control" required>{{ raw }}</textarea></label>{% endif %}
-<p><label><input type="checkbox" name="authorized" value="1"> I confirm I am authorized to embed and distribute these values in configured outputs.</label> Without confirmation the manual choice is retained in the catalog and withheld from output.</p>
- <button>Save manual value</button>
-</form></section>{% endif %}
-<section class="detail-panel"><h2>Selected and alternative evidence</h2>
-<details class="context-help"><summary>How this works</summary><p>Confidence is shown only when a score was recorded. Manual locks protect a selection. Permission to redistribute is tracked separately.</p></details>
-<div class="table-responsive"><table class="table"><thead><tr><th>Field / selection</th><th>Values</th><th>Provenance / rights</th><th>Decision</th></tr></thead><tbody>{% for row in rows %}<tr><td>{{ row.label }}{% if row.fact.selected %}<p><span class="album-status album-status-good">Selected{% if row.fact.manual %} · manual lock{% endif %}</span></p>{% else %}<p><span class="album-status album-status-neutral">Alternative</span></p>{% endif %}</td><td>{% for value in row.values %}<p class="text-break" style="white-space:pre-wrap">{{ value }}</p>{% endfor %}</td>
-<td>{% if row.fact.source == 'musicbrainz' %}MusicBrainz{% elif row.fact.source == 'local_analysis' %}Local audio analysis{% else %}{{ row.fact.source|capfirst }}{% endif %}
-{% if row.fact.source_entity %}<div class="text-break small">Source ID · {{ row.fact.source_entity }}</div>{% endif %}
-{% if row.fact.precision %}<div>Precision · {{ row.fact.precision }}</div>{% endif %}
-{% if row.fact.confidence != None %}<div>Recorded confidence · {{ row.fact.confidence }}</div>{% endif %}
-<div>Redistribution · {{ row.fact.rights }}</div><div class="small">{{ row.fact.created_at }}</div></td><td>{% if row.decidable and row.valid %}
-<form data-confirm method="post">{% csrf_token %}<input type="hidden" name="fact" value="{{ row.fact.pk }}"><input type="hidden" name="field" value="{{ row.fact.field }}"><input type="hidden" name="expected" value="{{ row.expected }}">
-
-<p><button name="action" value="select">Select and protect</button> <button name="action" value="withhold">Select but withhold output</button></p>
-{% if not row.fact.manual %}<p><button name="action" value="unlock">Use evidence without manual lock</button></p>{% endif %}<p class="small">Selection keeps evidence rights unchanged. Withholding prevents fallback to competing metadata for this field.</p>
-</form>{% else %}Read-only evidence{% endif %}</td></tr>{% empty %}<tr><td colspan="4">No evidence for this selection.</td></tr>{% endfor %}</tbody></table></div>{% include 'native/pager.html' %}
-</section></div>{% endblock %}
+</details></section>
+{% include 'native/fact_editor.html' %}
+<form method="get" class="cme-tools"><input type="hidden" name="field" value="{{ field }}">
+{% if candidate %}<input type="hidden" name="compare" value="{{ candidate.fact.pk }}">{% endif %}
+<label>Rows per history or relationship list <select name="size">{% for n in sizes %}<option {% if page.size == n %}selected{% endif %}>{{ n }}</option>{% endfor %}</select></label><button class="dashboard-button">Update</button></form>
+<details class="detail-panel" id="evidence" {% if request.GET.cursor or not candidate or not selected %}open{% endif %}><summary>Evidence · {{ spec.label }}</summary>
+<p class="small">Newest facts first. Compare any available record, including a previous selection.</p>
+{% for row in rows %}<div class="cme-line">
+<div class="cme-tools"><strong>{% if row.fact.selected %}Selected{% else %}Alternative{% endif %}</strong>
+{% if row.valid %}<a class="dashboard-button" href="?field={{ field }}&amp;size={{ page.size }}&amp;compare={{ row.fact.pk }}#comparison">Compare #{{ row.fact.pk }}</a>{% endif %}</div>
+{% include 'native/fact_value.html' %}</div>{% empty %}No evidence on this page.{% endfor %}
+{% include 'native/fact_pager.html' with list_page=page anchor="evidence" landmark="Evidence" %}</details>
+<details class="detail-panel" id="decisions" {% if request.GET.decision_cursor %}open{% endif %}><summary>Staff decision timeline · {{ spec.label }}</summary>
+{% for item in timeline %}<div class="cme-line"><strong>{{ item.action }}</strong> · {{ item.date }}{% if item.actor %} · Staff account #{{ item.actor }}{% endif %}
+<div class="cme-pair"><div>Previous<div class="cme-value">{{ item.before }}</div></div><div>Selected<div class="cme-value">{{ item.after }}</div></div></div>
+<details><summary>Original evidence</summary><div class="cme-value">{{ item.origin }}</div></details></div>
+{% empty %}No staff decisions recorded on this page.{% endfor %}
+{% include 'native/fact_pager.html' with list_page=decision_page anchor="decisions" landmark="Staff decisions" %}</details>
+{% include 'native/fact_research.html' %}
+</div></div></div>
+<script defer src="{% static 'fact-desk.js' %}"></script>
+{% endblock %}

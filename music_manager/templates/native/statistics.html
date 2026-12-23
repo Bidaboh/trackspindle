@@ -1,15 +1,258 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page">
-<h1>Statistics</h1><p>Last complete snapshot: {% if snapshot %}{{ snapshot.refreshed_at }} · {{ snapshot.refreshed_at|timesince }} ago{% else %}Not collected yet{% endif %}. Counts are gathered at different times; refresh is due {{ refresh_interval }} seconds after completion.</p>
-{% if health %}<p class="detail-help">Collector: {{ health.data.state }} · {{ health.data.completed }} / {{ health.data.total }} counts</p>{% endif %}
-{% if error %}<p class="alert alert-warning">Last collection error: {{ error.refreshed_at }}. {% if staff %}<a href="{% url 'system' %}">See System</a>{% endif %}</p>{% endif %}
-<nav class="stats-tabs" aria-label="Statistics categories">{% for key,label in tabs %}<a class="btn {% if key == tab %}btn-primary{% else %}btn-outline-secondary{% endif %}" href="?tab={{ key }}" {% if key == tab %}aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}</nav>
-{% if tab == 'library' %}<section class="detail-panel"><h2>Catalog</h2><div class="detail-metrics">
-<div class="detail-stat"><span>Canonical artists</span><strong>{{ stats.artists|default_if_none:'—' }}</strong></div>
-<div class="detail-stat"><span>Editions</span><strong>{{ stats.editions|default_if_none:'—' }}</strong></div>
-<div class="detail-stat"><span>Track placements (including drafts)</span><strong>{{ stats.tracks|default_if_none:'—' }}</strong></div>
-<div class="detail-stat"><span>Distinct recorded assets</span><strong>{{ stats.assets|default_if_none:'—' }}</strong></div></div></section>{% endif %}
-{% for heading,definition,rows in graphs %}<section class="detail-panel"><h2>{{ heading }}</h2><p class="detail-help">{{ definition }}</p>
-{% if rows %}<div class="stats-bars">{% for row in rows %}<div class="stats-bar"><span>{{ row.label }}</span><div class="stats-track" aria-hidden="true"><div style="width:{{ row.width|stringformat:'f' }}%"></div></div><strong>{{ row.count }}</strong></div>{% endfor %}</div>{% else %}<p>No values in the last complete snapshot; unavailable is not zero.</p>{% endif %}</section>{% endfor %}
-{% if tab == 'storage' %}<section class="detail-panel"><h2>Recorded asset bytes</h2>{% if snapshot %}<p class="h3">{{ stats.asset_bytes|filesizeformat }}</p>{% else %}<p>Not collected yet.</p>{% endif %}<p>Sum of distinct recorded audio asset sizes, including history. Hardlinks, missing media and shared volumes make this different from actual allocated disk space.</p>{% if staff %}<h3>Supervisor sample</h3>{% if worker_storage %}<p>{{ worker_storage.refreshed_at }} · scratch {{ worker_storage.data.scratch|filesizeformat }} · media {{ worker_storage.data.media|filesizeformat }} · backup {{ worker_storage.data.backup|filesizeformat }}. Advisory reservations, not measured disk usage.</p>{% else %}<p>No sample available.</p>{% endif %}<p><a href="{% url 'system' %}">Measured free space and operational health</a></p>{% endif %}</section>{% endif %}
-{% if tab == 'providers' %}<section class="detail-panel"><h2>Cache freshness</h2><p>Counted {{ cache_time|default:'Not collected yet' }}.</p><table class="table"><thead><tr><th>Provider</th><th>Usable</th><th>Expired</th></tr></thead><tbody>{% for c in stats.cache %}<tr><td>{{ c.provider }}</td><td>{{ c.usable }}</td><td>{{ c.expired }}</td></tr>{% empty %}<tr><td colspan="3">No recorded cache counts.</td></tr>{% endfor %}</tbody></table>{% if staff %}<h3>Request slots since tracking began</h3>{% for p in providers %}<p>{{ p.name }}: {{ p.requests|default_if_none:'Unknown' }}</p>{% endfor %}<a href="{% url 'system' %}#provider-health">Provider health and cooldowns</a>{% endif %}</section>{% endif %}
-</div>{% endblock %}
+{% extends 'base.html' %}
+{% block page_title %}Statistics · {% endblock %}
+{% block content %}
+<div class="detail-page stats-explorer">
+  <div class="section-head flex-wrap mb-3">
+    <h1 class="page-heading m-0">Statistics</h1>
+    <a class="dashboard-button" href="{% if reload %}{{ reload }}{% else %}?tab={{ tab }}{% if tab == 'audio' %}&amp;scope={{ scope }}{% endif %}{% endif %}" aria-describedby="reload-help">Reload snapshot</a>
+  </div>
+  <section aria-label="Collection status" class="detail-panel se-status">
+    <div class="section-head flex-wrap">
+      <div class="se-line">
+        <strong class="se-chip{% if collector.busy %} bg-info-subtle text-info-emphasis{% elif collector.failed or collector.future %} bg-warning-subtle text-warning-emphasis{% elif snapshot %} bg-success-subtle text-success-emphasis{% endif %}">{{ collector.status }}</strong>
+        {% if snapshot %}
+          <span>Last complete · {% if collector.future %}{{ snapshot.refreshed_at|date:'M j, Y H:i:s T' }}{% else %}{{ snapshot.refreshed_at|timesince }} ago{% endif %}</span>
+        {% else %}<span>Waiting for all groups to finish</span>{% endif %}
+      </div>
+      <span class="detail-help">
+        {% if collector.busy %}
+          {{ collector.health.data.completed }} of {{ collector.health.data.total }} groups complete · {{ collector.health.data.state }} · {{ collector.health.data.phase }}
+        {% elif collector.failed %}{{ collector.health.data.state }}
+        {% elif collector.due and not collector.future %}Next collection due {{ collector.due|date:'M j, H:i:s T' }}{% endif %}
+      </span>
+    </div>
+    {% if collector.failed %}
+      <div class="alert alert-warning mt-2 mb-0" role="status">
+        Collection failed{% if collector.error.data.phase %} during {{ collector.error.data.phase }}{% endif %} at {{ collector.error.refreshed_at|date:'M j, Y H:i:s T' }}.
+        {% if snapshot %}The figures below come from the previous complete snapshot.{% endif %}
+        {% if staff %}<a class="dashboard-button dashboard-button-small" href="{% url 'system' %}">System</a>{% endif %}
+      </div>
+    {% endif %}
+    <details>
+      <summary>Collection details</summary>
+      <p id="reload-help">Reload reads the latest saved figures. It does not start a collection.</p>
+      <p>Counts are gathered at different times. Unchanged groups can be reused. Collection becomes due {{ collector.interval }} after completion and may take longer while workers are busy. A dash means the value is unavailable.</p>
+      {% if snapshot %}<p>Completed {{ snapshot.refreshed_at|date:'M j, Y H:i:s T' }}{% if stats.collection_seconds != None %} · {{ stats.collection_seconds }} seconds elapsed{% endif %}.</p>{% endif %}
+      {% if collector.health %}<p>Collector at {{ collector.health.refreshed_at|date:'M j, H:i:s T' }} · {{ collector.health.data.state }} · {{ collector.health.data.completed }} / {{ collector.health.data.total }} groups.</p>{% endif %}
+      {% if collector.error and not collector.failed %}<p>Earlier error · {{ collector.error.refreshed_at|date:'M j, Y H:i:s T' }} · A later collection succeeded.</p>{% endif %}
+      {% if stats.timings %}
+        <div class="table-responsive"><table class="table se-table" aria-label="Last complete collection">
+          <thead><tr><th scope="col">Group</th><th scope="col">Seconds</th><th scope="col">Source</th></tr></thead>
+          <tbody>{% for timing in stats.timings %}<tr><th scope="row">{{ timing.phase }}</th><td>{{ timing.seconds }}</td><td>{% if timing.reused == True %}Reused{% elif timing.reused == False %}Counted{% else %}—{% endif %}</td></tr>{% endfor %}</tbody>
+        </table></div>
+      {% endif %}
+      {% if staff and not collector.failed %}<a class="dashboard-button dashboard-button-small" href="{% url 'system' %}">System</a>{% endif %}
+    </details>
+  </section>
+  <div class="se-line mb-3" role="navigation" aria-label="Statistics categories">
+    {% for key,label in tabs %}<a class="dashboard-button dashboard-button-small{% if key == tab %} dashboard-button-primary{% endif %}" {% if key != tab %}data-way-related="{{ label }}"{% endif %} href="?tab={{ key }}" {% if key == tab %}aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+  </div>
+
+  {% if tab == 'library' %}
+    <div class="se-metrics">
+      {% for label,value,hint in metrics %}<div class="detail-stat"><span>{{ label }}</span><strong>{{ value }}</strong><span>{{ hint }}</span></div>{% endfor %}
+    </div>
+    <section class="se-coverage" id="retention" aria-labelledby="retention-title">
+      <div class="section-head flex-wrap mb-2">
+        <h2 id="retention-title" class="m-0">Completeness &amp; retention</h2>
+        <div class="se-line">
+          <a class="dashboard-button dashboard-button-small" href="{% url 'albums' %}?completion=complete">Complete editions</a>
+          <a class="dashboard-button dashboard-button-small" href="{% url 'albums' %}?completion=incomplete">Incomplete editions</a>
+        </div>
+      </div>
+      {% if coverage %}
+        <p class="detail-help">Completion and retention rates exclude drafts and editions without a tracklist. Each expected track position counts once.</p>
+        <div class="se-grid">
+          {% for ring in coverage.charts %}
+            <section class="detail-panel">
+              <h2>{{ ring.title }}</h2>
+              <p class="se-rate"><strong>{{ ring.percent }}</strong> {{ ring.summary }}.</p>
+              <div class="se-composition">
+                {% if ring.gradient %}<div class="se-donut" aria-hidden="true" style="background:conic-gradient({{ ring.gradient }})"><div><strong>{{ ring.total }}</strong>{{ ring.unit }}</div></div>{% endif %}
+                <ul class="se-series">
+                  {% for row in ring.rows %}<li class="se-key">
+                    <span><i aria-hidden="true" style="background:{{ row.color }}"></i>{{ row.label }}</span>
+                    <strong>{{ row.count }}</strong><span class="se-share">{{ row.share }}</span>
+                  </li>{% endfor %}
+                </ul>
+              </div>
+              <p class="detail-help">Breakdown of all {{ ring.total }} {{ ring.unit }}{% if forloop.first %}, including drafts and empty editions{% endif %}.</p>
+            </section>
+          {% endfor %}
+        </div>
+        <div class="se-metrics">
+          {% for label,value,hint,filter in coverage.metrics %}
+            <div class="detail-stat">
+              <span>{{ label }}</span><strong>{{ value }}</strong><span>{{ hint }}</span>
+              {% if filter %}<a class="dashboard-button dashboard-button-small align-self-start mt-2" href="{% url 'albums' %}?completion={{ filter }}">{% if filter == 'nearly' %}Nearly complete{% else %}Find missing tracks{% endif %}</a>{% endif %}
+            </div>
+          {% endfor %}
+        </div>
+        <details class="detail-panel">
+          <summary>How these figures are counted</summary>
+          <p class="mt-2">An edition is complete when every listed position has eligible lossless audio in the configured pre-share folder. Verified genuine takes precedence over validated inconclusive when both exist. This classification never selects or changes a source.</p>
+          <p>Playback includes retained placements and recorded Jellyfin copies. A Jellyfin-only position still lacks retained lossless audio. No recorded source means neither was recorded as present. Raw, review holds and share exports cannot fill retention gaps.</p>
+          <p>Published editions count once across all profiles, including disabled ones with a saved published result. Publication is independent of retention. These are catalog observations, without live file checks.</p>
+          <p>Open an incomplete edition’s <strong>View missing tracks</strong> link to see its unretained positions. Albums uses current catalog records, so counts can differ from this snapshot.</p>
+        </details>
+      {% else %}
+        <p class="detail-panel">Waiting for a complete retention snapshot for the configured pre-share and Jellyfin folders. Background collection supplies these figures automatically.</p>
+      {% endif %}
+    </section>
+    <h2 class="mb-3">Locations &amp; scan evidence</h2>
+  {% endif %}
+  {% if tab == 'identification' %}
+    <h2>Identification outcomes</h2>
+    <p class="detail-help">First completed identification decision per job since tracking began. Later approvals, retries and quality decisions do not change these figures. Failed attempts without a decision are excluded.</p>
+    {% with life=stats.identification.lifecycle %}{% if life %}
+    <details class="detail-panel" open><summary>Latest identification outcomes · {{ life.total }} tracked jobs</summary>
+    <p>{{ life.automatic_rate }}% automatic including recovery · {{ life.manual_rate }}% manually placed · {{ life.per_thousand }} pending identity outcomes per 1,000 tracked jobs. Recovered means an automatic placement after review. Earlier jobs appear when processed again. Quality and publication outcomes are separate.</p>
+    <div class="se-grid">{% for key,counts in life.breakdown.items %}{% if counts %}
+    <section><h3>{% if key == 'job__kind' %}Source{% else %}{{ key|capfirst }}{% endif %}</h3>
+    <dl class="rd-facts">{% for label,count in counts.items %}<dt>{{ label }}</dt><dd>{{ count }}</dd>{% endfor %}</dl></section>
+    {% endif %}{% endfor %}</div></details>{% endif %}{% endwith %}
+    <details class="detail-panel"><summary>Compare profiles on recent proposals</summary>
+    <p>Uses saved proposals from up to 500 recent first decisions with current settings. Searches, assignments and tracklists stay fixed. Other safeguards still apply. These estimates cannot predict actual approvals.</p>
+    <div class="table-responsive"><table class="table se-table"><thead><tr><th>Profile</th><th>Proposals compared</th><th>Reviews that pass profile checks</th><th>Automatic placements that need review</th></tr></thead>
+    <tbody>{% for label,counts in profile_estimates.items %}<tr><th scope="row">{{ label }}</th><td>{{ counts.0 }}</td><td>{{ counts.1 }}</td><td>{{ counts.2 }}</td></tr>{% endfor %}</tbody></table></div></details>
+    {% if stats.identification.tracked %}<p>{{ stats.identification.revised }} of {{ stats.identification.tracked }} tracked automatic placements later received a different staff-approved track on the same job. Catalog edits and separate jobs are excluded. This does not measure overall accuracy.</p>{% endif %}
+    {% if stats.single_identity_groups != None %}<p><strong>{{ stats.single_identity_groups }}</strong> album groups have one pending identity case. Groups use the same library role, root, album title and album artist. Multiple editions can share a group.</p>{% endif %}
+    {% if id_metrics %}
+      <div class="se-metrics">{% for label,value,hint in id_metrics %}<div class="detail-stat"><span>{{ label }}</span><strong>{{ value }}</strong><span>{{ hint }}</span></div>{% endfor %}</div>
+      <div class="se-grid">{% for heading,rows in id_tables %}
+        <section class="detail-panel"><h3>{{ heading }}</h3>
+        <div class="table-responsive"><table class="table se-table">
+        <thead><tr><th>{{ heading }}</th><th>Automatic</th><th>Decisions</th><th>Rate</th></tr></thead>
+        <tbody>{% for name,automatic,total,rate in rows %}<tr><th scope="row">{{ name }}</th><td>{{ automatic }}</td><td>{{ total }}</td><td>{{ rate }}</td></tr>{% empty %}<tr><td colspan="4">No completed decisions yet.</td></tr>{% endfor %}</tbody>
+        </table></div></section>{% endfor %}</div>
+    {% else %}<p>Waiting for an identification snapshot.</p>{% endif %}
+  {% endif %}
+  {% if charts %}
+    <div class="se-grid">
+      {% for chart in charts %}
+        <section class="detail-panel">
+          <h2>{{ chart.title }}</h2><p class="detail-help">{{ chart.description }}</p>
+          {% if chart.available %}
+            {% if chart.rows %}
+              {% if chart.gradient %}<div class="se-donut" aria-hidden="true" style="background:conic-gradient({{ chart.gradient }})"><div><strong>{{ chart.total }}</strong>assets</div></div>{% endif %}
+              <ul class="se-series">
+                {% for row in chart.rows %}
+                  <li class="{% if chart.donut %}se-key{% else %}se-bar{% endif %}">
+                    <span>{% if chart.donut %}<i aria-hidden="true" style="background:{{ row.color }}"></i>{% endif %}{{ row.label }}</span>
+                    {% if not chart.donut %}<span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span>{% endif %}
+                    <strong>{{ row.count }}</strong><span class="se-share">{{ row.share }}</span>
+                  </li>
+                {% endfor %}
+              </ul>
+              <p class="detail-help">Share of {{ chart.total }} records in this group. Percentages are rounded.</p>
+            {% else %}<p>0 records in this group.</p>{% endif %}
+          {% elif snapshot %}<p>Unavailable in this snapshot.</p>{% else %}<p>Waiting for the first complete snapshot.</p>{% endif %}
+          {% if chart.donut and tab == 'quality' %}
+            <a class="dashboard-button dashboard-button-small" href="?tab=library#retention">View collection retention</a>
+            <details><summary>Which scans can qualify?</summary>
+              <p>Verified genuine and validated inconclusive scans can qualify when the other source and identity checks pass. Suspicious, transcoded or failed scans cannot qualify. Asset counts alone cannot establish album completion.</p>
+            </details>
+          {% else %}
+            {% if chart.link == 'catalog' %}<p class="detail-help">Presence is recorded in the catalog. Files have not been checked here.</p>{% endif %}
+            <a class="dashboard-button dashboard-button-small" href="{% url chart.link %}{% if chart.donut %}?tab=quality{% endif %}">{{ chart.action }}</a>
+          {% endif %}
+        </section>
+      {% endfor %}
+    </div>
+  {% endif %}
+  {% if tab == 'library' %}
+    <div class="se-line"><a class="dashboard-button" href="?tab=audio">Audio &amp; listening time</a><a class="dashboard-button" href="{% url 'artists' %}">Artists</a><a class="dashboard-button" href="{% url 'albums' %}">Albums</a></div>
+  {% elif tab == 'composition' %}
+    {% include 'native/statistics_composition.html' %}
+  {% elif tab == 'growth' %}
+    {% include 'native/statistics_growth.html' %}
+  {% elif tab == 'audio' %}
+    {% include 'native/statistics_audio.html' %}
+  {% elif tab == 'processing' %}
+    {% include 'native/statistics_processing.html' %}
+    <section class="detail-panel">
+      <h2>Latest finish per job · 14 UTC dates</h2>
+      {% if days %}
+        <p class="detail-help">{{ days.0.day|date:'M j, Y' }} – {{ last_day|date:'M j, Y' }} UTC · The last date is partial.{% if finish_time %} Counted {{ finish_time|date:'M j, Y H:i:s T' }}.{% endif %}</p>
+        <div class="table-responsive" tabindex="0" role="region" aria-label="Job counts by UTC date">
+          <ol class="se-days">
+            {% for day in days %}<li>
+              <strong>{{ day.count }}</strong>
+              <span class="se-column" aria-hidden="true"><i style="height:{{ day.height }}"></i></span>
+              <time datetime="{{ day.day|date:'Y-m-d' }}">{{ day.day|date:'M j' }}</time>
+            </li>{% endfor %}
+          </ol>
+        </div>
+        <details><summary>How to read this chart</summary><p>Each job contributes only its last recorded finish. A retry can change the date. The columns do not measure every attempt or historical throughput.</p></details>
+      {% else %}<p>Daily finish counts are unavailable in this snapshot.</p>{% endif %}
+    </section>
+    {% include 'native/job_timings.html' %}
+  {% elif tab == 'publication' %}
+    <section class="detail-panel">
+      <h2>Recorded publication by profile</h2>
+      <p class="detail-help">One saved state per edition and profile, including history for disabled profiles. An edition can appear in several rows. Check Publication profiles for current settings.</p>
+      {% if publication %}
+        <div class="table-responsive"><table class="table se-table" aria-label="Edition counts by profile">
+          <thead><tr><th scope="col">Profile</th><th scope="col">Published</th><th scope="col">Incompatible</th><th scope="col">Incomplete</th><th scope="col">Other states</th></tr></thead>
+          <tbody>{% for row in publication.rows %}<tr><th scope="row">{{ row.label }}</th>{% for count in row.main %}<td>{{ count }}</td>{% endfor %}<td>{{ row.other }}</td></tr>{% endfor %}</tbody>
+        </table></div>
+        <details><summary>Other states by profile</summary>
+          <div class="table-responsive"><table class="table se-table" aria-label="Breakdown of other publication states">
+            <thead><tr><th scope="col">Profile</th>{% for label in publication.headings %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead>
+            <tbody>{% for row in publication.rows %}<tr><th scope="row">{{ row.label }}</th>{% for count in row.breakdown %}<td>{{ count }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+          </table></div>
+        </details>
+        <details><summary>Why are some editions incompatible?</summary><p>One track below 24 effective bits rules out 24-bit output for the edition. A format mismatch can be expected and is counted separately from failed publication.</p></details>
+      {% else %}<p>Publication counts are unavailable in this snapshot.</p>{% endif %}
+      <div class="se-line mt-3"><a class="dashboard-button" href="{% url 'profiles' %}">Publication Profiles</a><a class="dashboard-button" href="{% url 'albums' %}">Albums</a></div>
+    </section>
+  {% elif tab == 'storage' %}
+    <div class="se-grid">
+      <section class="detail-panel">
+        <h2>Recorded audio size</h2>
+        {% if stats.asset_bytes != None %}
+          <p class="h3">{{ stats.asset_bytes|filesizeformat }}</p>
+          <p>Sum of distinct recorded audio assets, including history. Hardlinks, missing files and shared volumes affect actual disk use.</p>
+          <details><summary>Exact recorded size</summary><p>{{ byte_count }} bytes</p></details>
+        {% else %}<p>Recorded size unavailable.</p>{% endif %}
+      </section>
+      {% if staff %}
+        <section class="detail-panel">
+          <h2>Worker reservations</h2>
+          {% if worker_storage %}
+            <p class="detail-help">Advisory supervisor sample · {{ worker_storage.refreshed_at|date:'M j, Y H:i:s T' }}</p>
+            <dl class="se-pairs">{% for label,amount in reservations %}<div><dt>{{ label }}</dt><dd>{% if amount != None %}{{ amount|filesizeformat }}{% else %}—{% endif %}</dd></div>{% endfor %}</dl>
+          {% else %}<p>No supervisor sample available.</p>{% endif %}
+          <a class="dashboard-button dashboard-button-small" href="{% url 'system' %}">Measured free space in System</a>
+        </section>
+      {% endif %}
+    </div>
+    {% include 'native/statistics_storage.html' %}
+  {% elif tab == 'providers' %}
+    <div class="se-grid">
+      <section class="detail-panel">
+        <h2>Provider cache</h2>
+        {% if cache_time %}<p class="detail-help">Counted {{ cache_time|date:'M j, Y H:i:s T' }}</p>{% endif %}
+        {% if cache_rows %}
+          <div class="table-responsive"><table class="table se-table" aria-label="Cache entries by provider">
+            <thead><tr><th scope="col">Provider</th><th scope="col">Usable</th><th scope="col">Expired</th><th scope="col">Total</th><th scope="col">Usable %</th></tr></thead>
+            <tbody>{% for name,usable,expired,total,fresh in cache_rows %}<tr><th scope="row">{{ name }}</th><td>{{ usable }}</td><td>{{ expired }}</td><td>{{ total }}</td><td>{{ fresh }}</td></tr>{% endfor %}</tbody>
+          </table></div>
+          {% if cache_chart.available %}<details><summary>Compare cached entries</summary>
+            <p class="detail-help">Share of {{ cache_chart.total }} entries, including expired responses.</p>
+            <ul class="se-series">{% for row in cache_chart.rows %}<li class="se-bar"><span>{{ row.label }}</span><span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span><strong>{{ row.count }}</strong><span class="se-share">{{ row.share }}</span></li>{% endfor %}</ul>
+          </details>{% endif %}
+        {% elif cache_chart.available %}<p>0 cached entries at collection.</p>{% else %}<p>Cache counts unavailable.</p>{% endif %}
+      </section>
+      {% if staff %}
+        <section class="detail-panel">
+          <h2>Request slots</h2><p class="detail-help">Cumulative since tracking began. A reserved slot does not guarantee a successful response.</p>
+          {% include 'native/statistics_bars.html' with chart=slots %}
+          <a class="dashboard-button dashboard-button-small" href="{% url 'system' %}#provider-health">Provider health and cooldowns</a>
+        </section>
+      {% endif %}
+    </div>
+    {% if staff %}{% include 'native/statistics_providers.html' %}{% endif %}
+  {% endif %}
+</div>
+{% endblock %}

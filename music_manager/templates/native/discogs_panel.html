@@ -23,7 +23,7 @@
 <button type="button" id="discogs-clear">Clear results</button>
 </form>
 <noscript>Enable JavaScript to view temporary comparisons.</noscript>
-<p class="small mt-2">Results clear when you leave this page or after one hour. To accept a placement, use the original MusicBrainz candidate below.</p>
+<p class="small mt-2">Results clear when you leave this page or after one hour. To accept a placement, return to the original MusicBrainz candidate in Placements.</p>
 <div id="discogs-result" aria-live="polite" class="text-break"></div>
 <script defer src="{% static 'discogs.js' %}"></script>
 {% else %}<p><a href="{% url 'settings' %}#credentials">Add a Discogs personal access token in Settings</a> to enable optional tracklist comparisons.</p>{% endif %}

@@ -1,0 +1,4 @@
+{% if artist.has_musicbrainz %}<span class="artist-label">MusicBrainz artist</span>{% endif %}
+{% if artist.has_composite %}<span class="artist-label">Composite credit</span>{% endif %}
+{% if artist.has_other_mapping %}<span class="artist-label">Other provider mapping</span>{% endif %}
+{% if not artist.has_mapping %}<span class="artist-label artist-label-muted">No provider ID recorded</span>{% endif %}

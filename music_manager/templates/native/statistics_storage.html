@@ -1,0 +1,39 @@
+<section class="detail-panel">
+  <div class="section-head flex-wrap">
+    <h2>Recorded audio by format</h2>
+    <a class="dashboard-button dashboard-button-small" href="?tab=growth&amp;metric=asset_bytes">View recorded storage growth</a>
+  </div>
+  <p class="detail-help">All recorded assets, including derivatives and history. Hover over a size for exact bytes. Growth starts with the first daily snapshot that recorded bytes.</p>
+  {% if storage_ready %}
+    <div class="table-responsive"><table class="table se-table se-depth" aria-label="Recorded asset bytes by format">
+      <thead><tr><th scope="col">Format</th><th scope="col">Assets</th><th scope="col">Total size</th><th scope="col">Mean size</th><th scope="col">Share of bytes</th></tr></thead>
+      <tbody>{% for label,n,size,mean,share,width in formats %}
+        <tr><th scope="row">{{ label }}</th><td>{{ n }}</td><td title="{{ size }} bytes">{{ size|filesizeformat }}</td>
+          <td title="{{ mean }} bytes (rounded)">{{ mean|filesizeformat }}</td>
+          <td>{{ share }}<span class="se-track" aria-hidden="true"><i style="width:{{ width }}"></i></span></td></tr>
+      {% empty %}<tr><td colspan="5">No audio assets recorded.</td></tr>{% endfor %}</tbody>
+    </table></div>
+    <details><summary>Compare distinct assets and recorded paths</summary>
+      <p>Present paths with a known asset in configured roots. Each role counts an asset once, even with multiple paths. Across roles counts each asset once overall. Path bytes count every path, including possible hardlinks. These totals cannot establish physical usage or savings.</p>
+      {% if roles %}
+        <div class="table-responsive"><table class="table se-table" aria-label="Assets and recorded paths by role">
+          <thead><tr><th scope="col">Role</th><th scope="col">Assets</th><th scope="col">Distinct size</th><th scope="col">Paths</th><th scope="col">Path bytes</th></tr></thead>
+          <tbody>{% for label,n,size,paths,path_size in roles %}
+            <tr><th scope="row">{{ label }}</th><td>{{ n }}</td><td title="{{ size }} bytes">{{ size|filesizeformat }}</td>
+              <td>{{ paths }}</td><td title="{{ path_size }} bytes">{{ path_size|filesizeformat }}</td></tr>
+          {% endfor %}</tbody>
+        </table></div>
+      {% else %}<p>Directory settings changed. Waiting for a matching snapshot.</p>{% endif %}
+    </details>
+    <details><summary>Largest recorded assets · up to 10</summary>
+      <p>Open a file when the catalog still lists a present location for the asset.</p>
+      <div class="table-responsive"><table class="table se-table" aria-label="Largest recorded assets">
+        <thead><tr><th scope="col">Asset</th><th scope="col">Format</th><th scope="col">Size</th><th scope="col">File</th></tr></thead>
+        <tbody>{% for label,pk,family,size in largest %}
+          <tr><th scope="row" class="text-wrap text-break">{{ label }}</th><td>{{ family }}</td><td title="{{ size }} bytes">{{ size|filesizeformat }}</td>
+            <td>{% if pk %}<a class="dashboard-button dashboard-button-small" href="{% url 'file-detail' pk %}" aria-label="Open file for {{ label }}">Open file</a>{% else %}Unavailable{% endif %}</td></tr>
+        {% empty %}<tr><td colspan="4">No assets recorded.</td></tr>{% endfor %}</tbody>
+      </table></div>
+    </details>
+  {% else %}<p>Waiting for the first snapshot with storage details.</p>{% endif %}
+</section>

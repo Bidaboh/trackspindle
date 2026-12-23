@@ -1,0 +1,10 @@
+<label class="artist-search">Artist name, alias or internal UUID
+<input type="search" name="q" value="{{ filters.q }}" maxlength="512" placeholder="Search by name or alias prefix" {% if merge_search %}required{% endif %}></label>
+<label>Association<select name="association">
+<option value="">Any association</option><option value="album" {% if filters.association == 'album' %}selected{% endif %}>Album artist</option><option value="recording" {% if filters.association == 'recording' %}selected{% endif %}>Recording artist</option>
+</select></label>
+<label>Recorded identity<select name="evidence">
+<option value="">Any evidence</option><option value="musicbrainz" {% if filters.evidence == 'musicbrainz' %}selected{% endif %}>MusicBrainz artist mapping</option><option value="composite" {% if filters.evidence == 'composite' %}selected{% endif %}>Composite credit</option><option value="none" {% if filters.evidence == 'none' %}selected{% endif %}>No provider ID recorded</option>
+</select></label>
+<label>Rows per page<select name="size">{% for size_option in sizes %}<option value="{{ size_option }}" {% if size_option == filters.size %}selected{% endif %}>{{ size_option }}</option>{% empty %}<option value="25" {% if filters.size == 25 %}selected{% endif %}>25</option><option value="50" {% if filters.size == 50 %}selected{% endif %}>50</option><option value="100" {% if filters.size == 100 %}selected{% endif %}>100</option><option value="200" {% if filters.size == 200 %}selected{% endif %}>200</option>{% endfor %}</select></label>
+<button class="dashboard-button dashboard-button-primary" type="submit">Apply filters</button>

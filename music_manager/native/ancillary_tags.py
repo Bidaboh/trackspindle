@@ -26,7 +26,7 @@ AIFF_REMOVE={b'NAME',b'AUTH',b'(c) ',b'ANNO',b'COMT',b'APPL',b'JUNK',b'PAD ',b'X
 FLAC_KEEP={0,1,3,4,5,6}
 
 
-def chunk_layout(path,wave):
+def chunk_layout(path,wave,*,evidence=None):
     order='little' if wave else 'big'
     keep=WAVE_KEEP if wave else AIFF_KEEP
     remove=WAVE_REMOVE if wave else AIFF_REMOVE
@@ -35,9 +35,19 @@ def chunk_layout(path,wave):
     with Path(path).open('rb') as stream:
         header=stream.read(12)
         if (len(header)!=12 or header[:4]!=(b'RIFF' if wave else b'FORM') or
-                header[8:12] not in ((b'WAVE',) if wave else (b'AIFF',b'AIFC')) or
-                int.from_bytes(header[4:8],order)+8!=filesize):
-            return [],['Unsupported or inconsistent RIFF/FORM layout'],order
+                header[8:12] not in ((b'WAVE',) if wave else (b'AIFF',b'AIFC'))):
+            return [],['Unsupported RIFF/FORM header or file type'],order
+        declared=int.from_bytes(header[4:8],order)+8
+        mismatch=declared!=filesize
+        if mismatch:
+            if evidence is not None:
+                evidence.update(container=header[8:12].decode('ascii'),declared_bytes=declared,
+                                actual_bytes=filesize,delta_bytes=filesize-declared)
+            if header[8:12]!=b'AIFF' or declared%2!=1 or filesize!=declared+1:
+                return [],['Container length in the header differs from the file size'],order
+        # Only a removable final APPL may end at the odd declared boundary.
+        # Require its physical zero pad before permitting staged cleanup.
+        aligned=False
         offset=12
         while offset<filesize:
             stream.seek(offset);h=stream.read(8)
@@ -55,6 +65,12 @@ def chunk_layout(path,wave):
             pad=False
             if size%2:
                 stream.seek(end-1);pad=stream.read(1)!=b'\0'
+            if mismatch and end==filesize:
+                if kind!=b'APPL' or size%2!=1 or end-1!=declared:
+                    return [],['Extra byte does not align with a final odd-length AIFF APPL chunk'],order
+                if pad:
+                    return [],['Expected a zero padding byte after the final AIFF APPL chunk'],order
+                aligned=True
             rows.append((offset,end,discard,pad))
             offset=end
         core=(b'fmt ',b'data') if wave else (b'COMM',b'SSND')
@@ -62,6 +78,10 @@ def chunk_layout(path,wave):
         if (any(seen.get(k)!=1 for k in core) or seen.get(singleton,0)>1
                 or seen.get(b'ID3 ',0)+seen.get(b'id3 ',0)>1):
             blocked.append('Missing or competing structural/tag chunks')
+    if mismatch and not aligned:
+        return [],['Unexplained byte after the declared AIFF boundary'],order
+    if aligned and not blocked and evidence is not None:
+        evidence['final_appl_pad']=True
     return rows,sorted(set(blocked)),order
 
 
@@ -130,7 +150,7 @@ def flac_layout(path, *, clean=False):
 def inspect(path,audio,family):
     result={'removable':0,'blocked':[],'coverage':'Supported tag inventory only; other container structures not fully classified'}
     if isinstance(audio,(legacy.WAVE,legacy.AIFF)):
-        rows,blocked,_=chunk_layout(path,isinstance(audio,legacy.WAVE))
+        rows,blocked,_=chunk_layout(path,isinstance(audio,legacy.WAVE),evidence=result)
         result.update(removable=sum(discard or pad for _,_,discard,pad in rows),blocked=blocked,
                       coverage='Known non-audio RIFF/FORM chunks and padding; unfamiliar layouts refused')
     elif isinstance(audio,FLAC):

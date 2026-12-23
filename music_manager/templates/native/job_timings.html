@@ -1,0 +1,19 @@
+<section class="detail-panel manager-panel" data-live-key="manager-timings">
+  <details class="manager-timings" data-live-disclosure="manager-timings">
+    <summary>Average processing time by job type</summary>
+    <p class="detail-help">Mean duration of recent final attempts, at most 200 terminal jobs per type. Successful attempts are shown separately. Time before claims, earlier retries and review time are excluded. One kind is refreshed per collection tick.</p>
+    <div class="table-responsive"><table class="table">
+      <thead><tr><th scope="col">Job type</th><th scope="col">Queued</th><th scope="col">Running</th><th scope="col">Terminal samples</th><th scope="col">Mean terminal attempt</th><th scope="col">Successful samples</th><th scope="col">Mean successful attempt</th></tr></thead>
+      <tbody>{% for row in estimate.rows %}<tr>
+        <th scope="row">{{ row.name }}{% if row.paused %} (paused){% endif %}</th>
+        <td>{% if row.counts_available %}{{ row.queued }}{% else %}—{% endif %}</td>
+        <td>{% if row.counts_available %}{{ row.running }}{% else %}—{% endif %}</td>
+        <td>{% if row.timing_available %}{{ row.samples }}{% else %}—{% endif %}</td>
+        <td>{{ row.mean }}</td>
+        <td>{% if row.timing_available %}{{ row.successes }}{% else %}—{% endif %}</td>
+        <td>{{ row.success_mean }}</td>
+      </tr>{% endfor %}</tbody>
+    </table></div>
+    <p class="detail-help">Queue sample: {% if estimate.sampled_at %}{{ estimate.sampled_at|date:'M j, H:i:s T' }}{% if not estimate.fresh %} · Stale; counts may have changed{% endif %}{% else %}Not collected yet{% endif %}. A zero-sample count is distinct from a kind not yet collected.</p>
+  </details>
+</section>

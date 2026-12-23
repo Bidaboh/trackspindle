@@ -1,2 +1,29 @@
-{% extends 'base.html' %}{% block content %}<section class="login"><h1>Sign in</h1>{% if setup_required %}<div class="alert alert-info"><h2 class="h5">First-time setup</h2><p>No active administrator account exists. On the trusted server, from this installation's Compose project, run:</p><pre class="text-wrap">docker compose exec app python manage.py createsuperuser</pre><p>Use that account to sign in. If you used a custom Compose project name, include the same <code>-p</code> option. Public account registration is disabled.</p></div>{% endif %}<form method="post">{% csrf_token %}{{ form.as_p }}
-<input type="hidden" name="next" value="{{ next }}"><button class="btn btn-primary">Sign in</button></form></section>{% endblock %}
+{% extends 'base.html' %}{% load static %}{% block page_title %}Sign In · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'first-setup.css' %}">
+<div class="si-frame rm-signin" data-signin>
+  <div class="si-aside">
+    <img src="{% static 'brand/trackspindle-light.svg' %}" width="62" height="62" alt="">
+    <h2>Your music library</h2>
+    <p>Review tracks, manage albums and follow processing in TrackSpindle.</p>
+  </div>
+  <section class="si-body">
+    <p class="si-kicker">Local account</p><h1>Sign in</h1>
+    <p>Use the account for this installation.</p>
+    <form method="post" action="{% url 'login' %}">{% csrf_token %}
+      {% if form.errors %}<p class="alert alert-warning" role="alert">Unable to sign in. Check your username and password or contact the administrator.</p>{% endif %}
+      <label for="id_username">Username</label>
+      <input id="id_username" class="form-control" name="username" value="{{ form.username.value|default_if_none:'' }}" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus>
+      <label for="id_password">Password</label>
+      <div class="si-input"><input id="id_password" type="password" class="form-control" name="password" autocomplete="current-password" required>
+      <button type="button" class="dashboard-button" data-reveal="id_password" hidden>Show</button></div>
+      <input type="hidden" name="next" value="{{ next }}">
+      <button class="dashboard-button dashboard-button-primary si-full">Sign in</button>
+    </form>
+    <details><summary>Need help signing in?</summary>
+      <p>Contact the administrator for this installation. Server owners can use trusted account recovery. Losing access does not reopen initial setup.</p>
+    </details>
+  </section>
+</div>
+<script defer src="{% static 'first-setup.js' %}"></script>
+{% endblock %}

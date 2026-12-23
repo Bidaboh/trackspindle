@@ -1,0 +1,49 @@
+{% if scope == 'recording' or scope == 'track' %}
+<details class="detail-panel" id="credits-comparison" {% if comparison or error %}open{% endif %}>
+<summary>Compare with Credits.fm</summary>
+{% if codes %}
+<p>Choose one selected recording code. If there is no fresh cached result, TrackSpindle sends only that ISRC as music data to Credits.fm. This preview leaves catalog decisions and files unchanged.</p>
+<form method="post" action="#credits-comparison">{% csrf_token %}
+<label for="credits-isrc">ISRC</label>
+<select class="form-select w-auto mb-2" name="isrc" id="credits-isrc" required>
+{% if codes|length > 1 %}<option value="">Choose a code</option>{% endif %}
+{% for code in codes %}<option value="{{ code }}"{% if comparison.code == code %} selected{% endif %}>{{ code }}</option>{% endfor %}
+</select>
+<button class="btn btn-outline-primary" type="submit" name="action" value="credits_preview">Look up credits</button>
+</form>
+{% if comparison %}
+{% if comparison.error %}<p class="alert alert-warning mt-2">{{ comparison.error }}</p>
+{% else %}
+<p class="mt-2">{{ comparison.code }} · {% if comparison.cached %}Cached{% else %}Live lookup{% endif %} · Cache expires {{ comparison.expires }}</p>
+{% with entry=comparison.data %}
+<dl class="text-break">
+{% if entry.title %}<dt>Title</dt><dd>{{ entry.title }}</dd>{% endif %}
+{% if entry.artist %}<dt>Artist</dt><dd>{{ entry.artist }}</dd>{% endif %}
+{% if entry.iswc %}<dt>Work code (ISWC)</dt><dd>{{ entry.iswc }}</dd>{% endif %}
+<dt>Songwriters</dt><dd>{% for writer in entry.writers %}<div>{{ writer.name }}{% if writer.role %} · {{ writer.role }}{% endif %}</div>{% empty %}No supported writer names in this response.{% endfor %}</dd>
+</dl>
+{% endwith %}
+<p>Selected fields from Credits.fm under <a href="https://creativecommons.org/licenses/by/4.0/" rel="noreferrer">CC BY 4.0</a>. Credits may be incomplete. Check the recording and work before relying on them.</p>
+{% endif %}
+<p><a href="https://isrc.fm/{{ comparison.code }}" target="_blank" rel="noopener noreferrer">View {{ comparison.code }} on Credits.fm</a></p>
+{% endif %}
+{% elif scope == 'track' %}<p>No selected track ISRC. Check the related recording for its codes.</p>
+{% else %}<p>A selected ISRC is needed for a recording lookup.</p>{% endif %}
+</details>
+{% endif %}
+{% if work_context %}<details class="detail-panel" id="works" {% if request.GET.work_cursor %}open{% endif %}><summary>Recorded work relationships</summary>
+<p>These are MusicBrainz relationship observations, not accepted movement sequences. A recording can have several performed works, and a work can have parts, a parent or medley components. Recorded relationship order is not a track number, movement number or total.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Response subject</th><th>Relationship evidence</th><th>Related work</th></tr></thead><tbody>
+{% for row in work_rows %}<tr>
+<td><a href="{% url 'metadata-facts' row.source_kind row.source_pk %}">{{ row.source_title }}</a><div class="small text-break">{{ row.source_external }}</div></td>
+<td>{{ row.role }}{% if row.direction %} · {{ row.direction }}{% endif %}
+{% if row.attributes %}<div>{{ row.attributes|join:", " }}</div>{% endif %}
+{% if row.order %}<div>Recorded relationship order: {{ row.order }}</div>{% endif %}
+<div class="small">{{ row.created_at }}</div></td>
+<td><a href="{% url 'metadata-facts' 'work' row.target_pk %}">{{ row.target_title }}</a><div class="small text-break">{{ row.target_external }}</div></td>
+</tr>{% empty %}<tr><td colspan="3">No matching work relationship evidence on this page. An explicit enrichment request may add available provider evidence.</td></tr>{% endfor %}
+</tbody></table></div>
+{% include 'native/fact_pager.html' with list_page=work_page anchor="works" landmark="Work relationships" %}
+<p class="small">Relationships are shown as originally observed, including competing or repeated evidence. Use each work's own metadata page to inspect its facts. No relationship changes an accepted track placement or authorizes portable tags by itself.</p>
+</details>{% endif %}
+

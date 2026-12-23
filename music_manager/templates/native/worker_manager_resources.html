@@ -1,0 +1,35 @@
+<section class="detail-panel manager-panel" data-live-key="manager-resources">
+  <div class="dashboard-panel-heading">
+    <h2>Resource signals &amp; adaptive behavior</h2>
+    {% if user.is_staff %}<a class="dashboard-button dashboard-button-small" href="{% url 'system' %}">System details</a>{% endif %}
+  </div>
+  {% if runtime %}
+    <p><strong>{{ runtime.reason }}</strong> · Last sampled mode: {{ runtime.adaptive|yesno:'Adaptive,Manual' }}</p>
+    <div class="manager-resource-grid">
+      <div class="detail-stat"><span>Container CPU pressure</span><strong>{% if runtime.pressure.cpu != None %}{{ runtime.pressure.cpu }}%{% else %}—{% endif %}</strong></div>
+      <div class="detail-stat"><span>Container I/O pressure</span><strong>{% if runtime.pressure.io != None %}{{ runtime.pressure.io }}%{% else %}—{% endif %}</strong></div>
+      <div class="detail-stat"><span>CPU capacity in use</span><strong>{% if runtime.pressure.cpu_use != None %}{{ runtime.pressure.cpu_use }}%{% else %}—{% endif %}</strong></div>
+      <div class="detail-stat"><span>Memory headroom</span><strong>{% if runtime.pressure.memory_free != None %}{{ runtime.pressure.memory_free }} MiB{% else %}—{% endif %}</strong></div>
+      <div class="detail-stat"><span>Workers waiting on providers</span><strong>{{ runtime.pressure.provider_waits|default_if_none:"—" }}</strong></div>
+      <div class="detail-stat"><span>Recently sustained slots</span><strong>{{ runtime.recommended|default:"—" }}</strong></div>
+      <div class="detail-stat"><span>PostgreSQL pool waiters</span><strong>{{ runtime.pool_wait }}</strong></div>
+      <div class="detail-stat"><span>Nonfailed terminal jobs/min</span><strong>{% if runtime.rate != None %}{{ runtime.rate }}{% else %}—{% endif %}</strong></div>
+    </div>
+  {% else %}<p>No current supervisor resource sample. Resource readings are unknown, not zero.</p>{% endif %}
+  {% if decisions %}
+  <details data-live-disclosure="manager-decisions">
+    <summary>Recent scaling decisions</summary>
+    <p class="detail-help">Latest changes to the target or reason in this supervisor session.</p>
+    <ol class="ps-3">
+      {% for item in decisions %}<li class="mb-2"><time datetime="{{ item.stamp|date:'c' }}">{{ item.stamp|date:'H:i:s T' }}</time> · {{ item.profile|capfirst }} · {% if item.before != None and item.before != item.target %}{{ item.before }} → {% endif %}{{ item.target }} slot{{ item.target|pluralize }}<br>{{ item.reason }}{% if item.constraint %} · {{ item.constraint }}{% endif %}</li>{% endfor %}
+    </ol>
+  </details>
+  {% endif %}
+  <details data-live-disclosure="manager-resource-help">
+    <summary>How adaptive mode and resource readings work</summary>
+    <p class="detail-help mt-2">Pressure is the share of recent time tasks waited for CPU or I/O within the container, not disk usage or a diagnosis of an individual worker. A dash means unavailable or insufficient evidence. The job rate counts recent terminal outcomes excluding failures, including review and blocked outcomes; it is not a rate of successfully processed tracks.</p>
+    <p class="detail-help">Adaptive mode checks up to eight claimable jobs about every five seconds. It can grow before jobs finish. Busy slots, ready work and the selected speed determine each increase. Sustained pressure reduces the target. Idle slots retire gradually after 30 seconds. Claimed jobs finish normally.</p>
+    <p class="detail-help">The rate uses roughly 30 seconds of activity. Recently sustained slots show a suggested starting point learned under steady demand for up to 15 minutes. Resource checks still apply. CPU use reflects the process affinity and container quota. Memory headroom discounts inactive file cache and requires a finite container limit.</p>
+    <p class="detail-help">Missing CPU or I/O pressure readings hold ordinary growth. One long task can still trigger a second slot if other work is ready and measured resources permit. Provider pacing and conversion queues can limit growth. Job timing estimates below refresh separately.</p>
+  </details>
+</section>

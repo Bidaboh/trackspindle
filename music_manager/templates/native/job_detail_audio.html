@@ -1,0 +1,23 @@
+{% load music_privacy %}
+{% with analysis=job.result.analysis %}
+{% if analysis %}
+<section class="job-detail-evidence-section" aria-labelledby="audio-summary"><h2 id="audio-summary">Audio analysis</h2>
+<div class="job-detail-source-grid"><div><h3 class="h6">Audio properties</h3><div class="table-responsive"><table class="table"><tbody>
+<tr><th scope="row">Format / codec</th><td>{{ analysis.technical.format_family|default:"Unknown"|upper }} / {{ analysis.technical.codec|default:"Unknown" }}</td></tr>
+<tr><th scope="row">Sample rate</th><td>{% if analysis.technical.sample_rate %}{{ analysis.technical.sample_rate }} Hz{% else %}Unknown{% endif %}</td></tr>
+<tr><th scope="row">Declared / effective bit depth</th><td>{{ analysis.technical.declared_bit_depth|default:"Unknown" }} / {{ analysis.technical.effective_bit_depth|default:"Unknown" }}</td></tr>
+<tr><th scope="row">Channels</th><td>{{ analysis.technical.channels|default:"Unknown" }}</td></tr>
+<tr><th scope="row">Bitrate</th><td>{% if analysis.technical.bitrate_kbps %}{{ analysis.technical.bitrate_kbps }} kbps{% else %}Unknown{% endif %}</td></tr>
+</tbody></table></div></div><div><h3 class="h6">Quality and fingerprint evidence</h3><div class="table-responsive"><table class="table"><tbody><tr><th scope="row">Quality classification</th><td>{{ analysis.quality.quality.label|default:"Not classified" }}{% if analysis.quality.quality.estimated %} (estimated){% endif %}</td></tr>
+<tr><th scope="row">Lossless evidence</th><td>{% if analysis.scanner_error %}Scan failed — no new validated verdict{% elif analysis.quality.lossless.verified_genuine %}Verified genuine lossless{% elif analysis.quality.lossless.album_eligible and analysis.quality.lossless.verdict == 'INCONCLUSIVE' %}Accepted inconclusive — genuine origin not established{% elif analysis.scanner %}{{ analysis.scanner.transcode_verdict }}{% else %}Not established / not applicable{% endif %}</td></tr>
+<tr><th scope="row">Lossless album eligibility</th><td>{% if analysis.quality.lossless.album_eligible %}Eligible{% else %}Not established as eligible{% endif %}{% if analysis.retention_quality_basis %}<div class="small">Catalog retention uses previously eligible evidence for identical bytes ({{ analysis.retention_quality_basis.lossless.verdict }}); the current attempt's scanner result is shown separately.</div>{% endif %}</td></tr>
+<tr><th scope="row">Exact lossless PCM fingerprint</th><td>{% if analysis.canonical_pcm %}Recorded{% else %}Not available{% endif %}</td></tr>
+<tr><th scope="row">Acoustic fingerprint</th><td>{% if analysis.fingerprint %}Recorded{% else %}Not available{% endif %}</td></tr>
+</tbody></table></div></div></div>
+{% if analysis.quality.profiles.resolution_compatible %}<p>Resolution-compatible profiles: {{ analysis.quality.profiles.resolution_compatible|join:", " }}. Publication also requires a complete eligible edition.</p>{% endif %}
+{% if analysis.scanner_mode or analysis.scanner or analysis.scanner_error %}<details class="job-detail-disclosure"><summary>Detailed quality and FLACCheck evidence</summary>{% include 'native/flaccheck_evidence.html' with analysis=analysis only %}</details>{% endif %}
+{% if analysis.pcm_reason %}<p>Exact lossless PCM matching: {{ analysis.pcm_reason }}</p>{% endif %}
+{% if analysis.fingerprint_error %}<p>Acoustic fingerprint: {{ analysis.fingerprint_error }}</p>{% endif %}
+</section>{% else %}<h2>Audio analysis</h2><p>No audio analysis recorded for this job.</p>{% endif %}{% endwith %}
+
+{% if job.kind == 'raw' or job.kind == 'adopt' %}<details class="job-detail-disclosure"><summary>{% if malformed %}Diagnostic audio preview{% else %}Audio preview{% endif %}</summary>{% if job_preview %}<p class="detail-help">{% if job_preview == 'review' %}Play the current review source, subject to the normal review source checks.{% else %}Play the original discovered file, including files that could not finish analysis. The source observation and any recorded digest are checked on request.{% endif %} Playback does not modify or repair audio. If the browser cannot play the original, try the compatible first 90-second excerpt; damaged audio may fail in either mode.</p><div class="preview-actions"><a class="btn btn-sm btn-outline-secondary" data-play data-title="{{ job.location.relative_path }}" href="{% url 'job-audio' job.pk %}">▶ Preview audio</a><noscript><a href="{% url 'job-audio' job.pk %}?compatible=1">Compatible excerpt</a></noscript></div>{% else %}<p class="detail-help">The original observation is no longer current or has no available audio source. Reconcile and open the current job or use a current catalog or pending review preview.</p>{% endif %}</details>{% endif %}

@@ -1,0 +1,7 @@
+<div class="metadata-progress">
+  <div class="album-section-head"><strong>{% if record.discovered %}{{ record.resolved }} of {{ record.discovered }} discovered tracks resolved{% else %}No tracks discovered yet{% endif %}</strong><span class="detail-help">{{ record.selection_label }}</span></div>
+  {% if record.discovered %}<div class="metadata-progress-track" role="img" aria-label="{{ record.resolved }} of {{ record.discovered }} discovered tracks resolved; {{ record.succeeded_tracks }} succeeded; {{ record.issue_tracks }} partial, failed or skipped; {{ record.stopped_tracks }} stopped">
+    {% for value,percent in record.progress_segments %}{% if percent %}<span class="metadata-progress-{{ value }}" style="width:{{ percent }}%"></span>{% endif %}{% endfor %}
+  </div>{% endif %}
+  <p class="detail-help mb-0">{{ record.succeeded_tracks }} succeeded · {{ record.issue_tracks }} partial, failed or skipped · {{ record.stopped_tracks }} stopped · {{ record.pending_tracks }} pending{% if not record.expanded and record.is_active %} · Final track total not yet known{% endif %}</p>
+</div>

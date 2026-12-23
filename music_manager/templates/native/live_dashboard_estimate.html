@@ -1,0 +1,19 @@
+<section class="detail-panel dashboard-panel" id="queue-estimate" data-live-key="estimate">
+  <div class="dashboard-panel-heading">
+    <h2>Estimated queue time</h2>
+    {% if estimate.eta and estimate.fresh %}<span class="album-status album-status-info">Queue estimate</span>{% else %}<span class="album-status album-status-neutral">Unavailable</span>{% endif %}
+  </div>
+  <strong class="dashboard-estimate-value">{{ estimate.eta|default:'Unavailable' }}</strong>
+  <p class="detail-help">{{ estimate.reason }}</p>
+  <dl class="dashboard-control-facts">
+    <div><dt>Queued / running</dt><dd>{% if estimate.sampled_at %}{{ estimate.queued }} / {{ estimate.running }}{% else %}—{% endif %}</dd></div>
+    <div><dt>Paused types / delayed</dt><dd>{% if estimate.sampled_at %}{{ estimate.held }} / {{ estimate.delayed }}{% else %}—{% endif %}</dd></div>
+    <div><dt>Sample</dt><dd>{% if estimate.sampled_at %}<time datetime="{{ estimate.sampled_at|date:'c' }}">{{ estimate.sampled_at|date:'M j, H:i:s T' }}</time>{% else %}Not collected yet{% endif %}</dd></div>
+  </dl>
+  {% if estimate.sampled_at and not estimate.fresh %}<p class="dashboard-notice">The last queue sample is stale. Counts may have changed; no elapsed estimate is available.</p>{% endif %}
+  <details data-live-disclosure="estimate-help">
+    <summary>What this estimate includes</summary>
+    <p>Paused, review, blocked and failed work and future arrivals cannot be given a reliable completion time. New discovery, metadata-request expansion, retries, external waits and maintenance may add work or delays. Active attempts use a full sampled average rather than equating checkpoints to time.</p>
+    <a class="dashboard-button" href="{% url 'workers' %}">Worker Manager &amp; timing breakdown</a>
+  </details>
+</section>

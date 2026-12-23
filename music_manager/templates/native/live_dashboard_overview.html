@@ -1,1 +1,33 @@
-{% load music_privacy %}<section class="detail-panel" data-live-key="overview"><h2>Library overview</h2><p>Last statistics snapshot: {{ stats_time|default:'Not collected yet' }}</p>{% for s in stats.jobs %}<p><a href="{% url 'queue' %}?state={{ s.state }}">{{ s.state }}</a>: {{ s.count }}</p>{% endfor %}<p><a href="{% url 'reviews' %}">Open reviews</a> · <a href="{% url 'albums' %}">Albums and completeness</a></p></section>
+<section class="dashboard-activity" data-live-key="overview">
+  <div class="dashboard-panel-heading">
+    <h2>Job activity</h2>
+    <p class="detail-help">{% if dashboard_jobs_available %}Statistics snapshot: <time datetime="{{ stats_time|date:'c' }}">{{ stats_time|date:'M j, H:i:s T' }}</time>{% else %}Job counts not collected yet{% endif %}</p>
+  </div>
+  {% if dashboard_jobs_delayed %}
+    <p class="dashboard-notice">This snapshot is older than the configured refresh interval. Collection is paced while processing; counts may have changed.</p>
+  {% endif %}
+  <div class="dashboard-job-grid">
+    {% for item in dashboard_job_states %}
+      <a class="album-metric dashboard-job-card dashboard-job-{{ item.tone }}" href="{% url 'queue' %}?state={{ item.state|urlencode }}">
+        <span>{{ item.label }}</span>
+        <strong>{% if dashboard_jobs_available %}{{ item.count }}{% else %}—{% endif %}</strong>
+        <small>View jobs</small>
+      </a>
+    {% endfor %}
+  </div>
+  <div class="dashboard-activity-footer">
+    <p class="detail-help">{% if dashboard_jobs_available %}{{ dashboard_job_total }} recorded jobs · {{ dashboard_cancelled }} cancelled{% else %}Recorded job totals unavailable{% endif %}. Counts are jobs, not tracks or review cases.</p>
+    <div class="dashboard-actions">
+      <a href="{% url 'queue' %}?state=cancelled" class="dashboard-button dashboard-button-small">Cancelled jobs</a>
+      <a href="{% url 'reviews' %}" class="dashboard-button dashboard-button-small">Open Reviews</a>
+      <a href="{% url 'statistics' %}" class="dashboard-button dashboard-button-small">Full statistics</a>
+    </div>
+  </div>
+  {% if dashboard_other_states %}
+    <details data-live-disclosure="other-job-states">
+      <summary>Other recorded job states</summary>
+      <ul>{% for item in dashboard_other_states %}<li><a href="{% url 'queue' %}?state={{ item.state|urlencode }}">{{ item.state }}</a>: {{ item.count }}</li>{% endfor %}</ul>
+    </details>
+  {% endif %}
+  {% include 'native/recurring_failures.html' %}
+</section>

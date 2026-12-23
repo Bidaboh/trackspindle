@@ -1,0 +1,28 @@
+{% if recovery %}
+<div class="er-card alert alert-{{ recovery.tone }}">
+  <div class="er-label">{{ recovery.label }}</div>
+  <strong>{{ recovery.title }}</strong>
+  <p>{{ recovery.impact }}</p>
+  <div class="er-next"><strong>Next step</strong>
+    {% if user.is_staff or job.state == 'queued' or recovery.tone == 'success' %}<p>{{ recovery.advice }}</p>
+    {% else %}<p>Inspect the recorded evidence. Ask an administrator about any changes or retry.</p>{% endif %}
+    {% if job and not compact %}
+      {% if recovery.target == 'audio' and track %}<a href="{% url 'catalog' %}?track={{ track|urlencode }}">Compare current audio locations</a>
+      {% elif recovery.target == 'operations' or recovery.target == 'system' %}<a href="#job-file-operations" data-job-tab-link>Inspect file operations</a>
+      {% elif recovery.target == 'container' %}<a href="#job-results" data-job-tab-link>Inspect container findings</a>
+      {% elif recovery.target == 'source' %}<a href="#job-source" data-job-tab-link>Check source</a>
+      {% elif recovery.target == 'workers' %}<a href="{% url 'workers' %}">Worker Manager</a>
+      {% elif recovery.target == 'provider' and user.is_staff %}<a href="{% url 'system' %}?tab=providers#provider-health">Provider timing</a>
+      {% elif recovery.target == 'publication' and job.edition_id %}<a href="{% url 'publication-sources' job.edition_id %}">Publication sources</a>
+      {% elif review_decision_required %}<a href="{% url 'review' active_review %}">Open review</a>
+      {% else %}<a href="#job-history" data-job-tab-link>Inspect attempts and history</a>{% endif %}
+    {% endif %}
+  </div>
+  {% if diagnostic_summary %}<details data-live-disclosure="summary-{{ job.pk }}-{{ job.attempts }}">
+    <summary>Safe diagnostic summary</summary>
+    <pre>{{ diagnostic_summary }}</pre>
+    <button type="button" class="dashboard-button dashboard-button-small" data-er-copy hidden>Copy diagnostic summary</button>
+    <span role="status"></span>
+  </details>{% endif %}
+</div>
+{% endif %}

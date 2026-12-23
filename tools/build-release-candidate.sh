@@ -27,6 +27,9 @@ revision=$(git -C "$repo" rev-parse --verify --end-of-options "${ref}^{commit}")
 for p in LICENSE COPYRIGHT README.md VERSION Dockerfile tools/build-release-candidate.sh docs/RELEASING.md docker-build/alpha1-linux-amd64-debian.tsv docker-build/alpha1-linux-amd64-python.txt docker-build/psycopg-source.txt; do
   git -C "$repo" cat-file -e "$revision:$p" || { echo "Missing release source: $p" >&2; exit 1; }
 done
+for p in docker-build/alpha1-linux-amd64-python-versions.txt docker-build/apt-install.sh docker-build/build-psycopg.sh docker-build/psycopg-build-tools.txt docker-build/psycopg-source.txt; do
+  git -C "$repo" cat-file -e "$revision:$p" || { echo "Missing dependency input: $p" >&2; exit 1; }
+done
 for p in AGENTS.md release/READINESS.md docs/PROJECT_STATUS.md docs/ENVIRONMENT.md; do
   if git -C "$repo" cat-file -e "$revision:$p" 2>/dev/null; then
     echo 'Refusing to package private development documents.' >&2; exit 1
@@ -45,7 +48,13 @@ if [[ $version == *-* ]]; then
 fi
 [[ -z $expected_version || $expected_version == "$version" ]] ||
   { echo "Requested version does not match the approved commit VERSION." >&2; exit 1; }
-[[ $version == 0.1.0-alpha.1 ]] || { echo "No reviewed dependency lock for this version." >&2; exit 1; }
+# These builds share the reviewed amd64 wheel, Debian, base and scanner pins.
+case "$version" in
+  0.1.0-alpha.1) profile=alpha1-linux-amd64-local-psycopg ;;
+  0.1.0-alpha.2) profile=alpha2-linux-amd64-local-psycopg ;;
+  *) echo "No reviewed dependency lock for this version." >&2; exit 1 ;;
+esac
+built_at=$(date -u +%FT%TZ)
 parent=$(realpath -e -- "$(dirname -- "$output")")
 output="$parent/$(basename -- "$output")"
 [[ $output != "$repo" && $output != "$repo/"* && ! -e $output && ! -L $output ]] || {
@@ -93,8 +102,8 @@ if docker image inspect "$tag" >/dev/null 2>&1; then
   echo 'Candidate tag already exists; refusing to replace it.' >&2; exit 1
 fi
 {
-  printf 'revision=%s\ncandidate_version=%s\nplatform=%s\nscanner_base=%s\npython_base=%s\nlocal_tag=%s\nbuilt_at_utc=%s\ndependency_profile=alpha1-linux-amd64-local-psycopg\n' \
-    "$revision" "$version" "$platform" "$scanner_base" "$python_base" "$tag" "$(date -u +%FT%TZ)"
+  printf 'revision=%s\ncandidate_version=%s\nplatform=%s\nscanner_base=%s\npython_base=%s\nlocal_tag=%s\nbuilt_at_utc=%s\ndependency_profile=%s\n' \
+    "$revision" "$version" "$platform" "$scanner_base" "$python_base" "$tag" "$built_at" "$profile"
   docker version
   docker buildx version
   syft version
@@ -102,6 +111,9 @@ fi
 docker buildx build --load --no-cache --pull --platform "$platform" \
   --build-arg "SCANNER_BASE_IMAGE=$scanner_base" \
   --build-arg "PYTHON_BASE_IMAGE=$python_base" \
+  --build-arg "TRACKSPINDLE_REVISION=$revision" \
+  --build-arg "TRACKSPINDLE_BUILT_AT=$built_at" \
+  --label "org.opencontainers.image.created=$built_at" \
   --build-arg TRACKSPINDLE_RELEASE_LOCK=1 \
   --label 'org.opencontainers.image.title=TrackSpindle' \
   --label 'org.opencontainers.image.source=https://github.com/Bidaboh/trackspindle' \

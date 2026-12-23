@@ -1,0 +1,8 @@
+{% if list_page.total_pages > 1 or list_page.number > 1 %}
+<div role="navigation" aria-label="{{ landmark }}" class="cme-tools at-pager">
+<a href="{{ list_page.first_url }}#{{ anchor }}">First</a>
+{% if list_page.previous_url %}<a href="{{ list_page.previous_url }}#{{ anchor }}">Previous Page</a>{% endif %}
+{% for n,url in list_page.nearby %}{% if url %}<a class="dashboard-button" aria-label="Page {{ n }}" href="{{ url }}#{{ anchor }}">{{ n }}</a>{% else %}<strong aria-current="page">{{ n }}</strong>{% endif %}{% endfor %}
+{% if list_page.next_url %}<a href="{{ list_page.next_url }}#{{ anchor }}">Next Page</a>{% endif %}
+<span>Page {{ list_page.number }} of {{ list_page.total_pages }}</span>
+</div>{% endif %}

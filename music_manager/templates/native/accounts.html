@@ -1,4 +1,110 @@
-{% extends 'base.html' %}{% block content %}<h1>Accounts</h1><p>Signed in as {{ user.username }}. {% if user.is_staff %}Administrator{% else %}Library viewer{% endif %}.</p><p><a href="{% url 'change-password' %}">Change my password</a></p>
-{% if user.is_staff %}<h2>Local accounts</h2><p>Viewers can browse the library, queue and reviews but cannot change catalog data, approve reviews or control processing. Administrators can manage processing and backups. Superusers are managed using the trusted server CLI. Accounts are never deleted here, preserving decision history.</p>
-<div class="table-responsive"><table class="table"><thead><tr><th>Username</th><th>Role</th><th>Access</th></tr></thead><tbody>{% for account in page %}<tr><td>{{ account.username }}</td><td>{% if account.is_superuser %}Superuser{% elif account.is_staff %}Administrator{% else %}Viewer{% endif %}</td><td>{{ account.is_active|yesno:"Enabled,Disabled" }}{% if account.pk != user.pk and not account.is_superuser %}{% if user.is_superuser or not account.is_staff %}<details><summary>Change access</summary><form data-confirm method="post" action="{% url 'account-access' account.pk %}">{% csrf_token %}<button name="action" value="{% if account.is_active %}disable{% else %}enable{% endif %}">{% if account.is_active %}Disable{% else %}Enable{% endif %} sign-in</button></form></details>{% endif %}{% endif %}</td></tr>{% endfor %}</tbody></table></div>{% include 'native/pager.html' %}
-<h2>Create local account</h2><form method="post">{% csrf_token %}{{ form.as_p }}{% if user.is_superuser %}<p><label><input type="checkbox" name="staff" value="1"> Administrator access (can manage files and database)</label></p>{% endif %}<button>Create account</button></form>{% endif %}{% endblock %}
+{% extends 'base.html' %}{% load static %}
+{% block page_title %}Accounts · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'accounts.css' %}?v=at4">
+<div class="detail-page accounts">
+  <div><h1 class="page-heading mb-0">Accounts</h1><p class="detail-help page-purpose">Manage user roles and sign-in access.</p></div>
+  {% if password_notice %}<p class="alert alert-success" role="status">Your password changed. Your current sign-in remains active.</p>{% endif %}
+  {% if restoring %}<p role="status" class="alert alert-warning">A database restore is queued or running. Account and password changes are temporarily unavailable. Refresh when the restore finishes.</p>{% endif %}
+  <section class="detail-panel account-personal account-between">
+    <div class="account-identity">
+      <span class="account-avatar" aria-hidden="true">{{ user.username|first|upper }}</span>
+      <div><h2 class="mb-1">{{ user.username }} <small>· You</small></h2><span class="detail-help">{{ own_role }} · Local account</span></div>
+    </div>
+    {% if not restoring %}<a class="dashboard-button" data-way-related="Change my password" href="{% url 'change-password' %}">Change my password</a>{% endif %}
+  </section>
+  {% if user.is_staff %}
+  <script defer src="{% static 'accounts.js' %}?v=1"></script>
+  <section class="detail-panel" id="directory">
+    <div class="account-between">
+      <h2 class="mb-0">Local accounts</h2>
+      <span class="detail-help">{{ summary.enabled }} enabled / {{ summary.total }} total</span>
+    </div>
+    {% if notice %}<p class="alert alert-success mt-3" role="status">{{ notice }}</p>{% endif %}
+    {% if not restoring %}
+    <details class="account-create" id="create-account" {% if form.errors %}open{% endif %}>
+      <summary class="dashboard-button dashboard-button-primary">Create local account</summary>
+      <form method="post" action="{% url 'accounts' %}?{{ directory_query }}#create-account" class="account-form" autocomplete="off">
+        {% csrf_token %}
+        {% if form.errors %}<p role="alert" class="alert alert-danger">Account creation failed. Check the highlighted fields and enter the passwords again.</p>{% endif %}
+        {{ form.non_field_errors }}
+        {% if user.is_superuser %}
+        <label for="new-role">Role</label>
+        <select id="new-role" name="staff" aria-describedby="role-help">
+          <option value="0">Viewer</option>
+          <option value="1" {% if staff_requested %}selected{% endif %}>Administrator</option>
+        </select>
+        <p class="detail-help" id="role-help">Viewers browse the library. Administrators also manage files, processing, backups and viewer accounts.</p>
+        {% else %}
+        <p>New accounts are viewers. Only a superuser can create administrators.</p>
+        {% endif %}
+        {% include 'native/account_fields.html' %}
+        <div class="dashboard-actions">
+          <button class="dashboard-button dashboard-button-primary" type="submit">Create account</button>
+          <a class="dashboard-button" href="{% url 'accounts' %}?{{ directory_query }}#directory">Cancel</a>
+        </div>
+      </form>
+    </details>
+    {% endif %}
+    <form class="account-filters" method="get" action="{% url 'accounts' %}#directory">
+      <label>Username<input type="search" name="q" value="{{ filters.q }}" maxlength="150" placeholder="Find a username"></label>
+      <label>Role<select name="role">
+        <option value="">All roles</option>
+        <option value="viewer" {% if filters.role == 'viewer' %}selected{% endif %}>Viewer</option>
+        <option value="administrator" {% if filters.role == 'administrator' %}selected{% endif %}>Administrator</option>
+        <option value="superuser" {% if filters.role == 'superuser' %}selected{% endif %}>Superuser</option>
+      </select></label>
+      <label>Sign-in<select name="access">
+        <option value="">All access</option>
+        <option value="enabled" {% if filters.access == 'enabled' %}selected{% endif %}>Enabled</option>
+        <option value="disabled" {% if filters.access == 'disabled' %}selected{% endif %}>Disabled</option>
+      </select></label>
+      <label>Rows per page<select name="size">{% for n in sizes %}<option {% if n == size %}selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+      <button class="dashboard-button dashboard-button-primary">Apply filters</button>
+      <a class="dashboard-button" href="{% url 'accounts' %}#directory">Clear filters</a>
+    </form>
+    {% if page %}
+    <table class="table align-middle account-table">
+      <thead><tr><th scope="col">Username</th><th scope="col">Role</th><th scope="col">Sign-in</th><th scope="col">Details</th></tr></thead>
+      <tbody>
+      {% for account in page %}
+        <tr data-account data-way-row="account-{{ account.pk }}">
+          <th scope="row">{{ account.username }}{% if account.pk == user.pk %} <small>· You</small>{% endif %}</th>
+          <td>{{ account.label }}</td>
+          <td><span class="account-access {% if account.is_active %}enabled{% endif %}">{{ account.is_active|yesno:"Enabled,Disabled" }}</span></td>
+          <td>
+            <details>
+              <summary aria-label="Details for {{ account.username }}">Details</summary>
+              <div class="account-info">
+                <strong>{{ account.username }} · {{ account.label }}</strong>
+                <p>{{ account.capabilities }}</p>
+                {% if account.blocked %}<p class="detail-help">{{ account.blocked }}</p>
+                {% elif restoring %}<p class="detail-help">Wait for the restore to finish.</p>
+                {% else %}
+                <p class="detail-help">Changing sign-in access preserves this account and its decision history.</p>
+                <form method="post" data-confirm action="{% url 'account-access' account.pk %}?{{ directory_query }}">
+                  {% csrf_token %}
+                  <input type="hidden" name="revision" value="{{ account.revision }}">
+                  {% if account.is_active %}<button type="submit" class="dashboard-button dashboard-button-danger" name="action" value="disable">Disable sign-in…</button>
+                  {% else %}<button type="submit" class="dashboard-button dashboard-button-primary" name="action" value="enable">Enable sign-in…</button>{% endif %}
+                </form>
+                {% endif %}
+              </div>
+            </details>
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p>No accounts on this page. Adjust filters or return to the first page.</p>{% endif %}
+    {% include 'native/library_pager.html' %}
+    <details class="account-guide"><summary>What each role can do</summary>
+      {% for label,help in roles %}<p><strong>{{ label }}</strong> · {{ help }}</p>{% endfor %}
+      <p>Viewers cannot edit the catalog, approve reviews or control processing. Superuser access is managed through the trusted server command line. Accounts are never deleted here.</p>
+    </details>
+  </section>
+  {% else %}
+  <section class="detail-panel"><h2>Your library access</h2><p>You can browse the library, queue and reviews. Contact an administrator for account management or processing changes.</p></section>
+  {% endif %}
+</div>
+{% endblock %}

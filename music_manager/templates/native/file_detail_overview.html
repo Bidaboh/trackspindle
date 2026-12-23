@@ -1,0 +1,46 @@
+<div class="file-overview-grid">
+  <section class="detail-panel"><h2>Metadata comparison</h2>
+    {% if comparison %}<div class="file-comparison-figures"><div><strong>{{ matches }}</strong><span>Matching fields</span></div><div><strong>{{ differences }}</strong><span>Different or missing</span></div></div>
+      {% if not compared_count %}<p>No fields could be compared authoritatively.</p>{% endif %}<p class="detail-help">{% if policy_comparison %}Current normalized embedded text compared with desired output policy.{% else %}Current embedded text compared with canonical catalog values; not an output policy verification.{% endif %} Artwork and audio integrity are separate.</p>
+      {% if location.role == 'raw' %}<p>Raw originals are intentionally unchanged. Differences can be normal.</p>{% endif %}
+      <div class="dashboard-actions"><a class="dashboard-button dashboard-button-primary" href="#file-tags" data-file-jump="tags" data-file-show="Attention">View differences</a><a class="dashboard-button" href="#file-tags" data-file-jump="tags" data-file-show="All">All fields</a></div>
+    {% else %}<p>{% if source_state == 'changed' %}Comparison withheld because this observation changed.{% elif location.role == 'hold' %}Protected review source; no authoritative comparison here.{% elif not read_ok %}A successful current read is required.{% else %}No confirmed catalog metadata comparison is available.{% endif %}</p>
+      {% if read_ok %}<a class="dashboard-button" href="#file-tags" data-file-jump="tags">View embedded text</a>{% endif %}
+    {% endif %}
+    {% if policy_error %}<p class="text-warning">{{ policy_error }}</p>{% endif %}
+    {% if comparison_error %}<p class="text-warning">{{ comparison_error }}</p>{% endif %}
+  </section>
+  <section class="detail-panel"><h2>Audio &amp; artwork</h2>
+    <p><strong>{% include 'native/file_detail_quality_label.html' %}</strong> · Recorded evidence, not a new verdict.</p>
+    {% if location.role == 'share' %}<p class="detail-help">Source screening for a derivative is distinct from its own format and quality.</p>{% endif %}
+    {% if read_ok %}<p>{% if artwork_rows %}{{ artwork_rows|length }} readable embedded picture{{ artwork_rows|length|pluralize }}.{% elif read_only_format %}Portable picture inventory unavailable for this format.{% else %}No readable embedded pictures reported.{% endif %}</p>{% endif %}
+    <div class="dashboard-actions"><a class="dashboard-button" href="#file-audio" data-file-jump="audio">{% if inspection_available %}Inspect audio{% else %}Recorded audio evidence{% endif %}</a><a class="dashboard-button" href="#file-artwork" data-file-jump="artwork">Artwork details</a></div>
+  </section>
+</div>
+{% if location.role == 'hold' %}
+<section class="detail-panel" id="file-hold-reviews">
+<h2>Protected review source</h2>
+<p>This location is a hidden review copy in pre-share. It does not count as a retained album track or authorize raw cleanup. Its metadata is available here read-only. Open a pending review to listen, compare or approve the identity under the existing source checks.</p>
+{% for item in hold_reviews %}
+<p><a href="{% url 'review' item.pk %}">{{ item.job.location.relative_path|default:"Linked review" }}</a> · {% include 'native/status_badge.html' with state=item.state only %} · {{ item.created_at }}</p>
+{% empty %}<p>No associated review is currently recorded for this hold. The catalog entry and file are preserved.</p>{% endfor %}
+<nav class="dashboard-actions" aria-label="Linked review history">{% if hold_reviews.previous_url %}<a class="dashboard-button dashboard-button-small" href="{{ hold_reviews.previous_url }}#file-overview">Previous reviews</a>{% endif %}{% if hold_reviews.next_url %}<a class="dashboard-button dashboard-button-small" href="{{ hold_reviews.next_url }}#file-overview">More reviews</a>{% endif %}</nav>
+<p class="small"><a href="{% url 'reviews' %}">All reviews</a>. A resolved or dismissed review is historical and does not by itself imply the held file can be removed.</p>
+</section>
+{% endif %}
+
+<section class="detail-panel">
+  <h2>Location &amp; related actions</h2>
+  <dl class="file-inspection-kv"><dt>Recorded presence</dt><dd>{{ location.present|yesno:"Recorded present,Recorded unavailable" }}</dd><dt>Configured directory</dt><dd>{{ current_root|yesno:"Current,Previous" }}</dd><dt>Recorded ownership</dt><dd>{% if location.role == 'hold' %}Protected review hold{% elif location.managed %}Manager ownership recorded{% else %}No manager ownership recorded{% endif %}</dd><dt>Path</dt><dd class="file-path">{{ location.root }}/{{ location.relative_path }}</dd></dl>
+  <div class="dashboard-actions">
+    {% if location.role == 'pre-share' or location.role == 'share' or location.role == 'jellyfin' %}<a class="dashboard-button" href="{% url 'permanent' %}?view={% if current_root %}all{% else %}previous{% endif %}&amp;location={{ location.pk }}">Permanent source status{% if current_root %} &amp; file check{% endif %}</a><a class="dashboard-button" href="{% url 'permanent' %}?view=history&amp;location={{ location.pk }}">Change history</a>{% endif %}
+    {% if location.role == 'raw' and not preview_available %}<a class="dashboard-button" href="{% url 'reviews' %}">Reviews</a>{% endif %}
+    {% if user.is_staff and location.track_id and location.role != 'hold' %}<a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request-scope' 'track' location.track_id %}">Enrich or apply track metadata</a><a class="dashboard-button" href="{% url 'metadata-facts' 'track' location.track_id %}">Catalog metadata evidence</a>{% endif %}
+  </div>
+  {% if user.is_staff and location.track_id and location.role != 'hold' %}<p class="detail-help">A metadata request targets the recorded track and eligible managed copies, not just this selected path. Existing write settings and confirmations still govern application.</p>{% endif %}
+  <details><summary>Recorded identifiers and output policy</summary>
+    <dl class="file-inspection-kv"><dt>Location ID</dt><dd>{{ location.pk }}</dd><dt>Generation</dt><dd>{{ location.generation }}</dd><dt>Track ID</dt><dd>{{ location.track_id|default:"Not recorded" }}</dd><dt>Asset ID</dt><dd>{{ location.asset_id|default:"Not recorded" }}</dd><dt>SHA-256</dt><dd>{{ location.asset.sha256|default:"Not recorded" }}</dd><dt>Decoded PCM key</dt><dd>{{ location.asset.pcm_sha256|default:"Not recorded" }}</dd></dl>
+    {% if policy_categories %}<p>Desired categories: {{ policy_categories|join:', ' }}. Inheritance: {{ policy_inheritance }}.</p>{% else %}<p>No applicable output policy recorded for this location role and format.</p>{% endif %}
+    <p class="detail-help">Identifiers are catalog records; no full-file hash or fresh audio analysis was performed by opening this page.</p>
+  </details>
+</section>

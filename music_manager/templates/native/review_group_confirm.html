@@ -1,0 +1,41 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="detail-page detail-panel confirmation-panel p-3" id="action-confirmation">
+  {% if stale %}
+    <h1 id="confirmation-title">Reopen Group Approval</h1>
+    <p role="alert">No approvals were saved by this request. The selection may be empty, expired, over 25 files or out of date. Check for changes to processing or maintenance before choosing again.</p>
+    <a class="dashboard-button" href="{{ directory_url }}">Refresh release</a>
+    <a class="dashboard-button" href="{{ inbox_url }}">Back to Reviews</a>
+  {% else %}
+    <h1 class="h4" id="confirmation-title">Approve {{ rows|length }} placement{{ rows|length|pluralize }}?</h1>
+    <a class="dashboard-button mb-2" data-dismiss-confirm href="{{ directory_url }}">Back to choices</a>
+    <p class="text-break">MusicBrainz release {{ release_id }}</p>
+    {% include 'native/confirmation_effect.html' with effect="Approve these placements and queue only the listed files." protection="All sources are rechecked together. If any check fails, no placements are approved. Paused processing stays paused." only %}
+    {% if roster %}<p><strong>Selection coverage · {{ covered }} of {{ roster|length }} positions</strong></p>
+      {% if missing %}<p class="text-break">Unassigned disc–track positions · {{ missing|join:", " }}</p>{% endif %}
+      <p class="detail-help">Only these choices count here. Remaining positions can be reviewed later. This does not establish album completion.</p>
+    {% else %}<p>Full release coverage unavailable. Inspect the selected placements individually.</p>{% endif %}
+    <details class="cf-items" open><summary>{{ rows|length }} placement{{ rows|length|pluralize }} and supporting evidence</summary>
+    {% for row in rows %}{% with candidate=row.chosen %}
+      <article class="detail-panel text-break">
+        <h2 class="h6">{{ row.filename }}</h2>
+        <p class="detail-help">{{ row.folder|default:"Top level" }}</p>
+        <p>{{ candidate.visible_text.albumartist }} · {{ candidate.visible_text.album }} · {{ candidate.visible_text.date }} {{ candidate.visible_text.releasecountry }}</p>
+        <p><strong>Disc {{ candidate.evidence.disc }} · Track {{ candidate.evidence.position }}</strong> · {{ candidate.visible_text.artist }} — {{ candidate.visible_text.title }}</p>
+        {% if row.copies > 1 %}<p class="alert alert-warning">{{ row.copies }} selected files share this position. Confirm they are copies of the same track.</p>{% endif %}
+        {% if candidate.acoustic_conflict %}<p class="text-warning-emphasis">AcoustID also points to a different recording. Check the audio.</p>{% endif %}
+        {% if candidate.roster_conflict %}<p class="text-warning-emphasis">This recording or release track differs from the current cached tracklist. Check the release before approving.</p>{% endif %}
+        {% include 'native/candidate_evidence.html' with candidate=candidate only %}
+        {% if candidate.evidence.filename_conflicts %}<p class="text-warning-emphasis">Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
+        <small>Evidence #{{ candidate.pk }} · Release track {{ candidate.evidence.track_id }} · Recording {{ candidate.evidence.recording_id }}</small>
+      </article>
+    {% endwith %}{% endfor %}
+    </details><p>Confirmation expires in 15 minutes. Quality and retention rules still apply.</p>
+    <form data-cf-final data-cf-status="{{ inbox_url }}" class="cf-actions" method="post" action="{{ action_url }}">
+      {% csrf_token %}<input type="hidden" name="ticket" value="{{ ticket }}">
+      <a class="dashboard-button" href="{{ directory_url }}">Back to choices</a>
+      <button class="dashboard-button dashboard-button-primary" type="submit">Approve and queue {{ rows|length }} file{{ rows|length|pluralize }}</button>
+    </form>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,69 @@
+<div class="section-head mb-2 flex-wrap">
+  <h2 class="m-0">Collection composition</h2>
+  <a class="dashboard-button dashboard-button-small" href="?tab=growth">Explore growth</a>
+</div>
+{% if mix_charts %}
+<p class="detail-help">Based on {{ mix_total }} non-draft editions. Release dates describe the edition, not when it was added. Disc counts use distinct listed disc numbers.</p>
+<div class="se-grid">
+  {% for chart in mix_charts %}
+    <section class="detail-panel{% if chart.wide %} se-wide{% endif %}">
+      <h2>{{ chart.title }}</h2>
+      {% if chart.rows %}
+        {% if chart.columns %}
+          <div class="table-responsive" tabindex="0" role="region" aria-label="{{ chart.title }}">
+            <ul class="se-audio-columns">
+              {% for row in chart.rows %}
+                <li><strong>{{ row.count }}</strong><span class="se-column" aria-hidden="true"><i style="height:{{ row.height }}"></i></span>
+                  <span>{{ row.label }}</span><span class="text-body-secondary">{{ row.percent }}</span></li>
+              {% endfor %}
+            </ul>
+          </div>
+        {% else %}
+          <ul class="se-series se-scroll">
+            {% for row in chart.rows %}
+              <li class="se-bar"><span>{{ row.label }}</span><span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span><strong>{{ row.count }}</strong><span class="se-share">{{ row.percent }}</span></li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        <p class="detail-help">Percentages use all {{ chart.total }} editions.</p>
+      {% else %}<p>No non-draft editions recorded.</p>{% endif %}
+    </section>
+  {% endfor %}
+</div>
+<div class="section-head flex-wrap mb-2">
+  <h2 class="m-0">Most represented artists</h2>
+  <a class="dashboard-button dashboard-button-small" href="{% url 'artists' %}">Artists</a>
+</div>
+<p class="detail-help">Top 10 by direct recording artist for track placements and direct album artist for editions. Complete editions require every expected position retained. Each chart scales to its leader.</p>
+{% if not leaders_ready %}<p class="detail-help">Complete-edition rankings are waiting for a snapshot for the configured folders.</p>{% endif %}
+<div class="se-grid se-ranks">
+  {% for title,rows in rankings %}
+    <section class="detail-panel">
+      <h2>{{ title }}</h2>
+      <ol class="se-ranking">
+        {% for row in rows %}
+          <li><div>{% if row.pk %}<a href="{% url 'artist' row.pk %}{% if forloop.parentloop.first %}?tab=recordings{% endif %}">{{ row.label }}</a>{% else %}<span>{{ row.label }}</span>{% endif %}<strong>{{ row.count }}</strong></div>
+            <span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span></li>
+        {% empty %}<li class="list-unstyled">No credited artists recorded.</li>{% endfor %}
+      </ol>
+    </section>
+  {% endfor %}
+</div>
+<div class="se-grid">
+  {% for chart in tags %}
+    <section class="detail-panel">
+      <h2>{{ chart.title }}</h2>
+      <p class="detail-help">Up to 20 labels across {{ chart.known }} {{ chart.unit }} with selected metadata. Multiple labels can apply, so shares can exceed 100% in total.</p>
+      <ul class="se-series se-scroll">
+        {% for row in chart.rows %}
+          <li class="se-bar"><span>{{ row.label }}</span><span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span><strong>{{ row.count }}</strong><span class="se-share">{{ row.percent }}</span></li>
+        {% empty %}<li>No displayable labels recorded.</li>{% endfor %}
+      </ul>
+    </section>
+  {% endfor %}
+</div>
+<details class="detail-panel"><summary>How labels are counted</summary>
+  <p>Manual selections take priority. Genre uses the most specific available selection from the track, recording, edition, album group or recording artist. Release types use edition or album group metadata and may include secondary labels.</p>
+  <p>Each label counts once per placement or edition, ignoring case. Unknown and withheld labels are excluded. Local statistics do not change permissions for writing tags.</p>
+</details>
+{% else %}<p class="detail-panel">Waiting for the first complete composition snapshot.</p>{% endif %}

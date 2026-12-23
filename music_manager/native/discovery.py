@@ -31,6 +31,12 @@ def observation_matches(info, recorded, portable=''):
 def path_key(role, root, relative):
     return hashlib.sha256(('\0'.join((role, str(root), relative))).encode()).hexdigest()
 
+def identification_scope(role,root,relative):
+    from .path_hints import album_directory
+    folder=str(album_directory(relative))
+    return path_key(role,root,folder) if folder!='.' else None
+
+
 def checked_path(location, config):
     root = Path(config[ROLES['pre-share' if location.role=='hold' else location.role]])
     if str(root) != location.root or root.resolve(strict=True) != root:
@@ -39,6 +45,10 @@ def checked_path(location, config):
     if not path.is_relative_to(root) or path.resolve(strict=True) != path or not stat.S_ISREG(path.stat().st_mode):
         raise ValueError('Missing or unsafe audio source.')
     return path
+
+def exclusion_patterns(value):
+    return [p.strip() for p in value.split(',') if p.strip()]
+
 
 def excluded(name, patterns):
     return name.startswith('.') or any(fnmatch.fnmatchcase(name.casefold(), p.casefold()) for p in patterns)
@@ -92,14 +102,14 @@ def observe(role, root, relative, info, scan_id, stable_seconds, blocking_adopti
     row.save()
     if info.st_size and (now - row.stable_since).total_seconds() >= stable_seconds and not (role!='raw' and row.asset_id and row.track_id):
         Job.objects.get_or_create(location=row, generation=row.generation,
-            kind='raw' if role == 'raw' else 'adopt', defaults={'signature': row.signature,'blocking_adoption':blocking_adoption,'priority':0})
+            kind='raw' if role == 'raw' else 'adopt', defaults={'signature': row.signature,'identification_scope':identification_scope(role,root,relative),'blocking_adoption':blocking_adoption,'priority':0})
 
 @transaction.atomic
 def observe_batch(role,root,entries,scan_id,stable_seconds,blocking_adoption=True, *, visited=None):
     """Batch unchanged observations and fresh paths; retain per-path generation fencing."""
     now=timezone.now()
     keys={path_key(role,root,relative):(relative,info) for relative,info in entries}
-    known=Location.objects.only('id','path_key','signature','portable_signature','present',
+    known=Location.objects.only('id','path_key','relative_path','signature','portable_signature','present',
         'generation','stable_since','asset_id','track_id').in_bulk(keys,field_name='path_key')
     unchanged=[];fresh=[];eligible=[];portable_updates=[]
     for key,(relative,info) in keys.items():
@@ -134,7 +144,7 @@ def observe_batch(role,root,entries,scan_id,stable_seconds,blocking_adoption=Tru
     if eligible:
         kind='raw' if role=='raw' else 'adopt'
         existing=set(Job.objects.filter(location_id__in=[r.pk for r in eligible],kind=kind,generation=F('location__generation')).values_list('location_id',flat=True))
-        Job.objects.bulk_create([Job(location=r,generation=r.generation,kind=kind,signature=r.signature,blocking_adoption=blocking_adoption,priority=0) for r in eligible if r.pk not in existing],ignore_conflicts=True,batch_size=500)
+        Job.objects.bulk_create([Job(location=r,generation=r.generation,kind=kind,signature=r.signature,identification_scope=identification_scope(role,root,r.relative_path),blocking_adoption=blocking_adoption,priority=0) for r in eligible if r.pk not in existing],ignore_conflicts=True,batch_size=500)
 
 @contextmanager
 def scan_membership(scan_id):
@@ -181,7 +191,7 @@ def full_scan(role, config, stop, scan_id, visited):
         raise ValueError(f'{role} directory is missing or unsafe: {root}')
     protection = protected(role, root) if role != 'raw' else (set(), set())
     exact, album_prefixes = protection
-    patterns = [p.strip() for p in config['DISCOVERY_EXCLUDE_GLOBS'].split(',') if p.strip()]
+    patterns = exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
     def fail(error):
         raise error
     batch=[]

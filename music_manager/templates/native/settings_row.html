@@ -1,0 +1,34 @@
+<article class="setting-row" data-changed="{{ row.changed|yesno:'yes,no' }}" data-default="{{ row.default }}" data-current="{{ row.current_label }}" data-label="{{ row.label }}" data-source="{{ row.source }}" id="setting-{{ row.name }}">
+<div class="between-setting"><h3 class="h6 mb-0">{{ row.label }}</h3><span class="source-pill">{{ row.source }}</span></div>
+{% if receipt.anchor == 'setting-'|add:row.name %}{% include 'native/status_notice.html' with level="success" title=receipt.message body=receipt.detail dismiss=True only %}{% endif %}
+<small>{{ row.impact }}{% if row.dependency %} · <strong>Inactive</strong> · <a href="#setting-{{ row.dependency.0 }}">{{ row.dependency.1 }}</a>{% endif %}</small> · <code>{{ row.name }}</code>
+{% if row.credential_missing %}<p><a href="#credential-acoustid">Set a working client key</a> to make new lookups.</p>{% endif %}
+<p class="detail-help my-2">{{ row.help }}</p>
+<div class="effective-value">Current · <strong>{{ row.current_label|default:row.value|default:"Empty" }}</strong></div>
+{% if user.is_staff and row.editable %}
+<details class="setting-edit" {% if row.problem or row.blocked or row.invalid_environment %}open{% endif %}>
+<summary>{% if row.blocked %}Why changes are blocked{% else %}Edit and inspect sources{% endif %}</summary>
+<p class="small">Environment · {% if row.invalid_environment %}Invalid value{% elif row.origin == 'Environment' %}{{ row.fallback|default:"Empty" }}{% else %}Unset{% endif %}<br>Application default · {{ row.default|default:"Empty" }}</p>
+{% if row.invalid_environment %}<p class="alert alert-warning">Correct the environment value before clearing this override.</p>{% endif %}
+{% for reason in row.blocked %}<p class="alert alert-warning">{{ reason }}</p>{% endfor %}
+{% if row.impact == 'Pause and drain' %}<p>Choose an existing, canonical directory separate from the other roots. Files stay in place. {% if row.name != 'BACKUP_DIRECTORY_PATH' %}Changing a music root triggers a read-only reconciliation.{% endif %} Refresh after resolving blockers.</p>{% endif %}
+{% if row.problem %}<p class="alert alert-warning" id="issue-{{ row.name }}">{{ row.problem }} No change saved. {% if row.proposal %}Check the proposed value below.{% else %}Review the current value before trying again.{% endif %}</p>{% endif %}
+{% if not row.blocked %}
+<form method="post" action="{% url 'settings' %}">{% csrf_token %}<input type="hidden" name="name" value="{{ row.name }}">
+<label class="w-100">Proposed {{ row.label }}
+{% if row.choices %}<select {% if row.problem %}aria-describedby="issue-{{ row.name }}" aria-invalid="true"{% endif %} name="value" class="form-select">{% for value,label in row.choices.items %}<option value="{{ value }}" {% if value == row.proposal|default:row.value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+{% else %}<input class="form-control" {% if row.problem %}aria-describedby="issue-{{ row.name }}" aria-invalid="true"{% endif %} name="value" value="{{ row.proposal|default:row.value }}" {% if row.numeric %}type="number" min="{{ row.minimum|default:0 }}"{% if row.maximum %} max="{{ row.maximum }}"{% endif %} step="1" required{% endif %}>{% endif %}</label>
+<div class="dashboard-actions mt-2"><button class="dashboard-button dashboard-button-primary" name="action" value="save">Review change</button>
+{% if row.saved and not row.invalid_environment %}<button class="dashboard-button" name="action" value="clear" formnovalidate>Clear override…</button><small>Returns to {{ row.origin }} · {{ row.fallback|default:"Empty" }}</small>{% endif %}</div></form>
+{% endif %}</details>
+{% endif %}{% if row.name == 'DISCOVERY_EXCLUDE_GLOBS' and user.is_staff %}
+<details {% if preview %}open{% endif %}><summary>Preview exclusions</summary>
+<form method="post" action="{% url 'settings' %}">{% csrf_token %}
+<input type="hidden" name="name" value="preview_exclusions">
+<p>Check one file or directory name. This checks exclusion rules only. No scan or save occurs. Submitting reloads this page and discards unsaved edits.</p>
+<label class="w-100">Preview patterns<input class="form-control" name="patterns" maxlength="8192" value="{% if preview and not preview.message %}{{ preview.patterns }}{% else %}{{ row.value }}{% endif %}"></label>
+<label>Sample name<input class="form-control" name="sample" maxlength="255" required value="{{ preview.sample }}" placeholder="01 Song.part.flac"></label>
+<button class="dashboard-button">Check name</button>
+{% if preview %}<p role="status">{% if preview.message %}{{ preview.message }}{% elif preview.hidden %}Excluded because the name begins with a dot.{% elif preview.excluded %}Excluded by {{ preview.matches|join:", " }}{% else %}No exclusion matched. Format and other discovery checks still apply.{% endif %}</p>{% endif %}
+</form></details>{% endif %}</article>
+

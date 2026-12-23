@@ -1,0 +1,31 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page">
+<h1 class="h3">Review {% if clear %}override removal{% else %}change{% endif %}</h1>
+<section class="detail-panel">
+<h2 class="text-break">{{ output|default:name }}</h2>
+{% if copy_from %}<p>Copy the saved or default metadata and artwork policy from <strong>{{ copy_from }}</strong> to <strong>{{ output }}</strong>. Unsaved form edits are excluded. Only the destination changes.</p>{% endif %}
+<p>{{ old_source }} → <strong>{{ new_source }}</strong></p>
+{% if changes %}
+<div class="table-responsive"><table class="table"><thead><tr><th>Setting</th><th>Current</th><th>Proposed</th></tr></thead>
+<tbody>{% for label,old,new in changes %}<tr><th scope="row">{{ label }}</th><td class="text-break">{{ old|default:"Empty" }}</td><td class="text-break">{{ new|default:"Empty" }}</td></tr>{% endfor %}</tbody></table></div>
+{% else %}<p>Policy values stay the same. Only the saved configuration is affected.</p>{% endif %}
+{% if output %}<p>This applies to future output and explicit updates. No files will be queued. Positive kB targets take priority over dimensions when selecting artwork. Force Remove and Ignore do not select images.</p>{% else %}<p>{{ help }}</p>{% endif %}
+{% if estimate %}
+<section class="detail-panel"><h2>Estimated effect on recent decisions</h2>
+<p>{{ estimate.measured }} of the latest {{ estimate.total }} decisions had a proposal with saved profile evidence.</p>
+{% if estimate.measured %}<p>{{ estimate.passed }} would pass the proposed profile checks. {{ estimate.additional }} previous reviews would newly pass and {{ estimate.held }} proposals would newly require review compared with current settings.</p>{% endif %}
+<p class="detail-help">Up to 500 first decisions. The same proposals and tracklists are compared without repeating discovery, assignment or source checks. Other safeguards can still require review. Saving this change queues no work.</p></section>
+{% endif %}
+{% if automation %}
+  {% if name == 'IDENTIFY_WATCH_RETRY' %}<p class="alert alert-warning">Enabling automatic reconsideration lets new evidence queue pending identities without another confirmation. Normal processing can retain files and publish eligible albums. Previously approved and dismissed cases stay protected.</p>
+  {% elif name == 'IDENTITY_REVIEW_ACTION' %}<p>Full tracklists can add more alternatives to a review. A person must still choose the placement.</p>
+  {% else %}<p class="alert alert-warning">Playback-only rules can save an identified file to Jellyfin without another approval. Failed scans still require review. Existing pending reviews and lossless eligibility stay unchanged.</p>{% endif %}
+{% endif %}
+{% if path %}<p class="alert alert-warning">No files will move. {% if name == 'BACKUP_DIRECTORY_PATH' %}Existing archives stay in their current directory.{% else %}The next inventory will reconcile permanent locations.{% endif %}Processing must remain paused and drained.</p>{% endif %}
+<p class="detail-help">Review expires in 15 minutes. Current values and safeguards are checked again at confirmation.</p>
+<form data-cf-final data-cf-status="{% url 'settings' %}#{{ anchor }}" method="post" class="dashboard-actions">{% csrf_token %}
+<input type="hidden" name="name" value="{{ name }}"><input type="hidden" name="output" value="{{ output }}">
+<input type="hidden" name="ticket" value="{{ ticket }}">
+<button class="dashboard-button dashboard-button-primary">{% if clear %}Confirm removal{% else %}Confirm change{% endif %}</button>
+<a class="dashboard-button" href="{% url 'settings' %}#{{ anchor }}">Cancel</a></form>
+</section></div>{% endblock %}

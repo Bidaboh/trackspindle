@@ -1,0 +1,1 @@
+{% if value.error %}<p class="dn-warning">{{ value.error }}</p>{% else %}<code class="dn-path"><span>{{ root }}{% if root != '/' %}/{% endif %}</span>{% for part,changed in value.parts %}{% if changed %}<mark>{{ part }}</mark>{% else %}{{ part }}{% endif %}{% if not forloop.last %}/<wbr>{% endif %}{% endfor %}</code>{% endif %}

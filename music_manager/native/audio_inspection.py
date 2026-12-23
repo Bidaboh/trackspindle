@@ -125,6 +125,13 @@ def inspect(request, pk, kind, track=None):
             sources = (duplicates.eligible(config).filter(track_id=track) if kind == 'duplicate'
                        else Location.objects.filter(present=True, role__in=ROLES))
             loc = get_object_or_404(sources.select_related('asset'), pk=pk)
+            if kind in ('file','duplicate') and 'expected_generation' in request.POST and (
+                request.POST.get('expected_generation') != str(loc.generation)
+                or request.POST.get('expected_asset') != str(loc.asset_id or '')
+                or request.POST.get('expected_track') != str(loc.track_id or '')
+                or request.POST.get('expected_signature') != loc.signature
+            ):
+                return error('Catalog observation changed. Refresh the source before inspecting.')
             path = checked_path(loc, config)
             if not observation_matches(path.stat(), loc.signature, loc.portable_signature):
                 return error('Source changed. Reconcile before inspecting it.')

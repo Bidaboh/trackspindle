@@ -1,0 +1,47 @@
+{% if editable %}<details class="detail-panel" id="manual"><summary>Enter a manual value · {{ spec.label }}</summary>
+<p>Manual values take precedence over provider evidence and optional category settings, but never bypass identity, rights, safety or format support.</p>
+<form data-confirm data-editor method="post">{% csrf_token %}<input type="hidden" name="action" value="edit"><input type="hidden" name="field" value="{{ field }}"><input type="hidden" name="expected" value="{{ selected.pk|default_if_none:'' }}">
+{% if field == 'movementnumber' or field == 'movementtotal' %}<p>Enter one positive whole number. A total is written only with a movement number at or below that total.</p>
+{% elif field == 'showmovement' %}<p>Enter Yes or No. Yes may cause compatible players to display work and movement rather than the ordinary track title; no track title is changed. No flag is inferred from a relationship or an inherited tag.</p>
+{% elif spec.kind == 'performer_credit' %}
+<label>Input format <select name="credit_mode"><option value="people">People and roles</option><option value="json">Advanced JSON</option></select></label>
+<div data-rows>
+{% for credit in entry_rows %}<div class="cme-tools"><label>Name <input name="person" value="{{ credit.name }}"></label><label>Role <input name="role" value="{{ credit.role }}" {% if field == 'contributor_credit' %}list="roles"{% endif %}></label></div>{% endfor %}
+<div class="cme-tools" data-blank><label>Name <input name="person"></label><label>Role <input name="role" {% if field == 'contributor_credit' %}list="roles"{% endif %}></label></div>
+<button type="button" class="dashboard-button" data-add hidden>Add another person</button>
+<p class="small">Leave both boxes empty to omit a row. Saving replaces the full list. Only the selected input format is saved.</p>
+{% if field == 'contributor_credit' %}<datalist id="roles">{% for role in roles %}<option value="{{ role }}"></option>{% endfor %}</datalist><details><summary>Supported contributor roles</summary><p>{{ roles|join:", " }}</p><p>Unsupported roles keep the list in the catalog.</p></details>{% endif %}</div>
+<details data-json><summary>Advanced JSON</summary><label>People and roles, for example [{"name":"Avery","role":"guitar"}]<textarea class="form-control" name="values" rows="6">{{ raw }}</textarea></label></details>
+{% elif field == 'timed_lyrics' or field == 'lyrics_detail' %}
+<label>Input format <select name="lyric_mode">
+{% if lyric %}<option value="tracks" selected>Language tracks</option>{% endif %}
+<option value="json" {% if not lyric %}selected{% endif %}>Advanced JSON</option>
+</select></label>
+<p class="small">Save replaces the full set using the selected input format. The previous version stays in history. Use three letters such as eng, spa or und. Give each language and description pair a unique combination. ID3 supports multiple tracks. Other targets with a single slot withhold competing tracks.</p>
+{% for row in lyric %}
+<fieldset class="mb-3"><legend class="h6">{% if forloop.last %}Add a track{% if not forloop.first %} (optional){% endif %}{% else %}Track {{ forloop.counter }}{% endif %}</legend>
+<label>Language <input name="lyric_language" value="{{ row.lang }}" placeholder="und" size="4" maxlength="3"></label>
+<label>Description <input name="lyric_description" value="{{ row.description }}"></label>
+<label class="d-block">{% if field == 'timed_lyrics' %}Timed LRC{% else %}Lyrics{% endif %}<textarea class="form-control" rows="5" name="lyric_body">{{ row.body }}</textarea></label>
+{% if not forloop.last %}<label><input type="checkbox" name="remove_lyric" value="{{ forloop.counter0 }}"> Remove this track from the selection</label>{% endif %}
+</fieldset>{% endfor %}
+<details data-json {% if not lyric %}open{% endif %}><summary>Advanced JSON values</summary>
+<p class="small">Enter a list with lang, description and {% if field == 'timed_lyrics' %}entries containing ms and text{% else %}text{% endif %} for each track. Choose Advanced JSON above to save this list.</p>
+<label class="d-block">JSON <textarea name="values" rows="6" class="form-control">{{ raw }}</textarea></label></details>
+{% elif spec.label == 'Lyrics' or spec.label == 'Synchronized lyrics' or spec.label == 'Music notes' %}<p class="small">Enter the text as it should appear.</p>
+{% elif multitext %}<p>Use one box per value. Clear a box to omit it.</p>{% elif spec.kind == 'text' or spec.kind == 'url' %}<p class="small">Enter one value per line{% if not spec.multiple %}; this field accepts only one value{% endif %}.</p>{% endif %}
+{% if field == 'timed_lyrics' or field == 'syncedlyrics' %}<p class="small">Start each LRC line with a timestamp such as [01:23.456]. Repeated timestamps are supported. An optional first line [offset:+250] moves all timestamps 250 ms earlier. A negative offset moves them later. For word timing, use one line time and ordered absolute word times, for example [00:10.000]First &lt;00:10.450&gt;second. Preserve spaces between words. Repeated line times apply only to plain LRC.</p>{% endif %}
+{% if spec.category == 'lyrics_notes' %}<p class="small">Only enter text you are authorized to use. Share copies require an approved catalog source. Embedded lyrics alone do not grant permission to share.</p>{% endif %}
+{% if spec.kind == 'boolean' %}
+<label>Value <select name="values" required><option value="">Choose…</option><option {% if raw == 'True' %}selected{% endif %}>Yes</option><option {% if raw == 'False' %}selected{% endif %}>No</option></select></label>
+{% elif spec.kind == 'integer' %}<label>{{ spec.label }} <input name="values" type="number" min="{% if field == 'movementtotal' or field == 'movementnumber' %}1{% else %}0{% endif %}" step="1" required value="{{ raw }}"></label>
+{% elif spec.kind == 'date' %}<label>Date · YYYY, YYYY-MM or YYYY-MM-DD <input name="values" required value="{{ raw }}"></label>
+{% elif multitext %}
+<input type="hidden" name="multi" value="1"><div data-rows>
+{% for v in entry_rows %}<label>Value {{ forloop.counter }} <textarea name="entry" rows="1" class="form-control">{{ v }}</textarea></label>{% endfor %}
+<label data-blank>Additional value <textarea name="entry" rows="1" class="form-control"></textarea></label>
+<button type="button" class="dashboard-button" data-add hidden>Add another value</button></div>
+{% elif field != 'timed_lyrics' and field != 'lyrics_detail' and spec.kind != 'performer_credit' %}<label class="d-block">Values <textarea name="values" rows="6" class="form-control" required>{{ raw }}</textarea></label>{% endif %}
+<p><label><input type="checkbox" name="authorized" value="1"> I confirm I am authorized to embed and distribute these values in configured outputs.</label> Without confirmation the manual choice is retained in the catalog and withheld from output.</p>
+ <button class="dashboard-button dashboard-button-primary" {% if blockers %}disabled{% endif %}>Review manual change</button>
+</form></details>{% endif %}

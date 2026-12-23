@@ -1,9 +1,10 @@
 """Durable evidence, conservative identity and recoverable initial retention."""
 from pathlib import Path
 from django.db import transaction,connections
-from . import audio, acoustic, pcm, identity, queue, retention, local_identity, acoustid, upgrades, metadata
+from . import catalog_agreement, album_consensus, identification_wait, identification_stats, matching, disc_evidence, album_context, identification_policy, identifiers
+from . import identity_progress, catalog_search, section_audio, audio, acoustic, pcm, identity, queue, retention, local_identity, acoustid, upgrades, metadata, worker_runtime
 from .discovery import checked_path, observation_matches
-from .models import AudioAsset, Evidence, Location, Review, ReviewCandidate, FileOperation, Track, Edition, Event
+from .models import Control, MaintenanceEvent, AudioAsset, Evidence, Location, Review, ReviewCandidate, FileOperation, Track, Edition, Event
 
 @transaction.atomic
 def persist_analysis(job,data):
@@ -39,6 +40,7 @@ def persist_analysis(job,data):
                                          'lossless':dict(asset.quality['lossless'])}
     else:
         data.pop('retention_quality_basis',None)
+    section_audio.store(asset,data.get('sections'))
     acoustic.store(asset,data.get('fingerprint'))
     loc=Location.objects.select_for_update().get(pk=row.location_id)
     if loc.generation==row.generation and loc.signature==row.signature and loc.present:
@@ -49,10 +51,26 @@ def persist_analysis(job,data):
 @transaction.atomic
 def save_candidates(job,options,reason,local):
     row=queue.owned(job)
-    review,_=Review.objects.get_or_create(job=row,state='preparing',defaults={'reason':reason})
     def key(e):return ('local',e['local_track_id']) if e.get('local_track_id') else ('provider',e.get('release_id'),e.get('track_id'))
-    existing={key(c.evidence) for c in review.reviewcandidate_set.all()}
-    ReviewCandidate.objects.bulk_create([ReviewCandidate(review=review,evidence=o,score=o['score']) for o in options if key(o) not in existing])
+    fresh={key(o):o for o in options}
+    preparing=Review.objects.filter(job=row,state='preparing')
+    if local.get('rejected_releases'):
+        # A previous approval of now-invalid provider evidence remains in
+        # history, but cannot be automatically selected on a later retry.
+        Review.objects.filter(job=row,state='approved').update(state='retrying')
+    review=preparing.order_by('-created_at','-pk').first()
+    existing={key(c.evidence):c.evidence for c in review.reviewcandidate_set.all()} if review else {}
+    if not review or review.reason!=reason or existing!=fresh:
+        # Preserve the old candidate/decision history and held source. A
+        # rejected or changed release must not remain selectable in the new
+        # review just because an earlier read-only attempt prepared it.
+        preparing.update(state='retrying')
+        review=Review.objects.create(job=row,state='preparing',reason=reason)
+        ReviewCandidate.objects.bulk_create([ReviewCandidate(review=review,evidence=o,score=o['score']) for o in fresh.values()])
+    for candidate in fresh.values():
+        if candidate.get('association'):
+            Event.objects.create(job=row,kind='association_used',message='Scoped suggestion available',
+                data={**candidate['association'],'review':str(review.pk)})
     Evidence.objects.create(job=row,kind='local_identity',payload=local)
     return review
 
@@ -61,6 +79,7 @@ def verified_source(path,expected):
         return path
     return None
 
+@worker_runtime.decorate('Locate and check original source', lambda _: 'Source located')
 def source_for(job,config,*,require_digest=False):
     expected=(job.result.get('analysis') or {}).get('sha256')
     asset_id=job.result.get('asset_id')
@@ -127,7 +146,7 @@ def finish(job,state,step,extra=None):
             row.result={**row.result,**extra}
         queue.finish_locked(row,state)
 
-def review_source(job,config,review,asset,path):
+def review_source(job,config,review,asset,path,*,automatic=None,defer=False):
     old_hold=Review.objects.filter(job=job,held_location__isnull=False,state__in=['retrying','approved','preparing']).exclude(pk=review.pk).order_by('-created_at').first()
     if old_hold and Path(old_hold.held_location.root)/old_hold.held_location.relative_path==path:
         Review.objects.filter(pk=review.pk).update(held_location=old_hold.held_location)
@@ -135,14 +154,48 @@ def review_source(job,config,review,asset,path):
         loc=retention.retain(job,path,'hold',f'.review-hold/{review.pk}/{asset.sha256}{Path(job.location.relative_path).suffix.lower()}',asset,config)
         Review.objects.filter(pk=review.pk).update(held_location=loc)
     elif job.kind!='adopt' and config['REVIEW_RETENTION']=='hold':
-        return finish(job,'blocked','retention_disabled',{'asset_id':str(asset.pk)})
+        # The identity review may not have a current accepted placement.
+        # Do not route its later retry through the retained-track shortcut.
+        step='retention_disabled' if review.reason.startswith('Quality') else 'review_hold_disabled'
+        return finish(job,'blocked',step,{'asset_id':str(asset.pk),'review_id':str(review.pk)})
+    # Apply an opt-in decision only after ordinary source protection succeeds.
+    # All source I/O remains outside the database transaction.
+    if automatic:
+        path = source_for(job,config,require_digest=True)
     with transaction.atomic():
+        if automatic:
+            from .configuration import effective
+            control=Control.objects.select_for_update().get(pk=1)
+            if (control.review_sweeping or control.paused or effective()!=config
+                    or MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists()):
+                automatic=None
         row=queue.owned(job)
+        current=Review.objects.select_for_update().get(pk=review.pk,job=row,state='preparing')
         Review.objects.filter(job=row,state__in=['retrying','approved']).exclude(pk=review.pk).update(state='resolved')
-        Review.objects.filter(pk=review.pk).update(state='pending')
+        row.result={**row.result,'asset_id':str(asset.pk),'review_id':str(review.pk),
+                    'identification_policy':identification_policy.snapshot(config)}
+        if not current.reason.startswith('Quality') and identification_wait.retry_provider(
+                row,current,config,row.result.get('analysis',{})):
+            return
+        if defer and not current.reason.startswith('Quality') and 'album_wait' not in row.result:
+            return identification_wait.defer(row,current)
+        if automatic and row.kind=='raw' and row.result.get('track_id') and current.reason.startswith('Quality'):
+            decision={**automatic,'review':str(current.pk),'asset':str(asset.pk),'track':str(row.result['track_id'])}
+            current.state='approved'
+            current.reason='Quality review · automatic playback only · '+automatic['verdict']
+            current.save(update_fields=['state','reason','updated_at'])
+            Event.objects.create(job=row,kind='review_decision',message='Automatic playback only under '+automatic['rule'],
+                                 data={**decision,'origin':'policy'})
+            Evidence.objects.create(job=row,kind='automatic_review',payload=decision)
+            queue.checkpoint(job,'retaining',85,{**row.result,'source':str(path),'automatic_playback_only':decision})
+            return path
+        current.state='pending'
+        current.save(update_fields=['state','updated_at'])
         row.step='quality_review' if review.reason.startswith('Quality') else 'identity_review'
+        if row.step=='identity_review':
+            identification_stats.record(row)
+            identity_progress.record(row,review=current)
         row.progress=100
-        row.result={**row.result,'asset_id':str(asset.pk),'review_id':str(review.pk)}
         queue.finish_locked(row,'review')
 
 def process(job,config):
@@ -170,25 +223,94 @@ def process(job,config):
                 if not job.result.get('metadata_copies'):raise
                 path=None  # Already staged roles can recover without raw.
         return retain_track(job,config,asset,track,path)
+    if identification_wait.still_waiting(job,config):
+        return
     data=job.result.get('analysis')
     path=source_for(job,config)
     if not data or data.get('version')!=2:
-        queue.checkpoint(job,'analyzing_audio',10,{})
+        queue.checkpoint(job,'analyzing_audio',10,{k:v for k,v in job.result.items() if k in ('asset_id','prior_disc')})
         connections.close_all()
         data=audio.analyze(path,config)
-        queue.checkpoint(job,'audio_analyzed',55,{'analysis':data})
+        queue.checkpoint(job,'audio_analyzed',55,{**job.result,'analysis':data})
     if retention.digest(path)!=data['sha256']:
         raise ValueError('Source changed since analysis')
+    if job.kind == 'raw':
+        from .musicbrainz_policy import raw_pass
+        with raw_pass():
+            return identify_source(job, config, path, data)
+    return identify_source(job, config, path, data)
+
+
+def identify_source(job, config, path, data):
     # Use the observed original name, not an opaque held-file name.
-    data['filename']=local_identity.filename(Path(job.location.root)/job.location.relative_path)
-    if 'acoustid' not in data:
-        data['acoustid']=acoustid.collect(config,path,data['technical'].get('duration_ms',0))
-        queue.checkpoint(job,'audio_analyzed',60,{'analysis':data})
-    asset=persist_analysis(job,data)
-    acoustic_matches=acoustic.candidates(data.get('fingerprint'),asset.pk)
-    exact=local_identity.matches(asset,data,job.location_id,acoustic_matches)
-    local_choice=local_identity.choose(exact,data)
+    data = {**data, 'filename': local_identity.filename(job.location.relative_path, data['tags'])}
+    from .discovery import identification_scope
+    data['original_folder']=identification_scope(job.location.role,job.location.root,job.location.relative_path)
     approved=Review.objects.filter(job=job,state='approved').first()
+    if not approved:
+        data.pop('album_context', None)
+    data['identifiers'] = identifiers.claims(data['tags'])
+    previous_disc = data.get('disc_evidence',{})
+    saved=job.result.get('prior_disc') or {}
+    if saved.get('sha256')==data['sha256'] and not previous_disc.get('claims'):
+        previous_disc=saved['disc']
+    disc = disc_evidence.collect(job,config,path,data['tags'])
+    if disc.get('held') and not previous_disc.get('claims'):
+        previous_disc=Evidence.objects.filter(job=job,kind='audio_analysis_v2',
+            payload__sha256=data['sha256'],payload__disc_evidence__claims__0__isnull=False
+        ).order_by('-pk').values_list('payload__disc_evidence',flat=True).first() or {}
+    if disc.get('held') and previous_disc.get('claims'):
+        disc = {**previous_disc, 'held':True, 'historical':True}
+    data['disc_evidence'] = disc
+    policy = identification_policy.snapshot(config)
+    sections_enabled=policy['IDENTIFY_LOCAL_ACOUSTIC'] and policy['IDENTIFY_SECTIONS']
+    if not sections_enabled:
+        data.pop('sections',None)
+    if sections_enabled and not approved and not data.get('sections'):
+        data['sections']=worker_runtime.run('Fingerprint audio sections',section_audio.analyze,
+            path,data['technical']['duration_ms'],result=lambda v:v['status'])
+        if retention.digest(path)!=data['sha256']:
+            raise ValueError('Source changed during section analysis')
+    prior=data.get('acoustid') or {}
+    if not approved and policy['IDENTIFY_ACOUSTID'] and (
+            not prior or prior.get('transient') or prior.get('status')=='cooldown'):
+        data['acoustid']=worker_runtime.run('AcoustID recording lookup', acoustid.collect, config,path,data['technical'].get('duration_ms',0),result=lambda _: 'Lookup returned')
+    queue.checkpoint(job,'audio_analyzed',60,{**job.result, 'analysis':data})
+    asset=worker_runtime.run('Save audio evidence',persist_analysis,job,data,result=lambda _: 'Evidence saved')
+    acoustic_matches=[]
+    if policy['IDENTIFY_LOCAL_ACOUSTIC']:
+        matches=worker_runtime.run('Compare acoustic fingerprints',acoustic.candidates,data.get('fingerprint'),asset.pk,result=lambda v:f'{len(v)} matches')
+        if sections_enabled:
+            matches=section_audio.combine(data.get('sections'),asset.pk,matches)
+        if data.get('sections'):
+            data['sections']['conflicts']=[v for v in matches if v.get('conflicting')]
+        acoustic_matches=[v for v in matches if not v.get('conflicting') and v['similarity'] >= policy['IDENTIFY_LOCAL_SIMILARITY']/100]
+    exact=worker_runtime.run('Compare local recording evidence',local_identity.matches,asset,data,job.location_id,acoustic_matches,result=lambda v:f'{len(v)} matches')
+    local_choice=local_identity.choose(exact,data)
+    if not approved and not local_choice:
+        local_choice=catalog_agreement.local(exact,data,policy)
+    known=[]
+    if policy['IDENTIFY_CATALOG'] and not approved and not local_choice:
+        known,local_choice=catalog_search.find(data,policy,exact)
+    if policy['IDENTIFY_FILENAME_HINTS']:
+        for option in exact+known+([local_choice] if local_choice and local_choice not in exact else []):
+            option['title_relation']=matching.title_relation(
+                data['filename'].get('title_hint'),option['text']['title'])
+            option['filename_conflicts']=[key for key,value in option['text'].items()
+                if matching.compare_tag(key,data['filename'].get(
+                    {'tracknumber':'track','discnumber':'disc','date':'year'}.get(key,key)+'_hint'),value) is False]
+    if local_choice and local_choice['method'] in ('exact_bytes','exact_pcm'):
+        identical = local_choice['exact_bytes']
+        if ((identical and not policy['IDENTIFY_EXACT_BYTES']) or
+                (not identical and (not policy['IDENTIFY_EXACT_PCM']
+                                    or local_choice['duration_delta_ms'] > policy['IDENTIFY_DURATION_MS']))):
+            local_choice = None
+    if local_choice and not approved and catalog_agreement.local_block(local_choice,data,policy):
+        local_choice=None
+    rejected_releases=[]
+    context = None
+    if not approved:
+        context = album_context.collect(job,asset,data,exact,policy)
     if approved:
         decision=approved.reviewdecision_set.order_by('-created_at','-pk').first()
         if not decision or not decision.decision.get('candidate'):
@@ -197,87 +319,250 @@ def process(job,config):
         options=[choice];reason=''
     elif local_choice:
         choice=local_choice
-        options=[];reason=''
+        options=exact+known;reason=''
     else:
         try:
-            options,choice,reason=identity.candidates(config,data)
+            options,choice,reason=worker_runtime.run('Search MusicBrainz placements',identity.candidates,config,data,rejections=rejected_releases,context=context,result=lambda v:f'{len(v[0])} candidates')
         except (OSError,ValueError,identity.release_pages.DiscoveryError) as exc:
-            if not exact:raise
+            if isinstance(exc, identity.providers.ProviderWait) and not exc.requested:
+                # Preserve the normal source hold before deferring an unresolved placement.
+                context[1]['shared_cooldown'] = True
+            context[1]['incomplete']=True
+            temporary=isinstance(exc,OSError) and (not hasattr(exc,'code') or exc.code in identity.providers.TRANSIENT)
+            if temporary:
+                context[1]['temporary_provider']='musicbrainz'
+            elif not exact and not known:
+                raise
             options,choice,reason=[],None,'Provider unavailable or incomplete; local placements require review'
             Evidence.objects.create(job=job,kind='provider_incomplete',payload={'error':str(exc)[:1000]})
-        # An inconsistent exact local placement is not overridden by an automatic provider decision.
-        if choice and any(v['method'] in ('exact_bytes','exact_pcm') for v in exact):
+        # A common recording alone cannot authorize an edition.
+        if choice and not catalog_agreement.reconcile(exact,choice,data,policy):
+            context[1]['catalog_agreement']='Recording or placement could not be reconciled'
             choice=None
             reason='Local exact audio and provider placement need comparison'
-        options=exact+options
+        options=exact+known+options
+    if context:
+        summary=context[1]
+        summary['provider_retries']=job.result.get('provider_retries',0)
+        summary['second_pass']='album_wait' in job.result
+        summary['profile']=policy['IDENTIFY_PROFILE']
+        summary['limits']=identification_policy.limits(policy)
+        for option in options or exact:
+            identification_policy.assess(option,data)
+            option['version_conflict']=matching.version_conflict(data['tags'],option['text']['title'])
+        if choice:
+            if choice not in options:
+                options.append(choice)
+            choice['version_conflict']=matching.version_conflict(data['tags'],choice['text']['title'])
+            if 'assessment' not in choice:
+                identification_policy.assess(choice,data)
+            if choice.get('catalog_basis'):
+                summary['catalog_agreement']=choice.get('catalog_agreement','Exact audio and embedded edition agree')
+            summary['assessment']=choice['assessment']
+            summary['gate_input']=identification_stats.gate_input(choice,data,summary)
+            summary['profile_preview']=identification_stats.compare_profiles(policy,summary['gate_input'])
+            block=catalog_agreement.final_reason(choice,data,policy,summary)
+            if block:
+                choice=None
+                reason=block
+        if choice:
+            summary['route']=choice.get('route') or choice.get('method')
+        summary['acoustic_status']=(data.get('acoustid',{}).get('status','unavailable')
+                                    if policy['IDENTIFY_ACOUSTID'] else 'disabled')
+        summary['diagnostics']=identification_stats.diagnose(data,options,reason,summary)
+        summary['engine']=42
+        identity.edition_evidence.describe(options,data,summary)
+        summary['matching_assets']=[hit['asset_id'] for hit in acoustic_matches[:64]]
+        summary['recording_support']=max((v.get('distinct_audio',0) for v in exact),default=0)
+        summary['focus']=identification_stats.focus(options,summary,reason)
+        summary['special']=identification_stats.special(data)
+        summary['attempt']=job.attempts
+        summary['decision']=reason if not choice else 'Independent placement requirements met'
+    if data.get('sections'):
+        data['sections']['matches']=[hit for hit in acoustic_matches if hit.get('section_scores')]
     local={'byte_asset':str(asset.pk),'pcm_matches':list(AudioAsset.objects.filter(pcm_sha256=asset.pcm_sha256).exclude(pk=asset.pk).values_list('pk',flat=True)[:64]) if asset.pcm_sha256 else [],
            'acoustic_matches':acoustic_matches}
     local['pcm_matches']=[str(v) for v in local['pcm_matches']]
+    if context:
+        local['album_context']=context[1]
+        data['album_context']=context[1]
+        queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
+    local['identification_policy']=policy
     local['catalog_matches']=exact
     local['acoustid']=data.get('acoustid',{})
     local['filename']=data.get('filename',{})
     if choice:
-        if retention.digest(path)!=data['sha256']:
-            raise ValueError('Source changed during provider identification')
-        if choice.get('local_track_id'):
-            track=Track.objects.select_related('edition__album_artist').get(pk=choice['local_track_id'])
-        else:
-            release=identity.release_detail(config,choice['release_id'])
-            if release is None:
-                raise ValueError('Selected release unavailable')
-            track=identity.register(release,choice)
+        if context and choice.get('catalog_basis'):
+            catalog_agreement.recheck(choice,asset,job.location_id,data,policy)
+        if not choice.get('local_track_id'):
+            release_id=choice['release_id']
+            rejected_reason=None
+            try:
+                release=identity.release_detail(config,release_id)
+                if release is None:
+                    rejected_reason='Release not found'
+                else:
+                    if context and choice.get('country_peers'):
+                        for peer, expected in choice['country_peers'].items():
+                            if peer == release_id:
+                                continue
+                            cached = identity.release_detail(config,peer,cache_only=True)
+                            if not cached or identity.manifest_key(cached) != expected:
+                                raise identity.SelectedPlacementError('Country alternatives changed')
+                    if context and choice.get('manifest_key')!=identity.manifest_key(release):
+                        raise ValueError('Release details changed during identification. Retry with the latest evidence.')
+            except identity.ReleaseEvidenceError as exc:
+                rejected_reason=str(exc)
+            except identity.providers.InvalidResponse:
+                rejected_reason='Invalid or mismatched provider response'
+            except identity.SelectedPlacementError:
+                rejected_reason='Selected placement changed or disappeared'
+            if rejected_reason:
+                # Never register partial data, accept another candidate
+                # automatically, or repeat the same invalid selection. Old
+                # review approvals remain in history; the new review requires
+                # a fresh decision and preserves other valid alternatives.
+                identity.record_rejection(rejected_releases,release_id,rejected_reason)
+                options=[o for o in options if o.get('release_id')!=release_id]
+                choice=None
+                reason='Selected release is incomplete or has changed. Compare valid placements or identify manually.'
+    if context and rejected_releases and not choice:
+        context[1].update(incomplete=True,decision=reason,focus=reason,route='')
+        context[1]['diagnostics']=identification_stats.diagnose(data,options,reason,context[1])
+        queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
+    local['rejected_releases']=rejected_releases
+    if choice:
         # Provider lookup can outlive the original observation. An adoption
         # must still describe this exact permanent file at commit time.
         if job.kind=='adopt':
             source_for(job,config,require_digest=True)
-        with transaction.atomic():
-            row=queue.owned(job)
-            loc=Location.objects.select_for_update().get(pk=row.location_id)
-            current=loc.generation==row.generation and loc.signature==row.signature and loc.present
-            if row.kind=='adopt' and (not current or loc.asset_id!=asset.pk):
-                raise ValueError('Permanent file changed during identification. Reconcile before retrying.')
-            if current:
-                loc.track=track;loc.save(update_fields=['track','updated_at'])
-            Evidence.objects.create(job=row,kind='identity',payload={'selected':choice,'alternatives':options,'local':local})
-            if row.kind=='adopt':
-                Review.objects.filter(job=row,state__in=['approved','retrying']).update(state='resolved')
-                Edition.objects.filter(pk=track.edition_id).update(publication_dirty=True)
-                row.step='adopted_identity';row.progress=100
-                row.result={**row.result,'asset_id':str(asset.pk),'track_id':str(track.pk)}
-                queue.finish_locked(row,'succeeded')
-                return
-        queue.checkpoint(job,'retaining',85,{'analysis':data,'asset_id':str(asset.pk),'track_id':str(track.pk),'source':str(path)})
-        return retain_track(job,config,asset,track,path)
+        elif retention.digest(path)!=data['sha256']:
+            raise ValueError('Source changed before registration')
+        try:
+            with transaction.atomic():
+                row=queue.owned(job)
+                if context and choice.get('consensus_jobs'):
+                    album_consensus.fence(choice,context[0],row.location_id)
+                loc=Location.objects.select_for_update().get(pk=row.location_id)
+                current=loc.generation==row.generation and loc.signature==row.signature and loc.present
+                if row.kind=='adopt' and (not current or loc.asset_id!=asset.pk):
+                    raise ValueError('Permanent file changed during identification. Reconcile before retrying.')
+                identity.lock_key('native-catalog-identity')
+                if context:
+                    from .configuration import effective
+                    if identification_policy.snapshot(effective())!=policy:
+                        raise ValueError('Identification policy changed. Retry with current settings.')
+                    if choice.get('catalog_basis'):
+                        catalog_agreement.recheck(choice,asset,job.location_id,data,policy)
+                    elif choice.get('method')=='catalog_lookup':
+                        _,fresh=catalog_search.find(data,policy,local_identity.matches(asset,data,job.location_id))
+                        if not fresh or fresh['local_track_id']!=choice['local_track_id']:
+                            raise identity.SelectedPlacementError('Catalog candidates changed')
+                    elif choice.get('method') in ('exact_bytes','exact_pcm'):
+                        current_exact=local_identity.choose(local_identity.matches(asset,data,job.location_id),data)
+                        if not current_exact or current_exact['local_track_id']!=choice['local_track_id']:
+                            raise ValueError('Exact placements changed. Retry identification.')
+                    if catalog_agreement.final_reason(choice,data,policy,context[1]):
+                        raise ValueError('Identity evidence changed before commit.')
+                if choice.get('local_track_id'):
+                    track=Track.objects.select_for_update(of=('self',)).select_related('edition__album_artist','recording__artist').get(pk=choice['local_track_id'])
+                    if (local_identity.text_for(track)!=choice['text'] or
+                            str(track.recording_id)!=choice.get('recording_uuid',str(track.recording_id))):
+                        raise identity.SelectedPlacementError('Local placement changed')
+                else:
+                    track=identity.register(release,choice)
+                if current:
+                    loc.track=track;loc.save(update_fields=['track','updated_at'])
+                if not approved:
+                    identification_stats.record(row,choice,track.pk)
+                    if context and current:
+                        album_consensus.remember(row,choice)
+                elif decision.actor_id:
+                    identification_stats.revision(row,track.pk)
+                identity_progress.record(row,choice=choice,manual=bool(approved))
+                Evidence.objects.create(job=row,kind='identity',payload={'selected':choice,'alternatives':options,'local':local})
+                if row.kind=='adopt':
+                    Review.objects.filter(job=row,state__in=['approved','retrying']).update(state='resolved')
+                    Edition.objects.filter(pk=track.edition_id).update(publication_dirty=True)
+                    row.step='adopted_identity';row.progress=100
+                    row.result={**row.result,'asset_id':str(asset.pk),'track_id':str(track.pk)}
+                    queue.finish_locked(row,'succeeded')
+                    return
+                queue.checkpoint(job,'retaining',85,{'analysis':data,'identification_policy':policy,'asset_id':str(asset.pk),'track_id':str(track.pk),'source':str(path)})
+        except identity.SelectedPlacementError:
+            reason='Catalog placement changed or has competing mappings. Compare the current evidence.'
+            if choice.get('release_id'):
+                identity.record_rejection(rejected_releases,choice['release_id'],'Selected placement changed or disappeared')
+            elif approved:
+                local['rejected_releases']=[{'reason':'Local placement changed'}]
+            if context:
+                context[1].update(incomplete=True,decision=reason,focus=reason,route='')
+                context[1]['diagnostics']=identification_stats.diagnose(data,options,reason,context[1])
+                queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
+            options=[o for o in options if o is not choice]
+            choice=None
+        else:
+            return retain_track(job,config,asset,track,path)
+    defer=bool(context and not rejected_releases and identification_wait.should_defer(job,config,context[1]))
+    from .associations import annotate
+    local['association_notice']=annotate(options,data,None if rejected_releases else config)
+    if context and any(o.get('association') for o in options):
+        summary['focus']='A saved rule suggests a placement. Compare its credit, disc and position before approval.'
+        summary['diagnostics']=identification_stats.diagnose(data,options,reason,summary)
+        queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
     if job.kind=='adopt':
         # Ambiguous candidates must also belong to the bytes still present.
         source_for(job,config,require_digest=True)
         Evidence.objects.create(job=job,kind='adoption_unresolved',payload={'options':options,'reason':reason,'local':local})
         review=save_candidates(job,options,'Existing permanent file: '+reason,local)
-        return review_source(job,config,review,asset,path)
+        return review_source(job,config,review,asset,path,defer=defer)
     review=save_candidates(job,options,reason,local)
-    return review_source(job,config,review,asset,path)
+    return review_source(job,config,review,asset,path,defer=defer)
 
+@worker_runtime.decorate('Retain eligible audio')
 def retain_track(job,config,asset,track,source):
     if not config['MEDIA_WRITE_ENABLED']:
         return finish(job,'blocked','retention_disabled')
     lossless_eligible=upgrades.eligible_lossless(asset)
     native_lossy=upgrades.lossy(asset)
     manual_playback=bool(job.result.get('manual_playback_only')) and Review.objects.filter(job=job,state='approved',reviewdecision__decision__action='playback_only').exists()
-    if not lossless_eligible and not native_lossy and not manual_playback:
+    decision=job.result.get('automatic_playback_only')
+    playback_only=manual_playback
+    if decision:
+        # A resumed decision stays restricted to the same source and placement,
+        # even if a later scan or a settings change would produce another result.
+        if (job.kind!='raw' or decision.get('asset')!=str(asset.pk) or decision.get('track')!=str(track.pk)
+                or not Review.objects.filter(pk=decision.get('review'),job=job,state='approved').exists()):
+            raise ValueError('Recorded playback-only decision no longer matches this source and track')
+        playback_only=True
+    if not lossless_eligible and not native_lossy and not playback_only:
         review,_=Review.objects.get_or_create(job=job,state='preparing',defaults={'reason':'Quality uncertain or not eligible'})
-        return review_source(job,config,review,asset,source)
-    roles=['pre-share','jellyfin'] if lossless_eligible and not manual_playback else ['jellyfin']
+        rule=identification_policy.playback_rule(config,job.result.get('analysis'),asset) if job.kind=='raw' else None
+        source=review_source(job,config,review,asset,source,automatic=rule)
+        if source is None:
+            return
+        playback_only=True
+    roles=['pre-share','jellyfin'] if lossless_eligible and not playback_only else ['jellyfin']
     try:
         relatives={role:retention.target(track,Path(job.location.relative_path).suffix,config,role) for role in roles}
     except ValueError as exc:
         return finish(job,'blocked','metadata_required',{'metadata_error':str(exc)})
+    # Preserve the former blocker in history, not as a current failure on retry.
+    if job.result.get('metadata_error') == 'Missing release year':
+        with transaction.atomic():
+            row=queue.owned(job)
+            if row.result.get('metadata_error') == 'Missing release year':
+                row.result.pop('metadata_error')
+                row.save(update_fields=['result'])
+                Event.objects.create(job=row,kind='release_year',message='Previous missing release year no longer blocks naming')
+            job.result=row.result
     retained=[];outcomes={};reasons={}
     with retention.resource_lock('native-edition:'+str(track.edition_id)), retention.resource_lock('native-track:'+str(track.pk)):
         if FileOperation.objects.filter(details__track=str(track.pk),state__in=['pending','conflict']).exclude(job=job).exists():
             return finish(job,'blocked','pending_track_operation')
         from django.db.models import Q
         permanent=Location.objects.filter(track=track,present=True).filter(Q(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'])|Q(role='jellyfin',root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']))
-        if (native_lossy or manual_playback) and permanent.filter(asset__quality__lossless__album_eligible=True).exists():
+        if (native_lossy or playback_only) and permanent.filter(asset__quality__lossless__album_eligible=True).exists():
             return finish(job,'blocked','better_version_exists')
         # Stage from the same original bytes independently for each role.
         # Existing legacy single-copy intents are resumed, never rewritten.
@@ -294,11 +579,11 @@ def retain_track(job,config,asset,track,source):
             output,role_source=prepared[role]
             status=metadata.role_status(job,role)
             if (status=='original_preserved' or role_source is None
-                    or (lossless_eligible and not manual_playback and not upgrades.eligible_lossless(output))):
+                    or (lossless_eligible and not playback_only and not upgrades.eligible_lossless(output))):
                 outcomes[role]='metadata_policy_blocked'
                 return finish(job,'blocked','partial_retention' if retained else 'metadata_required',
                     {'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'cleanup_eligible':bool(retained)})
-            if manual_playback:
+            if playback_only:
                 existing=Location.objects.filter(track=track,role=role,root=str(retention.role_root(config,role)),present=True).select_related('asset')
                 if any(not row.asset_id or not metadata.equivalent(row.asset,output,track.pk) for row in existing):
                     return finish(job,'blocked','existing_playback_version')

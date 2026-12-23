@@ -1,0 +1,13 @@
+<section class="detail-panel job-detail-status" data-live-key="detail-status" data-job-detail-version="{{ job.updated_at|date:'c' }}">
+  <div class="job-detail-section-head"><h2>Processing status</h2>{% include 'native/status_badge.html' with state=job.state only %}</div>
+  <div class="job-detail-status-grid">
+    <div><span class="detail-help">{% if job.state == 'running' %}Current step{% else %}Last saved step{% endif %}</span><strong>{{ job.step_label }}</strong></div>
+    <div><span class="detail-help">Attempts</span><strong>{{ job.attempts }}</strong></div>
+    <div><span class="detail-help">Priority</span><strong>{{ priority_label }}</strong></div>
+  </div>
+  {% include 'native/worker_progress.html' with job=job only %}
+  <div class="job-detail-checkpoint"><span class="detail-help">Last saved checkpoint, not a time estimate.</span>{% if job.finished_at %}<time class="detail-help" datetime="{{ job.finished_at|date:'c' }}">Finished {{ job.finished_at }}</time>{% endif %}</div>
+  {% if job.state == 'queued' %}<p class="detail-help mb-0">Available at {{ job.available_at }}</p>{% endif %}
+  {% include 'native/wait_reason.html' with job=job only %}
+  {% include 'native/worker_task.html' with job=job dashboard_detail=True only %}
+</section>

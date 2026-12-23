@@ -1,0 +1,36 @@
+<div data-mi-range>
+{% if selected_draft %}
+  <a target="_blank" rel="noopener" href="{% url 'album' selected_draft.pk %}">{{ selected_draft.title }} ↗</a>
+  <small>{{ selected_draft.album_artist_credit }} · {{ selected_draft.date|default:"Undated" }} · Local draft</small>
+  {% if selected_disc %}
+    {% if occupied %}
+      <div data-occupied="{{ occupied.title|default:'Existing track' }}" class="alert alert-warning mt-2">Track {{ occupied.position }} is already listed as <strong>{{ occupied.title }}</strong>. Compare it or correct the position.
+        {% include 'native/manual_compare.html' with track=occupied %}
+      </div>
+    {% elif selected_position %}<p class="mi-muted">Disc {{ selected_disc }} · Track {{ selected_position }} is unlisted. Availability is checked again at approval.</p>{% endif %}
+    <div class="dashboard-actions mi-js">
+      {% if previous_disc %}<button class="dashboard-button dashboard-button-small" type="button" data-disc="{{ previous_disc }}">← Disc {{ previous_disc }}</button>{% endif %}
+      <strong>Disc {{ selected_disc }}</strong>
+      {% if next_disc %}<button class="dashboard-button dashboard-button-small" type="button" data-disc="{{ next_disc }}">Disc {{ next_disc }} →</button>{% endif %}
+    </div>
+    <div class="mi-slots mi-js">
+      {% for n,track in slots %}
+        {% if track %}<a class="mi-listed" href="#listed-{{ n }}" title="{{ track.title }}" aria-label="Listed track {{ n }} · {{ track.title }}" {% if n == selected_position %}aria-current="true"{% endif %}>{{ n }}</a>
+        {% else %}<button type="button" data-position="{{ n }}" aria-label="Use unlisted position {{ n }}" {% if n == selected_position %}aria-current="true"{% endif %}>{{ n }}</button>{% endif %}
+      {% endfor %}
+    </div>
+    <div class="mi-between mi-js">
+      {% if previous %}<button class="dashboard-button dashboard-button-small" type="button" data-start="{{ previous }}">← Previous</button>{% endif %}
+      <span>{{ first }}–{{ last }}</span>
+      {% if following %}<button class="dashboard-button dashboard-button-small" type="button" data-start="{{ following }}">Next →</button>{% endif %}
+    </div>
+    <p class="mi-muted mi-js">Dashed positions are unlisted. The outline marks your selection in this range. Browsing ranges leaves the proposed number unchanged.</p>
+    <p class="mi-muted">The range does not define the expected track count. Compare adds evidence in a new tab without approving the file.</p>
+    {% for track in tracks %}
+      <div class="mi-item" id="listed-{{ track.position }}"><strong>{{ track.position }} · {{ track.title }}</strong>
+        {% include 'native/manual_compare.html' %}
+      </div>
+    {% empty %}<p>No listed tracks in this range.</p>{% endfor %}
+  {% else %}<p>Enter a disc number to inspect its positions.</p>{% endif %}
+{% else %}<p>Select an available local draft to inspect listed positions.</p>{% endif %}
+</div>

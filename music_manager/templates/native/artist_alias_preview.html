@@ -1,0 +1,4 @@
+{% if artist.alias_first or artist.alias_second %}
+<span class="artist-secondary">Aliases: {{ artist.alias_first }}{% if artist.alias_first and artist.alias_second %}; {% endif %}{{ artist.alias_second }}{% if artist.alias_more %}; more in identity details{% endif %}</span>
+{% else %}<span class="artist-secondary">No named aliases in preview</span>{% endif %}
+{% if artist.matched_alias and artist.matched_alias != artist.alias_first and artist.matched_alias != artist.alias_second %}<span class="artist-secondary"><strong>Matching alias:</strong> {{ artist.matched_alias }}</span>{% endif %}

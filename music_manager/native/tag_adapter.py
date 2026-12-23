@@ -507,6 +507,51 @@ def _read_generic(audio: Any, family: str) -> dict[str, list[str]]:
     return result
 
 
+def identification_tags(audio, family):
+    """Read-only aliases, outside metadata write maps."""
+    tags = getattr(audio, 'tags', None)
+    values = {}
+    if tags is not None:
+        if family in ('id3','id3-readonly'):
+            for name,frame in [('composer','TCOM'),('discsubtitle','TSST'),('media','TMED'),
+                               ('compilation','TCMP'),('language','TLAN'),('work','TIT1')]:
+                if items:=_id3_text(tags,frame):
+                    values[name]=items
+        # Collect explicit aliases separately so a legacy alias cannot overwrite
+        # a contradictory recording or placement claim in the derived input.
+        for key, names in {
+            'language': ('LANGUAGE','Language'),
+            'work': ('WORK','Work'),
+            'movement': ('MOVEMENT','Movement'),
+            'conductor': ('CONDUCTOR','Conductor'),
+            'edition_version': ('VERSION','Edition'),
+            'compilation': ('COMPILATION','TCMP','cpil'),
+            'discsubtitle': ('DISCSUBTITLE','Disc Subtitle'),
+            'media': ('MEDIA','Media Format'),
+            'originalyear': ('ORIGINALYEAR','Original Year'),
+            'acoustid_id': ('ACOUSTID_ID','Acoustid Id'),
+            'work_id': ('MUSICBRAINZ_WORKID','MusicBrainz Work Id'),
+            'composer': ('COMPOSER','Composer'),
+            'alternatealbum': ('ALBUMSORT','Original Album'),
+            'musicbrainz_recordingid': ('MUSICBRAINZ_RECORDINGID','MusicBrainz Recording Id'),
+            'musicbrainz_releasetrackid': ('MUSICBRAINZ_RELEASETRACKID','MusicBrainz Release Track Id'),
+        }.items():
+            for name in names:
+                items = (_id3_txxx(tags,name) if family in ('id3','id3-readonly') else
+                         _dict_lookup(tags,[name,'----:com.apple.iTunes:'+name]))
+                if items:
+                    values.setdefault(key,[]).extend(items)
+        for name in ('BARCODE','UPC','EAN','MUSICBRAINZ_DISCID','DISCID'):
+            if family in ('id3','id3-readonly'):
+                items = _id3_txxx(tags, name)
+            else:
+                items = _dict_lookup(tags, [name, '----:com.apple.iTunes:'+name, 'WM/'+name])
+            if items:
+                key = 'barcode' if name in ('BARCODE','UPC','EAN') else name.lower()
+                values.setdefault(key, []).extend(items)
+    return {key: _dedupe(items) for key,items in values.items()}
+
+
 def read_normalized_tags(path: str | Path) -> tuple[Any, dict[str, list[str]], str]:
     """Return (Mutagen audio object, normalized tag map, format family)."""
     audio = open_audio(path)

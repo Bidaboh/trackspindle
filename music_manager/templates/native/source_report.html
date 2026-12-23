@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block content %}
-<div class="album-detail">
-  <p><a href="{% url 'album' edition.pk %}">{{ edition.title }}</a> · {{ edition.album_artist_credit }}
+<div class="album-detail edition-workspace">
+  <p><a data-way-related="Edition publication" href="{% url 'album' edition.pk %}?tab=publication#album-publication">{{ edition.title }}</a> · {{ edition.album_artist_credit }}
     {% if job %} · <a href="{% url 'job' job.pk %}">Processing details</a>{% endif %}</p>
   {% if recorded %}
   <h1>Recorded publication issues</h1>
@@ -34,12 +34,12 @@
     {% if comparison_warning %}<p class="alert alert-warning">{{ comparison_warning }}</p>
     {% elif compare %}<p>Comparing the original sources used for {{ compare }}. The worker must still confirm the installed files, directory ownership and profile requirements. A metadata refresh cannot change the audio.</p>{% endif %}
     {% endif %}
-    <nav class="album-filters" aria-label="Filter source decisions">
+    <div role="navigation" class="album-filters" aria-label="Filter source decisions">
       {% for value,label,count in filters %}
       <a class="btn btn-sm {% if focus == value %}btn-primary{% else %}btn-outline-secondary{% endif %}" {% if focus == value %}aria-current="page"{% endif %}
          href="?show={{ value|urlencode }}{% if compare %}&amp;compare={{ compare|urlencode }}{% endif %}">{{ label }} · {{ count }}</a>
       {% endfor %}
-    </nav>
+    </div>
   </section>
   {% endif %}
   <section class="album-panel">
@@ -48,7 +48,7 @@
       <thead><tr><th>Disc / track</th><th>Title</th><th>Source decision</th><th>Inspect</th></tr></thead>
       <tbody>
       {% for row in page %}
-        <tr>
+        <tr{% if row.track %} data-way-row="track-{{ row.track.pk }}"{% endif %}>
         {% if row.track %}
           <td class="text-nowrap">{{ row.track.disc }} / {{ row.track.position }}</td>
           <td><a href="{% url 'album' edition.pk %}?track={{ row.track.pk }}#expected-tracks">{{ row.track.title|default:"Untitled track" }}</a></td>
@@ -90,11 +90,7 @@
     </table>
     </div>
     {% if page.has_other_pages %}
-    <nav aria-label="Affected tracks">
-      {% if page.has_previous %}<a href="?{{ query }}&amp;page={{ page.previous_page_number }}">Previous</a>{% endif %}
-      Page {{ page.number }} of {{ page.paginator.num_pages }}
-      {% if page.has_next %}<a href="?{{ query }}&amp;page={{ page.next_page_number }}">Next</a>{% endif %}
-    </nav>
+    <div class="queue-pager"><strong>Page {{ page.number }} of {{ page.paginator.num_pages }}</strong><div role="navigation" aria-label="Affected tracks" class="dashboard-actions queue-page-links library-page-links">{% if page.has_previous %}<a class="dashboard-button dashboard-button-small" href="?{{ query }}&amp;page={{ page.previous_page_number }}">Previous Page</a>{% else %}<button class="dashboard-button dashboard-button-small" type="button" disabled>Previous Page</button>{% endif %}<span class="dashboard-button dashboard-button-small dashboard-button-primary" aria-current="page">{{ page.number }}</span>{% if page.has_next %}<a class="dashboard-button dashboard-button-small" href="?{{ query }}&amp;page={{ page.next_page_number }}">Next Page</a>{% else %}<button class="dashboard-button dashboard-button-small" type="button" disabled>Next Page</button>{% endif %}</div></div>
     {% endif %}
   </section>
 </div>

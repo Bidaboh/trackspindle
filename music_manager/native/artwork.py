@@ -1,5 +1,6 @@
 """Exact-release Cover Art Archive, with a single master in Jellyfin."""
 import hashlib
+from . import space
 import json
 import os
 import re
@@ -23,7 +24,7 @@ from . import retention, embedded_art, providers
 
 MAX_IMAGE=25*1024*1024
 MAX_INDEX=2*1024*1024
-UA='MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)'
+UA='MusicManager/0.3 (https://github.com/Bidaboh/music-manager)'
 
 def require(ok,message):
     if not ok:
@@ -180,7 +181,8 @@ def paced(url,limit,accept,config,interactive=False):
     while (delay:=providers.reserve('coverartarchive',1))>0:
         if interactive:raise ValueError('Provider is pacing requests')
         connections.close_all()
-        time.sleep(min(delay,5))
+        with space.activity('Waiting for Cover Art Archive pacing'):
+            time.sleep(min(delay,5))
     connections.close_all()
     try:
         return fetch(url,limit,accept,config['PROVIDER_REQUEST_TIMEOUT_SECONDS'])
@@ -195,6 +197,8 @@ def paced(url,limit,accept,config,interactive=False):
 
 def cached_index(mid,config,refresh=False):
     cached=stored_index(mid)
+    if not refresh:
+        providers.cache_probe('coverartarchive', cached is not None)
     if cached and not refresh:return cached.response
     try:
         body,_=paced('https://coverartarchive.org/release/'+mid,MAX_INDEX,'application/json',config,refresh)

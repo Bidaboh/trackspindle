@@ -1,0 +1,59 @@
+<section class="detail-panel" id="directory">
+  <div class="dashboard-actions flex-wrap mb-3" role="navigation" aria-label="Recording evidence">
+    <a class="dashboard-button" {% if tab == 'history' %}aria-current="page"{% endif %} href="?tab=history{% if item %}&amp;candidate={{ item.pk }}{% endif %}#directory">Evidence timeline</a>
+    <a class="dashboard-button" {% if tab == 'placements' %}aria-current="page"{% endif %} href="?tab=placements{% if item %}&amp;candidate={{ item.pk }}{% endif %}#directory">Affected placements · {{ affected }}</a>
+    {% if item %}<a class="dashboard-button" {% if tab == 'others' or tab == 'matches' %}aria-current="page"{% endif %} href="?tab=others&amp;candidate={{ item.pk }}#directory">Other recordings · {{ state.duplicates }}</a>{% endif %}
+  </div>
+  {% if directory_error %}<p class="alert alert-warning">{{ directory_error }}</p>
+  {% else %}
+  <details open>
+    <summary class="h5">
+      {% if tab == 'history' %}Evidence and decisions{% elif tab == 'placements' %}Where this recording is used{% elif tab == 'others' %}Other recordings using the selected ID{% else %}Separate placements · {{ owner.title }}{% endif %}
+    </summary>
+    {% if tab == 'history' %}<p>Newest first. Reopening saved evidence does not contact MusicBrainz. Decisions retain their original lookup.</p>
+    {% elif tab == 'others' %}<p>These catalog recordings have separate identities. Linking never moves their placements or audio.</p>
+    {% else %}<p>{% if owner %}Recording · <code data-copy>{{ owner.pk }}</code>. These positions stay separate.{% else %}Decisions apply to every placement including those outside this view.{% endif %} Audio status reflects present pre-share or Jellyfin catalog records under current roots.</p>{% endif %}
+    <form method="get" class="rl-filters" action="#directory">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      {% if item %}<input type="hidden" name="candidate" value="{{ item.pk }}">{% endif %}
+      {% if owner %}<input type="hidden" name="owner" value="{{ owner.pk }}">{% endif %}
+      <label>Search<input name="q" type="search" value="{{ q }}" maxlength="300" placeholder="Title, artist or ID"></label>
+      {% if tab == 'history' %}<label>Event<select name="kind"><option value="">All events</option>{% for key,label in labels %}<option value="{{ key }}"{% if kind == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+      {% elif tab != 'others' %}<label>Edition<select name="status"><option value="">All editions</option>
+        <option value="draft"{% if status == 'draft' %} selected{% endif %}>Draft</option>
+        <option value="confirmed"{% if status == 'confirmed' %} selected{% endif %}>Confirmed</option>
+        <option value="provider"{% if status == 'provider' %} selected{% endif %}>Provider</option>
+      </select></label>{% endif %}
+      <label>Rows per page<select name="size">{% for n in sizes %}<option{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+      <button class="dashboard-button dashboard-button-primary">Apply filters</button>
+      <a class="dashboard-button" href="{% querystring q=None status=None kind=None cursor=None recount=None %}#directory">Clear filters</a>
+    </form>
+    {% for row in page %}
+    <details class="rl-row">
+      {% if tab == 'history' %}
+        <summary><span>{{ row.label }}{% if row.pk == active.evidence %} · Active lookup{% endif %}</span><strong>{{ row.source.evidence.title|default:row.external_id }}<small>{{ row.source.evidence.artist|default:"Unknown artist" }}</small></strong><span>{{ row.created_at|date:"M j, Y H:i:s T" }}</span></summary>
+        <p>{% if row.staff %}{{ row.staff.get_username }} · {% endif %}Staff #{{ row.evidence.actor|default:"Unknown" }} · Event record #{{ row.pk }}</p>
+        <p>MusicBrainz recording · <code data-copy>{{ row.external_id }}</code></p>
+        {% if row.evidence.action != 'lookup' %}
+          <p>Previous · <code>{{ row.evidence.previous.recording|default:"None" }}</code><br>Result · <code>{{ row.evidence.next.recording|default:"None" }}</code></p>
+        {% endif %}
+        {% if row.source.evidence.release %}<p>{{ row.source.evidence.release_title }} · Disc {{ row.source.evidence.disc }} / Track {{ row.source.evidence.position }}</p>{% endif %}
+        {% if row.source %}<a class="dashboard-button" href="{% querystring candidate=row.source.pk cursor=None %}#compare">Compare saved evidence</a>{% else %}Original lookup unavailable.{% endif %}
+      {% elif tab == 'others' %}
+        <summary><span>{% if row.registered %}Provider mapping{% else %}Local association{% endif %}</span><strong>{{ row.title }}<small>{{ row.artist.name|default:"Unknown artist" }} · {{ row.length }}</small></strong><span>{{ row.uses }} placement{{ row.uses|pluralize }}</span></summary>
+        <p>Recording · <code data-copy>{{ row.pk }}</code></p>
+        {% if row.uses %}<a class="dashboard-button" href="?tab=matches&amp;candidate={{ item.pk }}&amp;owner={{ row.pk }}#directory">Inspect separate placements</a>{% endif %}
+      {% else %}
+        <summary><span>Disc {{ row.disc }} · Track {{ row.position }}</span><strong>{{ row.title }}<small>{{ row.edition.album_artist_credit }} · {{ row.edition.title }} · {{ row.edition.date|default:"Undated" }}</small></strong><span>{{ row.edition.local_state|default:"Provider"|capfirst }} · {% if row.has_audio %}Audio recorded{% else %}No audio recorded{% endif %}</span></summary>
+        <p>Placement · <code data-copy>{{ row.pk }}</code></p>
+        <div class="dashboard-actions flex-wrap">
+          <a class="dashboard-button" href="{% url 'album' row.edition_id %}?track={{ row.pk }}" target="_blank" rel="noopener">Open edition ↗</a>
+          {% if row.has_audio %}<a class="dashboard-button" href="{% url 'duplicate' row.pk %}" target="_blank" rel="noopener">Compare audio ↗</a>{% endif %}
+        </div>
+      {% endif %}
+    </details>
+    {% empty %}<p role="status">{% if q or kind or status %}No matching records. Reset the filters to see all entries.{% elif tab == 'history' %}No saved evidence yet. Use either lookup method above.{% elif tab == 'others' %}No other recording currently uses this MusicBrainz ID.{% else %}No placements in this view.{% endif %}</p>{% endfor %}
+    {% include 'native/library_pager.html' %}
+  </details>
+  {% endif %}
+</section>

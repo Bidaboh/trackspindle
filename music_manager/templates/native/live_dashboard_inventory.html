@@ -1,3 +1,58 @@
-{% load music_privacy %}<section class="detail-panel" data-live-key="inventory"><h2>Existing library</h2><p><a href="{% url 'permanent' %}">Unresolved permanent files</a> · <a href="{% url 'permanent' %}?view=missing">Missing files</a> · <a href="{% url 'permanent' %}?view=history">Change history</a></p><p>{% if control.adoption_error %}Scan error: {{ control.adoption_error|safe_diagnostic }}{% elif not control.adoption_scanned %}{{ inventory.data.phase|default:'Preparing permanent inventory' }}{% if inventory.data.role %} · {{ inventory.data.role }} · {{ inventory.data.examined }} audio paths observed{% endif %}{% elif adoption_pending %}Adoption analysis pending or failed{% else %}Initial observations complete{% endif %}</p>
-<p>Raw analysis is gated until the initial permanent scan and its adoption jobs finish. Scheduled reconciliation discoveries do not impose the initial-adoption gate.</p>
-{% if online_scan %}<p>Scheduled reconciliation: {{ online_scan.state }} · {{ online_scan.details.role }} · {{ online_scan.details.phase }} · {{ online_scan.details.examined }} observations checked · {{ online_scan.details.changed }} changed.{% if online_scan.details.elapsed != None %} {{ online_scan.details.elapsed }} seconds · {{ online_scan.details.per_second }} observations/s.{% endif %} {{ online_scan.details.error|safe_diagnostic }}</p>{% endif %}</section>
+{% load music_privacy %}
+<section class="detail-panel dashboard-panel" data-live-key="inventory">
+  <div class="dashboard-panel-heading">
+    <h2>Existing library</h2>
+    {% if control.adoption_error %}
+      <span class="album-status album-status-danger">Inventory error</span>
+    {% elif not control.adoption_scanned %}
+      <span class="album-status album-status-info">Inventory pending</span>
+    {% elif adoption_pending %}
+      <span class="album-status album-status-warning">Adoption pending</span>
+    {% else %}
+      <span class="album-status album-status-good">Initial observations complete</span>
+    {% endif %}
+  </div>
+  {% if control.setup_phase != 'ready' %}
+    <p>Automatic inventory waits for your first processing start.</p>
+  {% elif control.adoption_error %}
+    <p class="dashboard-notice dashboard-notice-danger">Scan error: {{ control.adoption_error|safe_diagnostic }}</p>
+  {% elif not control.adoption_scanned %}
+    <p>{{ inventory.data.phase|default:'Preparing permanent inventory' }}{% if inventory.data.role %} · {{ inventory.data.role }} · {{ inventory.data.examined }} audio paths observed{% endif %}</p>
+  {% elif adoption_pending %}
+    <p class="dashboard-notice">Initial adoption analysis is pending or failed. Raw analysis must wait; inspect the Queue for adoption jobs.</p>
+  {% endif %}
+  {% if online_scan %}
+    <div class="dashboard-panel-heading dashboard-scan-status">
+      <strong>Latest scheduled reconciliation</strong>
+      {% include 'native/status_badge.html' with state=online_scan.state only %}
+    </div>
+    {% if online_scan.details.role or online_scan.details.phase %}
+      <p class="detail-help">{{ online_scan.details.role }}{% if online_scan.details.role and online_scan.details.phase %} · {% endif %}{{ online_scan.details.phase }}</p>
+    {% endif %}
+    <p class="detail-help">{% if online_scan.details.examined != None %}{{ online_scan.details.examined }} observations checked{% else %}Observations not yet recorded{% endif %}{% if online_scan.details.changed != None %} · {{ online_scan.details.changed }} changed{% endif %}</p>
+    {% if online_scan.details.error %}<p class="dashboard-notice dashboard-notice-danger">{{ online_scan.details.error|safe_diagnostic }}</p>{% endif %}
+  {% else %}
+    <p class="detail-help">No scheduled reconciliation recorded yet.</p>
+  {% endif %}
+  <div class="dashboard-library-actions">
+    <a href="{% url 'permanent' %}" class="dashboard-button">Unresolved permanent files</a>
+    <a href="{% url 'permanent' %}?view=missing" class="dashboard-button">Missing files</a>
+    <a href="{% url 'permanent' %}?view=history" class="dashboard-button">Change history</a>
+  </div>
+  <details data-live-disclosure="inventory-help">
+    <summary>Scan details and manual reconciliation</summary>
+    {% if online_scan and online_scan.details.elapsed != None %}<p class="detail-help">Elapsed: {{ online_scan.details.elapsed }} seconds{% if online_scan.details.per_second != None %} · {{ online_scan.details.per_second }} observations/s{% endif %}.</p>{% endif %}
+    <p>Raw analysis is gated until the initial permanent scan and blocking adoption jobs finish. Scheduled reconciliation discoveries do not impose the initial-adoption gate. Scheduled scans examine files in slices; changed batches briefly drain active workers before applying rechecked observations. Initial and manually requested full scans close admission.</p>
+    {% if user.is_staff %}
+      <form method="post" action="{% url 'reconcile' %}">
+        {% csrf_token %}
+        <button type="submit" class="dashboard-button" {% if not control.paused or active_jobs %}disabled aria-describedby="dashboard-scan-requirement"{% endif %}>Request library scan</button>
+      </form>
+      {% if not control.paused or active_jobs %}<p id="dashboard-scan-requirement" class="detail-help">Pause processing and wait for active jobs to finish to enable a manual scan.</p>{% endif %}
+    {% endif %}
+  </details>
+  <div class="dashboard-actions">
+    <a href="{% url 'albums' %}" class="dashboard-button dashboard-button-small">Albums &amp; completeness</a>
+    {% if user.is_staff %}<a href="{% url 'system' %}" class="dashboard-button dashboard-button-small">System health</a>{% endif %}
+  </div>
+</section>

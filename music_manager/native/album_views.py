@@ -1,5 +1,6 @@
 """Paginated album completeness and publication management."""
 from uuid import UUID
+from urllib.parse import urlencode
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
 from django.core import signing
@@ -10,27 +11,13 @@ from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django.http import Http404,HttpResponse, HttpResponseForbidden
 from django.shortcuts import render,redirect,get_object_or_404
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_POST, require_safe
 from .configuration import effective
 from .models import Artwork,Control,Edition,Event,Job,Location,Profile,Publication,Track,FileOperation,MaintenanceEvent,Review
 from . import publication,conversion,upgrades
-from .pagination import page as keyset_page
-
-@login_required
-def albums(request):
-    config=effective()
-    qs=Edition.objects.select_related('album_artist','album').annotate(has_cover=Exists(Artwork.objects.filter(edition_id=OuterRef('pk'))))
-    query=request.GET.get('q','').strip()
-    if query:
-        qs=qs.filter(Q(title__icontains=query)|Q(album_artist_credit__icontains=query))
-    page=keyset_page(qs,request,('pk',))
-    rows=list(page.object_list)
-    counts={r['edition_id']:r for r in Track.objects.filter(edition_id__in=[e.pk for e in rows]).values('edition_id').annotate(total=Count('id',distinct=True),retained=Count('id',filter=Q(location__role='pre-share',location__root=config['PRE_SHARE_DIRECTORY_PATH'],location__present=True,location__asset__quality__lossless__album_eligible=True),distinct=True))}
-    for edition in rows:
-        edition.total=counts.get(edition.pk,{}).get('total',0)
-        edition.retained=counts.get(edition.pk,{}).get('retained',0)
-    page.object_list=rows
-    return render(request,'native/albums.html',{'page':page,'query':query,'section':'albums'})
+from .album_browse import albums, safe_return, url, ISSUES
+from .library_browse import library_page, page_size
+from django.views.decorators.cache import never_cache
 
 def linked_reviews(config):
     """Pending confirmed placements; holds outlive a replaced raw observation."""
@@ -64,7 +51,14 @@ def edition_tracks(edition,config):
     # instead of scanning all review history for every expected track.
     current_review=Exists(current.filter(job__location__track_id=OuterRef('pk')))
     held_tracks=held.order_by().values('recorded_track')
-    blocked=jobs.filter(state='blocked').order_by('-updated_at','pk')
+    # A completed better-version rejection is an expected quality-protection
+    # decision, not a defect in the retained album. Do not let a newer rejected
+    # candidate mask an older actionable blocker. A retry can retain its old
+    # step, so keep newer errors and unfinished/conflicting file intents visible.
+    outstanding = FileOperation.objects.filter(job_id=OuterRef('pk'), state__in=['pending','conflict'])
+    blocked = jobs.filter(state='blocked').exclude(
+        Q(step='better_version_exists', error='') & ~Exists(outstanding)
+    ).order_by('-updated_at','pk')
     failed=jobs.filter(state='failed').order_by('-updated_at','pk')
     processing=jobs.filter(state__in=['queued','running']).order_by('-updated_at','pk')
     return Track.objects.filter(edition=edition).alias(track_key=Cast('pk',output_field=CharField())).annotate(
@@ -117,6 +111,8 @@ def page_reviews(rows,config):
 
 
 @login_required
+@require_safe
+@never_cache
 def detail(request,pk):
     edition=get_object_or_404(Edition.objects.select_related('album_artist','album'),pk=pk)
     config=effective()
@@ -129,7 +125,7 @@ def detail(request,pk):
         ('all','All tracks',Q()),('retained','Retained',Q(retained=True)),
         ('not_retained','Not retained',Q(retained=False)),('review','Needs review',Q(has_review=True)),
         ('blocked','Blocked / failed',blocked_or_failed),('processing','In progress',in_progress),
-        ('missing','No lossless source — no linked job',no_linked_issue),
+        ('missing','No lossless source — no actionable linked work',no_linked_issue),
     ]
     aggregate=tracks.aggregate(total_count=Count('pk'),playable_count=Count('pk',filter=Q(jellyfin_copy=True)|Q(retained=True)),retained_count=Count('pk',filter=Q(retained=True)),
         verified_source_count=Count('pk',filter=Q(verified_source=True)),
@@ -138,80 +134,139 @@ def detail(request,pk):
         blocked_count=Count('pk',filter=blocked_or_failed),processing_count=Count('pk',filter=in_progress),
         missing_count=Count('pk',filter=no_linked_issue),attention_count=Count('pk',filter=attention))
     counts={key.removesuffix('_count'):value for key,value in aggregate.items()}
-    selected=request.GET.get('status','all')
-    if 'track' in request.GET:
+    tab = request.GET.get('tab', 'tracks')
+    if tab not in ('tracks', 'publication', 'artwork', 'identity'):
+        tab = 'tracks'
+    from_group = request.GET.get('from_group') == '1'
+    back = safe_return(request.GET.get('back', ''), group_detail=from_group)
+    navigation = {'back': back, 'from_group': '1' if from_group else ''}
+    back_url = (url('album-group', [edition.album_id]) if from_group else url('albums')) + '?' + back
+    group_url = url('album-group', [edition.album_id])
+    size = page_size(request.GET)
+    selected = request.GET.get('status', 'all')
+    q = request.GET.get('q', '').strip()[:512]
+    focus = ''
+    if request.GET.get('track'):
         try:
-            focus=UUID(request.GET['track'])
+            focus = str(UUID(request.GET['track']))
         except ValueError:
             raise Http404
-        if not Track.objects.filter(pk=focus,edition=edition).exists():
+        if not Track.objects.filter(pk=focus, edition=edition).exists():
             raise Http404
-        selected='focus'
-        counts['focus']=1
-        filters.append(('focus','Selected track',Q(pk=focus)))
-    if selected not in {key for key,_,_ in filters}:selected='all'
-    tabs=[{'key':key,'label':label,'count':counts['total' if key=='all' else key],
-           'selected':key==selected} for key,label,_ in filters]
-    predicate=next(condition for key,_,condition in filters if key==selected)
-    page=Paginator(tracks.filter(predicate).select_related('recording__artist').order_by('disc','position'),100).get_page(request.GET.get('page'))
-    # Only retrieve the job/review details referenced on this page. Counts
-    # above cover the entire edition and do not depend on pagination.
-    rows=list(page.object_list)
-    job_ids={job_id for row in rows for job_id in (row.blocked_id,row.failed_id,row.processing_id) if job_id}
-    page_sources(rows,config)
-    # A bounded visible-page projection. Only offer an unambiguous role source;
-    # competing versions remain explicit choices in Audio catalog.
-    ids=[row.pk for row in rows]
-    candidates=Location.objects.filter(track_id__in=ids,present=True,asset__isnull=False).filter(
-        Q(role='jellyfin',root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'])|
-        Q(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'],asset__quality__lossless__album_eligible=True))
-    grouped=candidates.values('track_id','role').annotate(count=Count('pk'),location=Subquery(
-        candidates.filter(track_id=OuterRef('track_id'),role=OuterRef('role')).order_by('pk').values('pk')[:1]))
-    by_role={(v['track_id'],v['role']):v for v in grouped}
-    selections={}
-    for row in rows:
-        item=by_role.get((row.pk,'jellyfin')) or by_role.get((row.pk,'pre-share'))
-        if item and item['count']==1:selections[row.pk]=item['location']
-    playback=Location.objects.only('pk','generation','asset_id','relative_path','role').in_bulk(selections.values())
-    for row in rows:row.playback=playback.get(selections.get(row.pk))
-
-    review_details=page_reviews(rows,config)
-    job_details=Job.objects.only('id','step','state').in_bulk(job_ids)
-    for row in rows:
-        row.pending_review=review_details.get(str(row.pk))
-        row.blocked_job=job_details.get(row.blocked_id)
-        row.failed_job=job_details.get(row.failed_id)
-        row.processing_job=job_details.get(row.processing_id)
-    page.object_list=rows
-    percent=counts['retained']*100//counts['total'] if counts['total'] else 0
-    publications=list(Publication.objects.filter(edition=edition).select_related('profile').order_by('profile_id'))
-    relocation_preview={}
-    naming_errors=[]
-    if request.user.is_staff and config['MEDIA_WRITE_ENABLED'] and edition.local_state!='draft':
-        from . import naming
-        root=Path(config['SHARE_DIRECTORY_PATH'])
-        rule=naming.policy(config,'share')
-        for pub in publications:
-            if not pub.profile.enabled or not pub.details.get('manifest') or not pub.details.get('directory'):continue
+        selected = 'focus'
+        q = ''
+        counts['focus'] = 1
+        filters.append(('focus', 'Selected track', Q(pk=focus)))
+    if selected not in {key for key,_,_ in filters}:
+        selected = 'all'
+    # Summary counts describe the whole edition, even when the list is filtered.
+    track_params = {**navigation, 'size': size, 'status': selected, 'q': q, 'track': focus}
+    links = [{'key': key, 'label': label, 'selected': tab == key,
+              'url': '?' + urlencode({**track_params, 'tab': key})}
+             for key, label in (('tracks','Tracks'), ('publication','Publication & sources'),
+                                ('artwork','Artwork'), ('identity','Identity & history'))]
+    status_tabs = [{'key': key, 'label': label, 'count': counts['total' if key == 'all' else key],
+                   'selected': key == selected,
+                   'url': '?' + urlencode({**navigation, 'tab': 'tracks', 'size': size,
+                                           'status': key, 'track': focus if key == 'focus' else '', 'q': q}) + '#expected-tracks'}
+                  for key, label, _ in filters]
+    summary_links = {key: '?' + urlencode({**navigation, 'tab': 'tracks', 'status': key, 'size': size}) + '#expected-tracks'
+                     for key, _, _ in filters if key != 'focus'}
+    context = {'edition': edition, 'counts': counts, 'tab': tab, 'tabs': links, 'navigation': navigation,
+               'back_url': back_url, 'group_url': group_url, 'status_tabs': status_tabs,
+               'summary_links': summary_links, 'track_query': q, 'selected_status': selected,
+               'focus': focus, 'section': 'albums', 'writes': config['MEDIA_WRITE_ENABLED'],
+               'automatic_publication': config['AUTOMATIC_ALBUM_COMPLETION'],
+               'completion_percent': counts['retained']*100//counts['total'] if counts['total'] else 0,
+               'complete': bool(edition.local_state != 'draft' and counts['total'] and not counts['not_retained']),
+               'cover_record': Artwork.objects.filter(edition=edition).order_by('-pk').first()}
+    profile_rows = list(Profile.objects.order_by('name').only('name', 'enabled'))
+    pub_states = dict(Publication.objects.filter(edition=edition).values_list('profile_id','state'))
+    context['enabled_count'] = sum(profile.enabled for profile in profile_rows)
+    context['published_count'] = sum(profile.enabled and pub_states.get(profile.pk)=='published' for profile in profile_rows)
+    context['publication_issues'] = sum(profile.enabled and pub_states.get(profile.pk) in ISSUES for profile in profile_rows)
+    context['publication_url'] = '?' + urlencode({**track_params, 'tab':'publication'}) + '#album-publication'
+    if tab == 'tracks':
+        predicate = next(condition for key, _, condition in filters if key == selected)
+        qs = tracks.filter(predicate).select_related('recording__artist')
+        if q:
+            qs = qs.filter(Q(title__icontains=q) | Q(recording__title__icontains=q))
+        context.update(library_page(request, qs, ('disc','position','pk'), {'tab':'tracks', **track_params}))
+        page = context['page']
+        # Only retrieve the job/review details referenced on this page. Counts
+        # above cover the entire edition and do not depend on pagination.
+        rows=list(page.object_list)
+        job_ids={job_id for row in rows for job_id in (row.blocked_id,row.failed_id,row.processing_id) if job_id}
+        page_sources(rows,config)
+        # A bounded visible-page projection. Only offer an unambiguous role source;
+        # competing versions remain explicit choices in Audio catalog.
+        ids=[row.pk for row in rows]
+        candidates=Location.objects.filter(track_id__in=ids,present=True,asset__isnull=False).filter(
+            Q(role='jellyfin',root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'])|
+            Q(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'],asset__quality__lossless__album_eligible=True))
+        grouped=candidates.values('track_id','role').annotate(count=Count('pk'),location=Subquery(
+            candidates.filter(track_id=OuterRef('track_id'),role=OuterRef('role')).order_by('pk').values('pk')[:1]))
+        by_role={(v['track_id'],v['role']):v for v in grouped}
+        selections={}
+        for row in rows:
+            item=by_role.get((row.pk,'jellyfin')) or by_role.get((row.pk,'pre-share'))
+            if item and item['count']==1:selections[row.pk]=item['location']
+        playback=Location.objects.only('pk','generation','asset_id','relative_path','role').in_bulk(selections.values())
+        for row in rows:row.playback=playback.get(selections.get(row.pk))
+    
+        review_details=page_reviews(rows,config)
+        job_details=Job.objects.only('id','step','state').in_bulk(job_ids)
+        for row in rows:
+            row.pending_review=review_details.get(str(row.pk))
+            row.blocked_job=job_details.get(row.blocked_id)
+            row.failed_job=job_details.get(row.failed_id)
+            row.processing_job=job_details.get(row.processing_id)
+        page.object_list=rows
+    elif tab == 'publication':
+        publications = list(Publication.objects.filter(edition=edition).select_related('profile').order_by('profile_id'))
+        records = {pub.profile_id:pub for pub in publications}
+        context['profile_rows'] = [(profile, records.get(profile.pk)) for profile in profile_rows]
+        relocation_preview={}
+        naming_errors=[]
+        if request.user.is_staff and config['MEDIA_WRITE_ENABLED'] and edition.local_state!='draft':
+            from . import naming
+            root=Path(config['SHARE_DIRECTORY_PATH'])
+            rule=naming.policy(config,'share')
+            for pub in publications:
+                if not pub.profile.enabled or not pub.details.get('manifest') or not pub.details.get('directory'):continue
+                try:
+                    old=pub.details['directory']
+                    new=str(root/publication.album_relative(edition,pub.profile_id,config))
+                    if old!=new:
+                        change={'old':old,'new':new,'manifest':publication.manifest_hash(pub.details['manifest'])}
+                        if rule['preset']=='custom':change['naming']=rule
+                        relocation_preview[pub.profile_id]=change
+                except ValueError as exc:naming_errors.append(str(exc))
+        relocation_ticket=signing.dumps(relocation_preview,salt=f'native.share-layout.{request.user.pk}.{request.session.session_key}.{edition.pk}') if relocation_preview else ''
+        context.update(relocation_preview=relocation_preview, relocation_ticket=relocation_ticket,
+                       naming_errors=naming_errors)
+    elif tab == 'identity':
+        # Show only validated recorded release IDs and leave arbitrary evidence to the existing protected evidence view.
+        from .models import ExternalIdentity
+        values = list(ExternalIdentity.objects.filter(kind='edition', entity_id=edition.pk, provider='musicbrainz')
+                      .order_by('pk').values_list('external_id', flat=True)[:4])
+        ids = []
+        for value in values:
             try:
-                old=pub.details['directory']
-                new=str(root/publication.album_relative(edition,pub.profile_id,config))
-                if old!=new:
-                    change={'old':old,'new':new,'manifest':publication.manifest_hash(pub.details['manifest'])}
-                    if rule['preset']=='custom':change['naming']=rule
-                    relocation_preview[pub.profile_id]=change
-            except ValueError as exc:naming_errors.append(str(exc))
-    relocation_ticket=signing.dumps(relocation_preview,salt=f'native.share-layout.{request.user.pk}.{request.session.session_key}.{edition.pk}') if relocation_preview else ''
-    return render(request,'native/album.html',{'edition':edition,'page':page,'counts':counts,
-        'completion_percent':percent,'complete':bool(edition.local_state != 'draft' and counts['total'] and not counts['not_retained']),
-        'status_tabs':tabs,'filter_key':'status','filter_value':selected,
-        'automatic_publication':config['AUTOMATIC_ALBUM_COMPLETION'],
-        'publications':publications,'relocation_preview':relocation_preview,'relocation_ticket':relocation_ticket,'naming_errors':naming_errors,
-        'cover_record':Artwork.objects.filter(edition=edition).order_by('-pk').first(),
-        'metadata_requests':MaintenanceEvent.objects.filter(kind='album_metadata_request',details__edition=str(edition.pk)).order_by('-pk')[:5],
-        'enrichment_requests':MaintenanceEvent.objects.filter(kind='album_enrichment_request',details__edition=str(edition.pk)).order_by('-pk')[:5],
-        'recent_jobs':Job.objects.filter(edition=edition,kind__in=['publish','metadata_update','enrich']).order_by('-created_at')[:10],
-        'section':'albums','writes':config['MEDIA_WRITE_ENABLED']})
+                ids.append(str(UUID(value)))
+            except ValueError:
+                ids.append('Invalid recorded release ID')
+        if request.user.is_staff:
+            context['date_only'] = request.GET.get('correct') == 'date'
+            context['edit_snapshot'] = signing.dumps(
+                [edition.title, edition.album_artist_credit, edition.date],
+                salt=f'native.album-edit.{request.user.pk}.{edition.pk}')
+        context.update(release_ids=ids[:3], more_release_ids=len(ids)>3,
+            metadata_requests=MaintenanceEvent.objects.filter(kind='album_metadata_request',details__edition=str(edition.pk)).order_by('-pk')[:5],
+            enrichment_requests=MaintenanceEvent.objects.filter(kind='album_enrichment_request',details__edition=str(edition.pk)).order_by('-pk')[:5],
+            recent_jobs=Job.objects.filter(edition=edition,kind__in=['publish','metadata_update','enrich']).order_by('-created_at')[:10])
+    return render(request, 'native/album.html', context)
+
 
 def preview_sources(edition,params):
     decisions={}
@@ -315,11 +370,12 @@ def source_report(request,pk):
 @login_required
 @require_POST
 def request_publication(request,pk):
+    from .confirmations import problem as confirmation_problem
     if not request.user.is_staff:
         return HttpResponseForbidden()
     config=effective()
     if not config['MEDIA_WRITE_ENABLED']:
-        return HttpResponse('Media writes are disabled',status=409)
+        return confirmation_problem(request, 'Media writes are disabled')
     relocating=request.POST.get('relocate')=='1'
     if relocating and getattr(request, 'confirmed_action', None)!='RELOCATE':
         return HttpResponse('Confirm the action to approve changed share album directories',status=400)
@@ -327,14 +383,14 @@ def request_publication(request,pk):
         control=Control.objects.select_for_update().get(pk=1)
         edition=get_object_or_404(Edition.objects.select_for_update(),pk=pk)
         if edition.local_state == 'draft':
-            return HttpResponse('Confirm the local tracklist before publication',status=409)
+            return confirmation_problem(request, 'Confirm the local tracklist before publication')
         if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
-            return HttpResponse('Restore queued or running',status=409)
+            return confirmation_problem(request, 'Restore queued or running')
         if not control.adoption_scanned or control.adoption_error:
-            return HttpResponse('Initial adoption must finish first',status=409)
+            return confirmation_problem(request, 'Initial adoption must finish first')
         from .models import MetadataRequestItem
         if MetadataRequestItem.objects.filter(edition=edition,kind='edition',outcome='pending',request__state='running').exists():
-            return HttpResponse('Finish or stop the active metadata request for this album first',status=409)
+            return confirmation_problem(request, 'Finish or stop the active metadata request for this album first')
         if Job.objects.filter(edition=edition,kind='publish',state__in=['queued','running']).exists():
             return redirect('album',pk=pk)
         pending=FileOperation.objects.filter(job__edition=edition,job__kind__in=['publish','metadata_update'],state__in=['pending','conflict']).select_related('job').first()
@@ -356,38 +412,121 @@ def request_publication(request,pk):
                         from . import naming
                         rule=naming.policy(config,'share')
                         if rule['preset']=='custom':relocation[pub.profile_id]['naming']=rule
-            except (ValueError,OSError) as exc:return HttpResponse(str(exc),status=409)
-            if not relocation:return HttpResponse('No enabled published profiles have changed directories',status=409)
+            except (ValueError,OSError) as exc:
+                from .logfiles import diagnostic
+                return confirmation_problem(request, diagnostic(exc))
+            if not relocation:return confirmation_problem(request, 'No enabled published profiles have changed directories')
             try:
                 reviewed=signing.loads(request.POST.get('relocation_ticket',''),
                     salt=f'native.share-layout.{request.user.pk}.{request.session.session_key}.{edition.pk}',max_age=900)
             except signing.BadSignature:
-                return HttpResponse('Directory preview expired. Reopen the album and review the paths again.',status=409)
+                return confirmation_problem(request, 'Directory preview expired. Reopen the album and review the paths again.')
             if reviewed!=relocation:
-                return HttpResponse('Naming, profile selection or publication manifest changed. Review the paths again.',status=409)
+                return confirmation_problem(request, 'Naming, profile selection or publication manifest changed. Review the paths again.')
         job=Job.objects.create(kind='publish',edition=edition,step='publication_queued',result={'relocation':relocation})
         edition.publication_dirty=False;edition.save(update_fields=['publication_dirty'])
         Event.objects.create(job=job,kind='manual_publication',message='Publication relocation requested' if relocation else 'Publication requested',data={'actor':request.user.pk,'relocation':relocation})
     return redirect('job',pk=job.pk)
 
+def profile_label(name):
+    codec, depth, bitrate = conversion.PROFILES[name]
+    quality = f'{depth}-bit' if depth else f'{bitrate} kbps'
+    return f'{codec.upper()} {quality}'
+
+
+def profile_records():
+    # PostgreSQL's row version detects even a change followed by a reversal.
+    # Only compare it for equality on this short-lived form, never as a date.
+    from django.db.models.expressions import RawSQL
+    return Profile.objects.annotate(revision=RawSQL('xmin::text', (), output_field=CharField()))
+
+
+def recorded_outcomes(name):
+    labels = {
+        'published': 'Published', 'incompatible': 'Incompatible', 'incomplete': 'Incomplete',
+        'upgrade_pending': 'Upgrade pending', 'conflict': 'Conflict', 'failed': 'Failed',
+        'pending': 'Pending', 'installing': 'Installing',
+    }
+    # One recorded state per edition/profile. Include disabled profiles and
+    # preserve unexpected states rather than silently losing their counts.
+    counts = dict(Publication.objects.filter(profile_id=name).order_by()
+                  .values_list('state').annotate(total=Count('*')))
+    ordered = [*labels, *sorted(counts.keys() - labels.keys())]
+    return [(labels.get(key, key.replace('_', ' ').capitalize()), counts[key])
+            for key in ordered if key in counts]
+
+
 @login_required
+@never_cache
+@require_safe
 def profiles(request):
-    return render(request,'native/profiles.html',{'profiles':Profile.objects.order_by('name'),'section':'publication'})
+    selected = request.GET.get('outcomes')
+    records = profile_records().in_bulk()
+    if selected is not None and (selected not in records or selected not in conversion.PROFILES):
+        raise Http404('Unknown publication profile')
+    rows = []
+    for name, (codec, depth, _) in conversion.PROFILES.items():
+        if name not in records:
+            continue
+        row = records[name]
+        row.label = profile_label(name)
+        row.kind = {'aiff': 'Lossless · Uncompressed', 'flac': 'Lossless · Compressed',
+                    'mp3': 'Lossy'}[codec]
+        row.rule = f'At least {depth} effective bits' if depth else 'Mono or stereo only'
+        if not depth:
+            row.explanation = ('Encode eligible lossless sources at 44.1 or 48 kHz. '
+                               'Multichannel tracks are never automatically mixed down.')
+        elif depth == 24:
+            row.explanation = ('Keep each track’s sample rate and channels. A 16-bit track stored '
+                               'in a 24-bit file still rules out this profile.')
+        else:
+            row.explanation = ('Keep each track’s sample rate and channels. Reducing real precision '
+                               'uses dither. Removing padding preserves the samples.')
+        if name == selected:
+            row.outcomes = recorded_outcomes(name)
+        rows.append(row)
+    return render(request, 'native/profiles.html', {
+        'profiles': rows, 'enabled_count': sum(row.enabled for row in rows),
+        'selected': selected, 'section': 'publication',
+        'notice': request.session.pop('profile_notice', '') if selected is None else '',
+    })
+
 
 @login_required
 @require_POST
-def change_profile(request,name):
+def change_profile(request, name):
     if not request.user.is_staff:
         return HttpResponseForbidden()
+    if getattr(request, 'confirmed_action', None) != 'PROFILE':
+        return HttpResponse('Confirm this profile change first.', status=400)
+    value = request.POST.get('enabled')
+    if value not in ('true', 'false') or name not in conversion.PROFILES:
+        return HttpResponse('Invalid publication profile change.', status=400)
+    enabled = value == 'true'
+    label = profile_label(name)
     with transaction.atomic():
         Control.objects.select_for_update().get(pk=1)
-        profile=get_object_or_404(Profile.objects.select_for_update(),pk=name)
-        profile.enabled=request.POST.get('enabled')=='true'
-        profile.save(update_fields=['enabled'])
-        if profile.enabled:
-            Edition.objects.filter(publication_dirty=False).update(publication_dirty=True)
-        Event.objects.create(kind='profile_setting',message='Publication profile changed',data={'profile':name,'enabled':profile.enabled,'actor':request.user.pk})
+        profile = get_object_or_404(profile_records().select_for_update(), pk=name)
+        level, title = 'success', 'Publication profile updated'
+        if profile.enabled == enabled:
+            level, title = 'info', 'Profile already set'
+            notice = f'{label} is already {"enabled" if enabled else "disabled"}. No change made.'
+        elif request.POST.get('revision') != profile.revision:
+            level, title = 'warning', 'Change not applied'
+            notice = f'{label} changed since you opened the page. Review the current setting and try again.'
+        else:
+            profile.enabled = enabled
+            profile.save(update_fields=['enabled'])
+            if enabled:
+                Edition.objects.filter(publication_dirty=False).update(publication_dirty=True)
+                notice = f'{label} enabled. Editions marked for re-evaluation.'
+            else:
+                notice = f'{label} disabled. Existing files and history were kept.'
+            Event.objects.create(kind='profile_setting', message='Publication profile changed',
+                                 data={'profile': name, 'enabled': enabled, 'actor': request.user.pk})
+    request.session['profile_notice'] = {'title': title, 'level': level, 'body': notice, 'name': name}
     return redirect('profiles')
+
 
 @login_required
 @require_POST
@@ -404,7 +543,7 @@ def reconcile(request):
         control.adoption_scanned=False;control.adoption_error=''
         control.save(update_fields=['adoption_scanned','adoption_error','updated_at'])
         Event.objects.create(kind='reconcile_requested',message='Permanent library scan requested',data={'actor':request.user.pk})
-    return redirect('dashboard')
+    return redirect('permanent' if request.POST.get('return_to') == 'permanent' else 'dashboard')
 
 @login_required
 @require_POST
@@ -414,19 +553,20 @@ def edit_album(request,pk):
         return HttpResponseForbidden()
     from .models import Artist
     from . import retention,identity,matching
+    from .metadata_fields import normalized_value
     edition=get_object_or_404(Edition,pk=pk)
-    title=request.POST.get('title','').strip()
-    credit=request.POST.get('album_artist','').strip()
-    date=request.POST.get('date','').strip()
-    import re,datetime
+    date_only=request.POST.get('date_only')=='1'
     try:
-        if edition.local_state and not date:pass
-        elif not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?',date):raise ValueError()
-        if date:datetime.date.fromisoformat(date+'-01-01' if len(date)==4 else date+'-01' if len(date)==7 else date)
+        snapshot=signing.loads(request.POST.get('snapshot',''),salt=f'native.album-edit.{request.user.pk}.{pk}')
+    except signing.BadSignature:
+        return HttpResponse('Reopen the album before saving a correction.',status=409)
+    if 'date' not in request.POST:
+        return HttpResponse('Enter a release date or leave the field blank for unknown.',status=400)
+    date=request.POST['date'].strip()
+    try:
+        if date:normalized_value('date',date)
     except ValueError:
-        return HttpResponse('Enter a valid release date (YYYY, YYYY-MM or YYYY-MM-DD)',status=400)
-    if not title or not credit or len(credit)>512:
-        return HttpResponse('Album title and album artist are required',status=400)
+        return HttpResponse('Enter YYYY, YYYY-MM or YYYY-MM-DD, or leave blank for unknown.',status=400)
     with retention.resource_lock('native-edition:'+str(edition.pk)),transaction.atomic():
         Control.objects.select_for_update().get(pk=1)
         from .metadata_requests import active
@@ -435,17 +575,36 @@ def edit_album(request,pk):
         row=Edition.objects.select_for_update().get(pk=pk)
         if FileOperation.objects.filter(job__edition=row,state__in=['pending','conflict']).exists() or FileOperation.objects.filter(job__location__track__edition=row,state__in=['pending','conflict']).exists():
             return HttpResponse('Finish pending operations before editing the album',status=409)
-        # Reuse an exact existing name only when unambiguous; otherwise create a
-        # distinct internal artist for the explicit owner-supplied credit.
-        names=list(Artist.objects.filter(name=credit,merged_into__isnull=True)[:2])
-        artist=names[0] if len(names)==1 else Artist.objects.create(name=credit,normalized_name=matching.normalize(credit)[:512],provenance={'source':'manual'})
+        if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
+            return HttpResponse('Restore queued or running',status=409)
+        if snapshot != [row.title,row.album_artist_credit,row.date]:
+            return HttpResponse('Album details changed. Reload the album and review before saving.',status=409)
         previous={'title':row.title,'album_artist':row.album_artist_credit,'date':row.date}
-        row.title=title;row.album_artist=artist;row.album_artist_credit=credit;row.date=date
-        row.manual_fields=sorted(set(row.manual_fields)|{'title','album_artist','date'})
+        current={**previous,'date':date}
+        if not date_only:
+            current.update(title=request.POST.get('title','').strip(),album_artist=request.POST.get('album_artist','').strip())
+            if not current['title'] or not current['album_artist'] or len(current['album_artist'])>512:
+                return HttpResponse('Album title and album artist are required',status=400)
+        changed={key for key in current if current[key]!=previous[key]}
+        if not changed:return redirect('album',pk=pk)
+        updates=['manual_fields','provenance','publication_dirty']
+        if 'album_artist' in changed:
+            credit=current['album_artist']
+            artists=list(Artist.objects.filter(name=credit,merged_into__isnull=True).order_by('pk')[:2])
+            row.album_artist=artists[0] if len(artists)==1 else Artist.objects.create(
+                name=credit,normalized_name=matching.normalize(credit)[:512],provenance={'source':'manual'})
+            row.album_artist_credit=credit
+            updates.extend(['album_artist','album_artist_credit'])
+        for key in ('title','date'):
+            if key in changed:
+                setattr(row,key,current[key])
+                updates.append(key)
+        row.manual_fields=sorted(set(row.manual_fields)|changed)
         row.provenance={**row.provenance,'last_manual_edit_by':request.user.pk}
         row.publication_dirty=True
-        row.save(update_fields=['title','album_artist','album_artist_credit','date','manual_fields','provenance','publication_dirty'])
-        Event.objects.create(kind='album_edit',message='Album title and album artist corrected',data={'edition':str(row.pk),'previous':previous,'current':{'title':title,'album_artist':credit,'date':date},'actor':request.user.pk})
+        row.save(update_fields=updates)
+        Event.objects.create(kind='album_edit',message='Album metadata corrected',data={
+            'edition':str(row.pk),'previous':previous,'current':current,'changed':sorted(changed),'actor':request.user.pk})
     return redirect('album',pk=pk)
 
 @login_required

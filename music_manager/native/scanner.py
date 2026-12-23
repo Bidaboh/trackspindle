@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+from . import worker_runtime
 import tempfile
 
 
@@ -81,6 +82,7 @@ def canonical_regular(path):
             'Expected canonical regular file')
 
 
+@worker_runtime.decorate('FLACCheck: scan audio authenticity')
 def scan_file(binary, source, *, mode='max', timeout=300):
     require(mode in ('max', 'balanced'), 'Unsupported lossless scanner mode')
     canonical_regular(binary)

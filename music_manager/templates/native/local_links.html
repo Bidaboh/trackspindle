@@ -1,34 +1,122 @@
-{% extends 'base.html' %}{% block content %}
-<div class="detail-page"><p><a href="{% url 'album' track.edition_id %}?track={{ track.pk }}">{{ track.edition.title }} · {{ track.disc }}/{{ track.position }} · {{ track.title }}</a></p>
-<h1>Recording links</h1>
-<p>{{ record.title }} · {{ record.artist.name|default:"Unknown artist" }} · <code>{{ record.pk }}</code></p>
-<p>{% if active %}Local association · <a href="?candidate={{ active.evidence }}">{{ active.recording }}</a>{% else %}No additional local association.{% endif %} <a href="{% url 'duplicate' track.pk %}">Compare retained audio versions</a></p>
-<section class="detail-panel"><h2>Find evidence</h2>
-<p>Use a recording UUID, or specify the exact MusicBrainz release and position. Lookups keep the evidence for comparison without changing identity.</p>
-<form method="post">{% csrf_token %}<label>Recording UUID <input name="recording"></label>
-<p>Or</p><label>Release URL or UUID <input name="release"></label>
-<label>Disc <input type="number" min="1" name="disc"></label> <label>Track <input type="number" min="1" name="position"></label>
-<button name="action" value="lookup">Look up recording</button></form></section>
-{% if item %}
-<section class="detail-panel"><h2>Compare recording</h2>
-<p><a href="https://musicbrainz.org/recording/{{ item.external_id }}">{{ item.external_id }}</a>{% if item.evidence.release %} · <a href="https://musicbrainz.org/release/{{ item.evidence.release }}">{{ item.evidence.release_title }}</a> · {{ item.evidence.disc }}/{{ item.evidence.position }}{% endif %}</p>
-<div class="table-responsive"><table class="table"><thead><tr><th>Field</th><th>Catalog</th><th>MusicBrainz</th></tr></thead>
-<tbody><tr><th>Recording</th><td>{{ record.title }}</td><td>{{ item.evidence.title }}</td></tr>
-<tr><th>Artist</th><td>{{ state.artist|default:"Unknown" }}</td><td>{{ item.evidence.artist|default:"Unknown" }}</td></tr>
-<tr><th>Duration (ms)</th><td>{{ state.duration|default:"Unknown" }}</td><td>{{ item.evidence.duration|default:"Unknown" }}</td></tr></tbody></table></div>
-{% if state.canonical or state.shared %}<p class="alert alert-warning">Protected provider recording · {{ state.canonical|join:", " }}. An additional association cannot override it.</p>{% endif %}
-{% if state.duplicates %}<h3>Other recordings using this provider ID</h3>
-<p>Matching placements (first 25)</p>{% for other in matches %}<p><a href="{% url 'album' other.edition_id %}?track={{ other.pk }}">{{ other.edition.title }} · {{ other.disc }}/{{ other.position }} · {{ other.title }}</a> · {{ other.recording_id }}</p>{% endfor %}{% endif %}
-<p>Pause and drain workers and finish maintenance before deciding. A link affects recording tags on future outputs for all {{ state.count }} placements. It preserves credits, UUIDs, release identities, duplicate preferences and files. Use managed metadata updates to refresh existing copies.</p>
-<form method="post">{% csrf_token %}<input type="hidden" name="token" value="{{ token }}">
-{% if active.evidence == item.pk %}<button name="action" value="unlink">Remove this association and keep history</button>
-{% else %}
-{% if not state.shared and not state.canonical %}
-<p><label><input type="checkbox" name="confirm" value="yes"> I confirm this is the same recording for all {{ state.count }} placements{% if active %} and supersede the previous link{% endif %}.</label></p>
-{% if state.duplicates %}<p><label><input type="checkbox" name="separate" value="yes"> Link the same provider recording while keeping the catalog entries and their audio separate.</label></p>{% endif %}
-<button name="action" value="link">Link recording</button>{% endif %}
-<button name="action" value="dismiss">Reject this match and keep current identity</button>{% endif %}
-</form></section>{% endif %}
-<section class="detail-panel"><h2>Evidence and decisions</h2>
-{% for entry in page %}<p>{{ entry.created_at }} · {{ entry.evidence.action }} · staff {{ entry.evidence.actor }} · <a href="?candidate={{ entry.evidence.candidate|default:entry.pk }}">{{ entry.evidence.title }} {{ entry.external_id }}</a></p>{% empty %}<p>No evidence recorded.</p>{% endfor %}
-{% include 'native/pager.html' %}</section></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}
+{% block page_title %}Recording Links · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'recording-links.css' %}?v=1">
+<script defer src="{% static 'recording-links.js' %}?v=1"></script>
+<div class="detail-page rl" id="recording-links">
+  <div class="section-head flex-wrap mb-3"><h1 class="m-0">Recording Links</h1>
+    <div class="dashboard-actions flex-wrap">
+      <a class="dashboard-button" data-way-native data-way-detail data-way-related="Album Details" href="{% url 'album' track.edition_id %}?track={{ track.pk }}">Back to edition</a>
+      <a class="dashboard-button" data-way-related="Compare retained audio" href="{% url 'duplicate' track.pk %}">Compare retained audio</a>
+    </div>
+  </div>
+  {% if notice %}<p role="status" class="alert alert-success">{{ notice }}</p>{% endif %}
+  {% if error %}<p role="alert" class="alert alert-warning">{{ error }}</p>{% endif %}
+  <div class="rl-banner">
+    <div><small>LOCAL RECORDING · {{ track.edition.local_state|upper }} EDITION</small>
+      <h2>{{ record.title|default:"Untitled recording" }}</h2>
+      <p>{{ record.artist.name|default:"Unknown artist" }} · <span title="{{ record.duration_ms|default:'Unknown' }} ms">{{ length }}</span></p>
+      <p>Opened from {{ track.edition.title }} · Disc {{ track.disc }} / Track {{ track.position }} · {{ track.title }}</p>
+    </div>
+    <div>
+      {% if active %}<a href="?candidate={{ active.evidence }}#compare">Active association · {{ current_item.evidence.title|default:active.recording }}</a>
+      {% else %}<p>No local association</p>{% endif %}
+      <p><a href="?tab=placements{% if item %}&amp;candidate={{ item.pk }}{% endif %}#directory">{{ affected }} affected placement{{ affected|pluralize }} ↘</a></p>
+    </div>
+  </div>
+  <details class="my-3">
+    <summary>Catalog and MusicBrainz identifiers</summary>
+    <p>Local recording · <code data-copy>{{ record.pk }}</code></p>
+    <p>Local placement · <code data-copy>{{ track.pk }}</code></p>
+    {% if active %}<p>Active MusicBrainz ID · <code data-copy>{{ active.recording }}</code></p>{% endif %}
+    {% if item %}<p>Selected MusicBrainz ID · <code data-copy>{{ item.external_id }}</code></p>{% endif %}
+  </details>
+  <div class="rl-grid">
+    <div>
+      {% if item %}
+      <section class="detail-panel" id="compare">
+        <div class="section-head flex-wrap"><h2>Compare recording</h2>
+          <button hidden type="button" class="dashboard-button dashboard-button-small" data-diff aria-pressed="false">Differences only</button>
+        </div>
+        <p>Saved lookup · {{ item.created_at|date:"M j, Y H:i:s T" }} · <a target="_blank" rel="noopener" href="https://musicbrainz.org/recording/{{ item.external_id }}">MusicBrainz recording ↗</a></p>
+        {% if item.evidence.release %}
+          <p>From <a target="_blank" rel="noopener" href="https://musicbrainz.org/release/{{ item.evidence.release }}">{{ item.evidence.release_title|default:item.evidence.release }} ↗</a> · Disc {{ item.evidence.disc }} / Track {{ item.evidence.position }}</p>
+          <details><summary>Release evidence</summary><p>Release · <code data-copy>{{ item.evidence.release }}</code></p><p>Release track · <code data-copy>{{ item.evidence.track }}</code></p></details>
+        {% endif %}
+        <div class="table-responsive">
+          <table class="table rl-table">
+            <caption>Results compare the local recording to the selected evidence. Duration shows selected minus local.</caption>
+            <thead><tr><th>Field</th><th>Local</th>{% if current_item and not linked %}<th>Active link</th>{% endif %}<th>Selected</th><th>Result</th></tr></thead>
+            <tbody>{% for f in fields %}
+              <tr{% if f.same %} data-same{% endif %}><th scope="row">{{ f.label }}</th>
+                <td{% if f.milliseconds.0 %} title="{{ f.milliseconds.0 }} ms"{% endif %}>{{ f.local|default:"Unknown" }}</td>
+                {% if current_item and not linked %}<td{% if f.milliseconds.1 %} title="{{ f.milliseconds.1 }} ms"{% endif %}>{{ f.current|default:"Unknown" }}</td>{% endif %}
+                <td{% if f.milliseconds.2 %} title="{{ f.milliseconds.2 }} ms"{% endif %}>{{ f.proposed|default:"Unknown" }}</td>
+                <td class="text-nowrap {% if f.result == 'Same' %}text-success-emphasis{% elif f.result != 'Unknown' %}text-warning-emphasis{% endif %}">{{ f.result }}</td>
+              </tr>
+            {% endfor %}</tbody>
+          </table>
+        </div>
+        <p hidden data-equal>No differences in these fields. Check the recording identity separately.</p>
+        <p class="detail-help">Matching text and duration alone cannot establish a recording match. A release lookup supplies evidence only. Its release and track identifiers stay separate.</p>
+      </section>
+      {% endif %}
+      <section class="detail-panel">
+        <h2>Find MusicBrainz evidence</h2>
+        <p>Save a comparison without changing the current association. Reopen saved evidence below without another provider request.</p>
+        <p class="detail-help">Last recorded response · {{ provider_status|default:"Unknown" }}{% if checked %} · {{ checked|date:"M j, Y H:i:s T" }}{% endif %} · <a href="{% url 'system' %}">Provider history</a></p>
+        {% if blocked %}<p class="alert alert-warning">{{ blocked }}</p>{% endif %}
+        {% if cooldown %}<p class="alert alert-warning">MusicBrainz requested a delay until {{ cooldown|date:"M j, H:i:s T" }}. Cached evidence may still be available. <a href="{% url 'system' %}">Provider status</a></p>{% endif %}
+        <details name="lookup" {% if not inputs.release %}open{% endif %}>
+          <summary>Recording URL or UUID</summary>
+          <form method="post">{% csrf_token %}
+            <label>MusicBrainz recording<input type="text" name="recording" required maxlength="512" value="{{ inputs.recording }}" placeholder="https://musicbrainz.org/recording/…"></label>
+            <button class="dashboard-button dashboard-button-primary" name="action" value="lookup"{% if blocked %} disabled{% endif %}>Look up recording</button>
+          </form>
+        </details>
+        <details name="lookup" {% if inputs.release %}open{% endif %}>
+          <summary>Exact release and position</summary>
+          <form method="post">{% csrf_token %}
+            <label>MusicBrainz release URL or UUID<input name="release" maxlength="512" required value="{{ inputs.release }}" placeholder="https://musicbrainz.org/release/…"></label>
+            <div class="rl-pair">
+              <label>Disc<input type="number" name="disc" min="1" max="65535" required value="{{ inputs.disc }}"></label>
+              <label>Track<input type="number" name="position" min="1" max="65535" required value="{{ inputs.position }}"></label>
+            </div>
+            <button class="dashboard-button dashboard-button-primary" name="action" value="lookup"{% if blocked %} disabled{% endif %}>Look up position</button>
+          </form>
+        </details>
+      </section>
+    </div>
+    <aside class="detail-panel rl-impact">
+      <h2>Review impact</h2>
+      <p>One association applies to <a href="?tab=placements{% if item %}&amp;candidate={{ item.pk }}{% endif %}#directory">{{ affected }} placement{{ affected|pluralize }}</a>. A change can affect future recording tags. Existing files need a separate managed metadata update.</p>
+      {% if item %}
+        {% if active %}<small>Current</small><p><code>{{ active.recording }}</code></p>{% endif %}
+        <small>Selected</small><p><code>{{ item.external_id }}</code></p>
+        {% if protected %}<p class="alert alert-warning">Protected provider recording. {% if state.shared %}A provider edition uses this recording. {% endif %}{% if state.canonical %}Registered ID · {{ state.canonical|join:", " }}. {% endif %}New associations are blocked.</p>{% endif %}
+        {% if state.duplicates %}
+          <p class="alert alert-warning"><a href="?candidate={{ item.pk }}&amp;tab=others#directory">{{ state.duplicates }} other recording{{ state.duplicates|pluralize }}</a> use this ID across {{ state.other_count }} placements. Their audio and identities remain separate.</p>
+        {% endif %}
+      {% endif %}
+      {% if protected and not item %}<p class="alert alert-warning">Provider identity protected. You can compare saved evidence without changing the association.</p>{% endif %}
+      {% if issues %}
+        <h3 class="h6">Before deciding</h3>
+        <ul>{% for reason,route in issues %}<li><a href="{% url route %}">{{ reason }}</a></li>{% endfor %}</ul>
+        <a class="dashboard-button" href="{{ request.get_full_path }}">Refresh readiness</a>
+      {% else %}<p class="rl-ready">Ready for review · Keep processing paused to save</p>{% endif %}
+      {% if item %}
+        {% if linked %}<p>This lookup is the active association.</p>
+        {% elif same_id %}<p>This ID is already linked. Replacing the association selects this saved lookup for the same ID. <a href="?candidate={{ active.evidence }}#compare">Inspect active lookup</a></p>{% endif %}
+        <form method="post" data-confirm>{% csrf_token %}
+          <input type="hidden" name="token" value="{{ token }}">
+          {% if linked or not protected %}
+            <button class="dashboard-button {% if not linked %}dashboard-button-primary{% endif %}" name="action" value="{{ primary }}"{% if issues %} disabled{% endif %}>Review · {{ label }}</button>
+          {% endif %}
+          {% if not linked %}<button class="dashboard-button" name="action" value="dismiss"{% if issues %} disabled{% endif %}>Review rejection</button>{% endif %}
+        </form>
+      {% else %}<p>Choose a lookup from the timeline or find new evidence to compare.</p>{% endif %}
+    </aside>
+  </div>
+  {% include 'native/recording_link_directory.html' %}
+</div>
+{% endblock %}

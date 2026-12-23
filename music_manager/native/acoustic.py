@@ -17,6 +17,10 @@ def words(fp):
     m.require(len(raw)%4==0 and len(raw)//4==fp['frames'] and hashlib.sha256(raw).hexdigest()==fp['raw_sha256'] and 150<=fp['frames']<=2000,'Invalid fingerprint payload')
     return tuple(x[0] for x in struct.iter_unpack('<I',raw))
 
+from . import worker_runtime
+
+
+@worker_runtime.decorate('FFmpeg / Chromaprint fingerprint', lambda v: 'Fingerprint ready' if v[0] else 'No fingerprint')
 def fingerprint(path,ffmpeg,ffprobe,timeout):
     data=json.loads(m.command([ffprobe,'-v','error',*LOCAL_INPUT,'-show_streams','-show_format','-of','json',path],min(timeout,30)))
     audio=[s for s in data['streams'] if s.get('codec_type')=='audio']

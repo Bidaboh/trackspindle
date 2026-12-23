@@ -1,7 +1,84 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page"><h1>Publication profiles</h1>
-<p>Enabled profiles are considered for complete eligible editions. Disabling a profile does not remove existing albums. Only verified manager installations can be updated.</p>
-<section class="detail-panel"><h2>How mixed albums qualify</h2>
-<p>Every track must qualify for the same profile. Different source formats and sample rates can coexist. The album page shows the last check for each evaluated profile.</p>
-<p><strong>FLAC and AIFF</strong> preserve each track’s sample rate and channels. A single 16-bit track rules out both 24-bit profiles, even when stored in a 24-bit file. Reducing real precision uses dither. Removing padding preserves the samples.</p>
-<p><strong>MP3</strong> requires mono or stereo throughout. Higher sample rates are converted to 44.1 or 48 kHz. Multichannel audio is never automatically mixed down.</p></section>
-<section class="detail-panel"><h2>Configured profiles</h2><div class="table-responsive"><table class="table"><thead><tr><th>Profile</th><th>Enabled</th><th>Action</th></tr></thead><tbody>{% for profile in profiles %}<tr><td>{{ profile.name }}</td><td>{% if profile.enabled %}<span class="album-status album-status-good">Enabled</span>{% else %}<span class="album-status album-status-neutral">Disabled</span>{% endif %}</td><td>{% if user.is_staff %}<form method="post" action="{% url 'change-profile' profile.pk %}">{% csrf_token %}<button name="enabled" value="{% if profile.enabled %}false{% else %}true{% endif %}">{% if profile.enabled %}Disable{% else %}Enable{% endif %}</button></form>{% endif %}</td></tr>{% endfor %}</tbody></table></div></section></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}
+{% block page_title %}Publication Profiles · {% endblock %}
+{% block content %}
+<script defer src="{% static 'library-catalog.js' %}?v=at3"></script>
+<div class="detail-page library-center profile-center">
+  <div class="section-head flex-wrap">
+    <h1 class="page-heading">Publication Profiles</h1>
+    <div class="library-actions">
+      <a class="dashboard-button" href="{% url 'albums' %}">Albums</a>
+      <a class="dashboard-button" data-way-related="Output settings" href="{% url 'settings' %}#outputs">Output settings</a>
+    </div>
+  </div>
+  <p>Choose which formats TrackSpindle considers for complete editions in the share folder.</p>
+  <p class="small text-body-secondary">Enabling a profile marks editions across your library for re-evaluation. Disabling keeps existing files and history.</p>
+  {% if notice.name %}
+    {% include 'native/status_notice.html' with level=notice.level title=notice.title body=notice.body href="#name-"|add:notice.name link="View profile" dismiss=True only %}
+  {% elif notice %}{% include 'native/status_notice.html' with level="info" title="Publication profile update" body=notice dismiss=True only %}{% endif %}
+  <section class="detail-panel" aria-labelledby="profile-count">
+    <div class="section-head flex-wrap mb-2">
+      <h2 id="profile-count" class="h5 mb-0">{{ enabled_count }} of {{ profiles|length }} enabled</h2>
+      <span class="small text-body-secondary">{% if user.is_staff %}Choose Details for rules and recorded results.{% else %}View only · Staff can change profiles.{% endif %}</span>
+    </div>
+    <table class="table library-table profile-table" aria-label="Share output profiles">
+      <thead><tr><th scope="col">Output</th><th scope="col">Setting</th><th scope="col">Every track needs</th>
+        <th scope="col" class="text-end">{% if user.is_staff %}Actions{% else %}Details{% endif %}</th></tr></thead>
+      <tbody>
+      {% for profile in profiles %}
+        <tr data-library-row="{{ profile.name }}">
+          <td><strong id="name-{{ profile.name }}">{{ profile.label }}</strong><small class="d-block text-body-secondary">{{ profile.kind }}</small></td>
+          <td class="text-nowrap">{% if profile.enabled %}<span class="album-status album-status-good">Enabled</span>{% else %}<span class="album-status album-status-neutral">Disabled</span>{% endif %}</td>
+          <td><span class="visually-hidden">Every track needs </span>{{ profile.rule }}</td>
+          <td><div class="library-actions justify-content-end">
+            <button type="button" class="dashboard-button dashboard-button-small" hidden
+                    data-at-subject="{{ profile.label }}" data-library-toggle="{{ profile.name }}" aria-controls="details-{{ profile.name }}"
+                    aria-describedby="name-{{ profile.name }}" aria-expanded="false">Details ▾</button>
+            {% if user.is_staff %}
+              <form method="post" action="{% url 'change-profile' profile.pk %}" data-confirm class="m-0">
+                {% csrf_token %}<input type="hidden" name="revision" value="{{ profile.revision }}">
+                <input type="hidden" name="enabled" value="{{ profile.enabled|yesno:'false,true' }}">
+                <button type="submit" class="dashboard-button dashboard-button-small{% if not profile.enabled %} dashboard-button-primary{% endif %}">{% if profile.enabled %}Disable{% else %}Enable{% endif %}<span class="visually-hidden"> {{ profile.label }}</span></button>
+              </form>
+            {% endif %}
+            
+          </div></td>
+        </tr>
+        <tr id="details-{{ profile.name }}" data-library-context {% if selected == profile.name %}data-initial-open{% endif %}>
+          <td colspan="4"><div class="library-context">
+            <div>
+              <h3 class="h6 mt-0">{{ profile.label }} requirements</h3>
+              <p>{{ profile.explanation }}</p>
+              <a class="dashboard-button dashboard-button-small mt-2" href="{% url 'settings' %}#policy-{{ profile.name }}">Metadata &amp; artwork<span class="visually-hidden"> for {{ profile.label }}</span></a>
+            </div>
+            <div>
+              <h3 class="h6 mt-0">Recorded edition outcomes</h3>
+              <div id="results-{{ profile.name }}" aria-live="polite">
+                {% if selected == profile.name %}
+                  <div data-profile-results>
+                    {% if profile.outcomes %}
+                      <dl class="profile-outcomes">{% for state, count in profile.outcomes %}
+                        <div><dt>{{ state }}</dt><dd>{{ count }}</dd></div>
+                      {% endfor %}</dl>
+                    {% else %}<p>No recorded outcomes for this profile.</p>{% endif %}
+                    <p class="small text-body-secondary">Last saved state per edition. Files have not been checked here. Incompatible means a format requirement was unmet.</p>
+                  </div>
+                {% else %}
+                  <a class="dashboard-button dashboard-button-small" data-profile-load href="{% url 'profiles' %}?outcomes={{ profile.name|urlencode }}#details-{{ profile.name }}">View recorded outcomes</a>
+                {% endif %}
+              </div>
+            </div>
+          </div></td>
+        </tr>
+      {% empty %}<tr><td colspan="4">No publication profiles are configured.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </section>
+  <details class="detail-panel">
+    <summary>How mixed albums qualify</summary>
+    <p class="mt-3">Every track needs an eligible lossless source for the same output, with at least 16 effective bits and a sample rate of 44.1 kHz or higher. Source formats and sample rates can vary across tracks.</p>
+    <p><strong>FLAC and AIFF</strong> preserve each track’s sample rate and channels. One 16-bit track rules out both 24-bit profiles, even in a 24-bit file. Reducing real precision uses dither. Removing padding preserves the samples.</p>
+    <p><strong>MP3</strong> requires mono or stereo throughout. Other eligible sample rates convert to 44.1 or 48 kHz. Multichannel audio is never automatically mixed down.</p>
+    <p>Only albums TrackSpindle can verify it installed may be updated. In Albums, open an edition’s Publication &amp; sources tab to inspect the last checks.</p>
+  </details>
+</div>
+{% endblock %}

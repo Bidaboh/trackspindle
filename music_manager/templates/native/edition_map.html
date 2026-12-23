@@ -1,0 +1,23 @@
+<div data-map>
+{% if selected_draft %}
+  <form method="get" class="le-tools" data-window>
+    <label>Disc<input type="number" name="disc" min="1" max="65535" value="{{ selected_disc }}" required></label>
+    <label>Jump to track<input type="number" name="start" min="1" max="65535" value="{{ first }}" required></label>
+    <button class="dashboard-button">Show positions</button>
+  </form>
+  <div class="dashboard-actions flex-wrap">
+    {% if previous_disc %}<a data-window href="?disc={{ previous_disc }}&amp;start=1#map">Disc {{ previous_disc }} ←</a>{% endif %}
+    {% if previous %}<a data-window href="?disc={{ selected_disc }}&amp;start={{ previous }}#map">Previous 15</a>{% endif %}
+    <strong>Disc {{ selected_disc }} · {{ first }}–{{ last }}</strong>
+    {% if following %}<a data-window href="?disc={{ selected_disc }}&amp;start={{ following }}#map">Next 15</a>{% endif %}
+    {% if next_disc %}<a data-window href="?disc={{ next_disc }}&amp;start=1#map">→ Disc {{ next_disc }}</a>{% endif %}
+  </div>
+  <div class="le-slots">
+  {% for number,track,internal in map_slots %}
+    {% if track %}<a class="le-listed" href="#position-{{ track.pk }}" title="{{ track.title }}">{{ number }}<small>Listed</small></a>
+    {% else %}<a class="{% if internal %}le-gap{% endif %}" href="?disc={{ selected_disc }}&amp;position={{ number }}&amp;start={{ first }}#add" data-disc="{{ selected_disc }}" data-track="{{ number }}">{{ number }}<small>{% if internal %}Gap{% else %}Open{% endif %}</small></a>{% endif %}
+  {% endfor %}
+  </div>
+  {% for track in tracks %}<div id="position-{{ track.pk }}" class="le-link">{{ track.position }} · <a target="_blank" rel="noopener" href="{% url 'album' selected_draft.pk %}?track={{ track.pk }}">{{ track.title }} ↗</a></div>{% endfor %}
+{% else %}<p>Draft unavailable. Reopen Albums.</p>{% endif %}
+</div>

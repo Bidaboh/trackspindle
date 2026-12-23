@@ -1,0 +1,41 @@
+{% extends 'base.html' %}
+{% block content %}
+<section class="detail-page detail-panel confirmation-panel p-3 text-break" id="action-confirmation">
+  <h1 class="h4" id="confirmation-title">{{ label }}?</h1>
+  <a href="{{ back }}" data-dismiss-confirm class="dashboard-button mb-3">Back to workspace</a>
+  {% if base %}<p><strong>{% if clone %}Source{% else %}Draft{% endif %}</strong> · {{ base.title }} · {{ base.album_artist_credit }} · {{ base.date|default:"Undated" }}<br><code>{{ base.pk }}</code></p>{% endif %}
+  {% with data=detail.data s=detail.summary %}
+  {% if action == 'create' or action == 'copy' %}
+    <p><strong>New draft</strong> · {{ data.name }} · {{ data.credit }} · {{ data.date|default:"Undated" }}</p>
+    {% if data.album %}<p>Existing group · {{ detail.group }} · {{ detail.group_artist|default:"Unknown artist" }}<br><code>{{ data.album }}</code></p>
+    {% else %}<p>A new album group will use this title and artist.</p>{% endif %}
+    {% if not clone %}<p>The draft starts empty. Add positions before confirming the list.</p>{% endif %}
+  {% elif destination %}
+    <p><strong>Destination draft</strong> · {{ destination.title }} · {{ destination.album_artist_credit }} · {{ destination.date|default:"Undated" }}<br><code>{{ destination.pk }}</code></p>
+    <p>{{ detail.existing }} existing positions retained + {{ s.total }} imported = {{ detail.existing|add:s.total }} listed. No overlap.</p>
+    <h2 class="h6">Result by disc</h2>
+    {% for d in detail.result %}<p>Disc {{ d.disc }} · {{ d.retained }} retained + {{ d.incoming }} added · {{ d.gaps }} internal gap{{ d.gaps|pluralize }}</p>{% endfor %}
+  {% elif editing and action != 'confirm' %}
+    <p><strong>Disc {{ data.disc }} · Track {{ data.position }}</strong><br>{{ data.title }} · {{ data.artist|default:"No track credit" }}</p>
+    <p>{% if data.recording %}Reuse recording unchanged · <code>{{ data.recording }}</code>{% else %}Create recording{% endif %}<br>{{ detail.recording_title }} · {{ detail.performer|default:"Unknown performer" }} · {{ detail.length }}</p>
+    {% if data.recording and data.title != detail.recording_title %}<p class="text-warning-emphasis">Track title differs from the recording title. Both will be preserved.</p>{% endif %}
+    {% if data.recording and data.artist and data.artist != detail.performer %}<p class="text-warning-emphasis">The track credit differs from the recording performer. Check both before saving.</p>{% endif %}
+    {% if action == 'continue' %}<p>Continue at the next open position on this disc.</p>{% endif %}
+  {% endif %}
+  {% if s %}<h2 class="h6">Entire list · {{ s.total }} positions across {{ s.discs|length }} disc{{ s.discs|length|pluralize }}</h2>
+    {% for disc in s.discs %}<p>Disc {{ disc.disc }} · {{ disc.n }} listed through position {{ disc.last }}</p>{% endfor %}
+    {% if clone %}<p>All pages are included, regardless of filters. Existing recordings are reused with independent placements. No audio, release identifiers or placement evidence will transfer. The destination stays a draft.</p>
+    {% else %}<p>{{ s.audio }} with recorded audio · {{ s.unattached }} without. Missing audio is allowed. Completion and publication still require eligible sources.</p>
+      <p class="alert alert-warning">This fixes the full expected list and enables normal completion and publication checks. Future additions require a separate edition. Review managed metadata updates for previously retained copies.</p>
+    {% endif %}
+  {% endif %}
+  {% endwith %}
+  <p class="detail-help">Review expires in 15 minutes. Audio approval is separate.</p>
+  <form data-cf-final data-cf-status="{{ back }}" action="{{ back }}" method="post">{% csrf_token %}
+    <input type="hidden" name="ticket" value="{{ ticket }}">
+    {% if clone or action == 'confirm' %}<label class="d-block mb-3"><input type="checkbox" required name="agree" value="yes"> {% if clone %}Reuse every listed recording at its source position across all discs and pages.{% else %}I checked every disc and page. This is the complete expected list.{% endif %}</label>
+    {% else %}<input type="hidden" name="agree" value="yes">{% endif %}
+    <button class="dashboard-button dashboard-button-primary">{{ label }}</button>
+  </form>
+</section>
+{% endblock %}

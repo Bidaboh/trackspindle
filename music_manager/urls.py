@@ -1,9 +1,12 @@
 from django.contrib.auth import views as auth
 from django.urls import path
-from music_manager.native import local_links, bulk_cleanup, playback_views, statistics_views, naming_views
+from music_manager.native import associations, bulk_retry, reconsider
+from music_manager.native import first_setup, local_links, bulk_cleanup, playback_views, statistics_views, naming_views, operations
 from music_manager.native import local_editions
 from music_manager.native import audio_inspection, discogs, permanent, artwork_review, views, reviews, album_views, maintenance_views, duplicates, catalog_views, accounts, file_details, cover_views, metadata_request_views, fact_views
 urlpatterns = [
+    path('settings/associations/', associations.manage, name='associations'),
+    path('settings/associations/<int:pk>/', associations.manage, name='association-edit'),
     path('albums/<uuid:pk>/copy/<uuid:target>/', local_editions.manage, {'clone':True}, name='local-import'),
     path('tracks/<uuid:pk>/local-links/', local_links.reconcile, name='local-links'),
     path('albums/local/new/', local_editions.manage, name='local-new'),
@@ -11,6 +14,8 @@ urlpatterns = [
     path('albums/<uuid:pk>/tracklist/', local_editions.manage, name='local-tracklist'),
     path('reviews/<uuid:pk>/manual/', local_editions.manual, name='manual-placement'),
     path('', views.dashboard, name='dashboard'),
+    path('setup/', first_setup.onboarding, name='first-setup'),
+    path('setup/start/', first_setup.first_start, name='first-start'),
     path('login/', accounts.SignIn.as_view(), name='login'),
     path('accounts/', accounts.index, name='accounts'),
     path('accounts/password/', accounts.ChangePassword.as_view(), name='change-password'),
@@ -18,8 +23,19 @@ urlpatterns = [
     path('logout/', auth.LogoutView.as_view(), name='logout'),
     path('healthz/', views.health),
     path('queue/', views.jobs, name='queue'),
-    path('queue/bulk-retry/', views.bulk_retry, name='queue-bulk-retry'),
+    path('workers/', operations.manager, name='workers'),
+    path('workers/concurrency/', operations.set_concurrency, name='worker-concurrency'),
+    path('workers/types/', operations.set_types, name='worker-types'),
+    path('workers/chrome/', operations.chrome, name='worker-chrome'),
+    path('workers/estimate/', operations.estimate_view, name='worker-estimate'),
+    path('queue/bulk-retry/', bulk_retry.submit, name='queue-bulk-retry'),
+    path('queue/bulk-retry/count/', bulk_retry.count, name='queue-retry-count'),
+    path('queue/bulk-retry/history/', bulk_retry.history, name='queue-retry-history'),
+    path('queue/bulk-retry/<uuid:pk>/', bulk_retry.detail, name='queue-retry-request'),
+    path('queue/bulk-retry/<uuid:pk>/action/', bulk_retry.action, name='queue-retry-action'),
+    path('queue/<uuid:pk>/quick/', views.job_quick, name='job-quick'),
     path('queue/<uuid:pk>/', views.job_detail, name='job'),
+    path('queue/<uuid:pk>/audio/', playback_views.play_job, name='job-audio'),
     path('queue/<uuid:pk>/defer-adoption/', views.defer_adoption, name='defer-adoption'),
     path('queue/<uuid:pk>/cancel/', views.cancel_job, name='cancel-job'),
     path('queue/<uuid:pk>/retry/', views.retry, name='retry'),
@@ -41,6 +57,8 @@ urlpatterns = [
     path('catalog/<uuid:pk>/', file_details.detail, name='file-detail'),
     path('catalog/<uuid:pk>/metadata/', views.update_metadata, name='update-metadata'),
     path('reviews/', reviews.index, name='reviews'),
+    path('reviews/reconsider/', reconsider.view, name='reconsider'),
+    path('reviews/reconsider/<uuid:pk>/', reconsider.view, name='reconsider-plan'),
     path('reviews/bulk/', reviews.bulk, name='review-bulk'),
     path('reviews/group/<uuid:release_id>/', reviews.related, name='review-group'),
     path('reviews/group/<uuid:release_id>/approve/', reviews.approve_group, name='approve-review-group'),
@@ -50,8 +68,10 @@ urlpatterns = [
     path('reviews/<uuid:pk>/decision/', reviews.decide, name='review-decision'),
     path('artists/', catalog_views.artists, name='artists'),
     path('artists/<uuid:pk>/', catalog_views.artist_detail, name='artist'),
+    path('artists/<uuid:pk>/merge/', catalog_views.artist_merge, name='artist-merge'),
     path('album-groups/', catalog_views.groups, name='album-groups'),
     path('album-groups/<uuid:pk>/', catalog_views.group_detail, name='album-group'),
+    path('album-groups/<uuid:pk>/merge/', catalog_views.group_merge, name='album-group-merge'),
     path('catalog/merge/<str:kind>/<uuid:pk>/', catalog_views.merge, name='catalog-merge'),
     path('tracks/<uuid:pk>/edit/', catalog_views.edit_track, name='edit-track'),
     path('albums/', album_views.albums, name='albums'),

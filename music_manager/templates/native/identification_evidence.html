@@ -1,0 +1,77 @@
+  {% with audio=analysis.sections %}{% if audio %}
+  <details><summary>Local audio sections · {{ audio.status }}</summary>
+    {% if audio.parts %}{{ audio.parts|length }} section{{ audio.parts|length|pluralize }} · {{ audio.padding_ms }} ms estimated edge silence · {{ audio.active_ms }} ms after trimming for comparison only.{% endif %}
+    {% for hit in audio.partial %}<p>{{ hit.kind }} · {{ hit.sections|join:", " }} · {{ hit.difference_ms }} ms difference. Partial evidence only.</p>{% endfor %}
+    {% for hit in audio.conflicts %}<p>Prefix matched but sections disagreed. Excluded from recording support. {% for name,score in hit.section_scores.items %}{{ name }} {{ score|floatformat:3 }} {% endfor %}</p>{% endfor %}
+    {% for hit in audio.matches %}{% if hit.section_scores %}<p>{% for name, score in hit.section_scores.items %}{{ name }} {{ score|floatformat:3 }} · {% endfor %}adjusted difference {{ hit.active_difference_ms }} ms</p>{% endif %}{% endfor %}
+  </details>{% endif %}{% endwith %}
+  {% if analysis.filename.parser %}
+  <details class="my-2 text-break"><summary>Filename and folder evidence</summary>
+    <p class="detail-help">From the original location at analysis time. Hints cannot authorize an edition.</p>
+    <dl class="small my-2">
+      {% for hint in path_claims %}
+        <dt class="text-body-secondary fw-medium">{{ hint.source }} · {{ hint.field }}</dt>
+        <dd class="fw-semibold text-start text-break mb-2">{{ hint.value }}</dd>
+      {% endfor %}
+    </dl>
+    {% for warning in analysis.filename.warnings %}<p>{{ warning }}</p>{% endfor %}
+    {% if analysis.filename.conflicts %}<p>Different claims for {{ analysis.filename.conflicts|join:", " }}</p>{% endif %}
+  </details>
+  {% endif %}
+  {% if analysis.identifiers %}
+    {% if analysis.identifiers.invalid %}<p>Unusable identifiers · {{ analysis.identifiers.invalid|join:", " }}</p>{% endif %}
+    {% if analysis.identifiers.multiple %}<p>Multiple values · {{ analysis.identifiers.multiple|join:", " }}</p>{% endif %}
+  {% endif %}
+  {% with disc=analysis.disc_evidence %}{% if disc %}
+  <details class="my-2"><summary>Disc and local sidecar evidence</summary>
+    {% if not disc.enabled %}<p>Local sidecar lookup disabled.</p>{% elif disc.held %}<p>Original folder unavailable for this held source.{% if disc.historical %} Showing the earlier sidecar snapshot.{% endif %}</p>{% endif %}
+    <p>{{ disc.ids|length }} embedded MusicBrainz Disc ID{{ disc.ids|length|pluralize }} · {{ disc.skipped }} skipped sidecar{{ disc.skipped|pluralize }}{% if disc.incomplete %} · scan incomplete{% endif %}</p>
+    {% for claim in disc.claims %}<p>{{ claim.source }} · {% if claim.image %}{{ claim.count }} indexed tracks in one file. Single-track placement requires review.{% else %}{{ claim.position }} of {{ claim.count }}{% endif %}{% if claim.offsets %} · sector table supplied{% endif %}
+      {% if claim.title %} · {{ claim.title }}{% endif %}{% if claim.performer %} · {{ claim.performer }}{% endif %}
+      {% if claim.isrc %} · ISRC {{ claim.isrc }}{% endif %}{% if claim.structured %} · INDEX 01 at frame {{ claim.index }}{% endif %}
+      {% if claim.track_ms %} · {{ claim.track_ms }} ms{% endif %}{% if claim.crc %} · reported test and copy CRCs {{ claim.crc }}{% endif %}
+      {% if claim.source == 'Playlist' %} · order for reference only{% endif %}</p>{% endfor %}
+    <p class="detail-help">Audio durations are estimates. Only embedded identifiers or a sector table are compared as disc evidence.</p>
+  </details>
+  {% endif %}{% endwith %}
+  {% with group=analysis.album_context %}{% if group %}
+  <details class="my-2 text-break"><summary>Album comparison · {{ group.members }} distinct input{{ group.members|pluralize }}</summary>
+    {% if group.country_choice %}<p class="text-break">Equivalent country editions · {% for territory,stamp in group.country_choice.alternatives %}{{ territory }} {{ stamp }}{% if not forloop.last %} · {% endif %}{% empty %}{{ group.country_choice.countries|join:", " }}{% endfor %}. Proposed {{ group.country_choice.chosen }} {{ group.country_choice.date }} ({{ group.country_choice.release }}){% if group.country_choice.precision_preferred %} because it has the most precise compatible release date{% else %} by rank{% endif %}. The source country remains unverified.</p>{% endif %}
+    {% if group.search_stages %}<p>Discovery · {{ group.search_stages|join:" → " }}</p>{% endif %}
+    {% if group.patterns %}<p>Possible systematic tag problems · {{ group.patterns|join:", " }}</p>{% endif %}
+    {% if group.context_limited %}<p>Large group. Only the closest compatible observations were compared.</p>{% endif %}
+    {% if group.provider_retries %}<p>Provider retries · {{ group.provider_retries }}</p>{% endif %}
+    {% if group.second_pass %}<p>Reconsidered after waiting for related album evidence.</p>{% endif %}
+    {% if group.profile_preview %}<details><summary>How other profiles would treat this proposal</summary>
+    <p class="detail-help">Same evidence and placement at analysis time. Search and assignment are held fixed. Passing a profile check cannot approve a file.</p>
+    {% for label,reason in group.profile_preview.items %}<p>{{ label }} · {{ reason|default:"Passes profile checks" }}</p>{% endfor %}</details>{% endif %}
+    <p>{{ group.profile|capfirst }} · {{ group.decision }}</p>
+    {% if group.catalog_agreement %}<p>Catalog comparison · {{ group.catalog_agreement }}</p>{% endif %}
+    {% if group.route %}<p>Decision route · {{ group.route }}</p>{% endif %}
+    {% if group.diagnostics %}
+    <details><summary>Candidate diagnostics · {{ group.diagnostics.alternatives }} compared</summary>
+    {% if group.diagnostics.missing %}<p>Missing tags · {{ group.diagnostics.missing|join:", " }}</p>{% endif %}
+    {% for label,count in group.diagnostics.differences.items %}<p>{{ label }} · {{ count }}</p>{% endfor %}
+    <p class="detail-help">Counts cover all alternatives. Missing data may be covered by other evidence.</p></details>
+    {% endif %}
+    {% for key,value in group.assessment.items %}<span class="me-2">{{ key|capfirst }} · {{ value }}</span>{% endfor %}
+    {% if group.browsed_peers %}<p>{{ group.browsed_peers }} distinct peer recordings compared · {{ group.common_count }} shared releases</p>{% endif %}
+    {% if group.bases %}<details><summary>Why these files were grouped</summary>
+    {% for peer,bases in group.bases.items %}<p>Job {{ peer }} · shared {{ bases|join:", " }}</p>{% endfor %}</details>{% endif %}
+    <p>{{ group.limits.tolerance }} ms comparison tolerance · {{ group.limits.families }} required evidence families · {{ group.limits.coverage }}% minimum coverage · {{ group.limits.lead }} point minimum lead</p>
+    <p>At analysis time, {{ group.duplicates }} duplicate{{ group.duplicates|pluralize }} and {{ group.excluded }} incompatible or stale observation{{ group.excluded|pluralize }} were excluded. Coverage describes the proposed tracklist only.</p>
+    {% if group.incomplete %}<p class="text-warning-emphasis">Incomplete evidence. A lookup failed or a comparison budget was reached.</p>{% endif %}
+    {% for conflict in group.conflicts %}<p>{{ conflict }}</p>{% endfor %}
+    {% for edition in group.editions %}
+      <details><summary>{{ edition.release }} · {% if edition.incomplete %}incomplete{% else %}rank {{ edition.rank }} · {{ edition.coverage }}% coverage{% if edition.competing %} · tied editions{% endif %}{% endif %}</summary>
+      {% if not edition.incomplete %}
+      <p>{{ edition.gaps }} open positions · {{ edition.unmatched }} unassigned inputs · {{ edition.collisions }} collisions · {{ edition.order_breaks }} order changes · {{ edition.tied_rows }} inputs with equal top scores</p>
+      {% if edition.pattern.scheme %}<p>Numbering · {{ edition.pattern.scheme }}{% if edition.pattern.aligned %} · {{ edition.pattern.aligned }} aligned durations · combined difference {{ edition.pattern.total_delta }} ms · spread {{ edition.pattern.spread }} ms{% endif %}</p>{% endif %}
+      {% if edition.isolated %}<p>This position has independent identifiers and no competing assignment.</p>{% endif %}
+      {% if edition.witnesses %}<p>{{ edition.witnesses|length }} independent neighboring recordings agree on this edition and their positions.</p>{% endif %}
+      {% if edition.tied %}<p>Equally good assignments exist for this file.</p>{% endif %}
+      {% for slot in edition.positions %}<p class="small">Disc {{ slot.disc }} · Track {{ slot.track }} · {% if slot.job == source_job.pk|stringformat:"s" %}This file{% else %}Job {{ slot.job }}{% endif %} · weight {{ slot.weight }} · {{ slot.reasons|join:", " }}</p>{% endfor %}
+      {% endif %}</details>
+    {% empty %}<p>No complete provider tracklist compared.</p>{% endfor %}
+  </details>
+  {% endif %}{% endwith %}

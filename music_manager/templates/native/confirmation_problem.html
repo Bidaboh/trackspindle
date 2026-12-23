@@ -1,0 +1,14 @@
+{% extends 'base.html' %}
+{% block page_title %}Review action · {% endblock %}
+{% block content %}
+<section class="detail-page detail-panel cf-page" id="action-confirmation" data-cf-problem>
+  <h1 id="confirmation-title">{% if uncertain %}Check the current status{% else %}Action not accepted{% endif %}</h1>
+  <div class="alert alert-warning" role="alert" tabindex="-1">{{ reason }}</div>
+  {% if uncertain %}<p>Some work may have completed. Inspect the current record and history before deciding whether further action is needed.</p>
+  {% else %}<p>Check the latest information before starting a new review.</p>{% endif %}
+  <p>Do not resubmit the previous form.</p>
+  <a class="dashboard-button dashboard-button-primary" href="{{ back }}">View current information</a>
+  <a class="dashboard-button" href="{% url 'dashboard' %}">Dashboard</a>
+  <button type="button" class="btn btn-outline-secondary" hidden data-dismiss-confirm>Close</button>
+</section>
+{% endblock %}

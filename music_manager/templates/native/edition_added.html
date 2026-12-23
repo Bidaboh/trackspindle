@@ -1,0 +1,1 @@
+{% if edition.added_at %}<time datetime="{{ edition.added_at|date:'c' }}"{% if edition.added_at_inferred %} title="Recovered from a recorded creation event"{% endif %}>{{ edition.added_at|date:"Y-m-d H:i" }}</time>{% if edition.added_at_inferred %}<span class="edition-subline">From creation record</span>{% endif %}{% else %}<span class="edition-subline">Unknown</span>{% endif %}

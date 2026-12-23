@@ -26,11 +26,19 @@ def response(request, fragments):
         normalized = re.sub(r'name="csrfmiddlewaretoken" value="[^"]+"', 'name="csrfmiddlewaretoken"', html)
         if key=='pager':
             links=[]
-            for url in (context['page'].previous_url,context['page'].next_url):
+            urls=[context['page'].previous_url,context['page'].next_url]
+            if context.get('numbered_queue'):
+                urls += [item['url'] for item in context['nearby']]
+            for url in urls:
                 params=parse_qs(urlsplit(url).query)
                 token=params.pop('cursor',[''])[0]
                 links.append([params,signing.loads(token,salt='native-keyset') if token else None])
             normalized=json.dumps(links,sort_keys=True)
+            if context.get('numbered_queue'):
+                # Include count and page indicators while ignoring timestamped
+                # signatures in otherwise unchanged numerical links.
+                normalized += json.dumps({'number':context['page'].number,'count':context['sample'],
+                    'pinned':len(context['running']),'visible':len(context['page'])},default=str,sort_keys=True)
         revision = hashlib.sha256(normalized.encode()).hexdigest()[:20]
         revisions[key] = revision
         if known.get(key) != revision: changed[key] = html

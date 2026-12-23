@@ -1,0 +1,3 @@
+<label>Rows per page<select class="form-select" name="size">{% for n in sizes %}<option {% if n == size %}selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+<button class="dashboard-button dashboard-button-primary">Apply filters</button>
+<a class="dashboard-button" href="?tab={{ tab }}">Clear filters</a>

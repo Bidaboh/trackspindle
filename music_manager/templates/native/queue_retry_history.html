@@ -1,0 +1,10 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page">
+  <div class="dashboard-heading"><h1>Bulk retry history</h1><a class="dashboard-button dashboard-button-small" data-way-native href="{% url 'queue' %}">Browse Queue</a></div>
+  <p class="detail-help">Persistent prepared selections and background requests created by your account. Queued counts show admission only. Open a request for progress and individual outcomes. Smaller atomic selections are recorded in individual job history.</p>
+  <section class="detail-panel"><div class="table-responsive"><table class="table at-results"><caption class="visually-hidden">Prepared retry requests and admission outcomes</caption><thead><tr><th scope="col">Request</th><th scope="col">Status</th><th scope="col">Prepared</th><th scope="col">Queued</th><th scope="col">Skipped</th><th scope="col">Unsuccessful</th></tr></thead><tbody>
+  {% for batch in page %}<tr data-at-native data-way-row="batch-{{ batch.pk }}"><td><a href="{% url 'queue-retry-request' batch.pk %}">{{ batch.created_at|date:'M j, Y H:i T' }}</a><details data-at-detail><summary>Details</summary><small class="detail-help d-block text-break">Request {{ batch.pk }}</small><a href="{% url 'queue-retry-request' batch.pk %}">View prepared jobs and outcomes</a></details></td><td>{{ batch.state|capfirst }}</td><td>{{ batch.selected_count }} prepared<br>{{ batch.queued_count }} queued</td><td>
+{% if batch.skipped_count %}<a href="{% url 'queue-retry-request' batch.pk %}?outcome=skipped">{{ batch.skipped_count }} skipped</a>{% else %}0 skipped{% endif %}<br>
+{% if batch.failed_count %}<a href="{% url 'queue-retry-request' batch.pk %}?outcome=failed">{{ batch.failed_count }} unsuccessful</a>{% else %}0 unsuccessful{% endif %}</td></tr>{% empty %}<tr><td colspan="4">No persistent bulk retry requests.</td></tr>{% endfor %}
+  </tbody></table></div>{% include 'native/pager.html' %}</section>
+</div>{% endblock %}

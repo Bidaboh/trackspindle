@@ -1,0 +1,19 @@
+<div data-paths>
+{% if error %}<p class="alert alert-warning" role="alert">{{ error }}</p>{% endif %}
+{% for row in rows %}<article data-example="{{ forloop.counter0 }}" class="dn-example">
+<div class="dn-inline"><h3>{{ row.label }}</h3>{% if row.status %}<span class="dn-tag">{{ row.status }}</span>{% endif %}</div>
+<div class="dn-caption">Current · {{ active.origin }}</div>
+{% include 'native/naming_path.html' with value=row.before root=active.root %}
+{% if row.after %}<div class="dn-caption">{% if ticket %}Reviewed proposal{% else %}Draft{% endif %}</div>
+{% include 'native/naming_path.html' with value=row.after root=active.root %}{% endif %}
+{% if not ticket and row.after.parts %}<details class="dn-tree"><summary>Folder hierarchy</summary>
+<ol><li><small>Root · fixed</small><code>{{ active.root }}</code></li>
+{% for part,changed in row.after.parts %}<li style="--level:{{ forloop.counter }}"><small>{% if forloop.first and role == 'share' %}Profile · fixed{% elif forloop.last %}Filename{% else %}Folder{% endif %}</small><code>{{ part }}</code></li>{% endfor %}</ol></details>{% endif %}
+</article>{% endfor %}
+{% if not ticket %}<details data-compare>
+<summary>Compare all three destinations</summary>
+<p class="small">Effective layouts only. Share uses the example profile selected above.</p>
+{% for card in cards %}<div class="dn-example"><h3>{{ card.label }} · {{ card.rule.preset|capfirst }}</h3>
+{% for example in card.examples %}<div data-example="{{ forloop.counter0 }}"><span class="dn-caption">{{ example.label }}</span>{% include 'native/naming_path.html' with value=example root=card.root %}</div>{% endfor %}</div>{% endfor %}
+</details>{% endif %}
+</div>

@@ -59,9 +59,25 @@ when needed). Do not commit the populated file. Provide read/traversal
 access to the runtime UID on the selected tree; do not recursively change
 existing library permissions. Keep the example paths beneath the same
 music mount, and leave the four directory role settings at their defaults.
-The program's normal initial auto-start default is true; this example
-deliberately starts paused. Saved UI pause/settings take precedence after
-the database exists.
+Fresh installations of this source wait for a confirmed first start even if
+an older environment sets PROCESSING_AUTO_START=true. Existing installations
+keep their saved pause state. Keep false for the published alpha.1 image.
+
+### Alpha.2 configuration
+
+For existing installations, follow the [upgrade plan](UPGRADING.md). See [changes](ALPHA-2.md) and [identification examples](FILE_IDENTIFICATION.md). Alpha.2 is not yet published. The image digest below belongs only to alpha.1.
+
+| Choice | Initial setting |
+| --- | --- |
+| Media access | MEDIA_WRITE_ENABLED=false and MUSIC_MOUNT_MODE=ro |
+| Workers | NUMBER_OF_WORKERS=1, ADAPTIVE_WORKERS=false, ADAPTIVE_WORKER_PROFILE=balanced |
+| Identification | IDENTIFY_PROFILE=balanced, IDENTIFY_WATCH_RETRY=false |
+| MusicBrainz | Public endpoint, shared reservations at least 1.1 seconds apart |
+| Direct mirror | MUSICBRAINZ_SELF_HOSTED_URL empty, MUSICBRAINZ_SELF_HOSTED_RPS=1 |
+
+Saved UI overrides take priority over environment defaults for runtime settings. Clearing an override restores the environment or built-in value. Worker count zero drains workers. Automatic reconsideration can return changed pending identities to processing, including normal retention.
+
+For faster lookups on your own direct mirror, set the primary or backup endpoint and copy its exact eligible private base URL to MUSICBRAINZ_SELF_HOSTED_URL. Start at one request per second and increase only within the mirror's capacity (1–20). Never opt in a forwarder to the public service. Use final URLs without redirects. A cooldown is not a reason to switch endpoints.
 
 ## 2. Choose one installation method
 
@@ -73,12 +89,36 @@ Source builds require modern Docker BuildKit. Psycopg is compiled in a separate 
 ```sh
 docker compose -p trackspindle-demo build app
 docker compose -p trackspindle-demo up -d --wait --wait-timeout 600 app
-docker compose -p trackspindle-demo exec app python manage.py createsuperuser
+docker compose -p trackspindle-demo logs --tail=100 app
 ```
 
-**Prebuilt image** (only after an approved image is actually released):
-set `MUSIC_MANAGER_IMAGE` in `.env` to the approved image digest in
-`ghcr.io/bidaboh/trackspindle`. The first image platform is Linux amd64.
+### Installing an alpha.2 image
+
+For a new installation from an approved alpha.2 image, use compose.image.yaml with a private writable APP_CONFIG_HOST_PATH and nonzero PUID and PGID. Set MUSIC_MANAGER_IMAGE to the approved digest when published. For an isolated private preview that you already loaded locally, specify its exact local tag and use the command below without pulling an application image. Do not use the alpha.1 digest or its CLI provisioning instructions for alpha.2.
+
+```sh
+docker compose -f compose.image.yaml -p trackspindle-demo up -d --pull never --wait --wait-timeout 600 app
+```
+
+This offline startup requires both images to be present, including postgres:17. For published images, pull the approved images first. Preserve the original mounts on an upgrade.
+
+### Browser setup for this source
+
+1. Keep container logs private. Anyone who can read a valid code can claim the first superuser. Read the newest TrackSpindle first setup code from the app container output or the private file `/config/initial-setup-code.txt`. Use your container manager's log viewer if you prefer. Do not share a log capture.
+2. Open `http://localhost:8095/` locally or via an SSH tunnel, or use a private HTTPS endpoint. Enter the code. The server issues a replacement after 30 minutes while unclaimed. Using a code consumes it and reserves setup for that browser for 15 minutes. If interrupted, wait for renewal or restart the unclaimed app to invalidate earlier codes and issue a fresh one. If the file is unavailable or occupied, use the newest code in container logs.
+3. Choose a username and password. The first account is a superuser. Registration closes on creation. Sign in again to resume unfinished settings. Choose a display timezone and worker count, review the four container paths and media access, then finish paused. Only changed values become saved overrides.
+4. Review Settings, Worker Manager and backup options. Start processing separately from Dashboard or Worker Manager when ready. A positive worker count is required. Processing starts with permanent inventory before ordinary claims. Changing settings or restarting the container does not release the first-start hold.
+
+An optional `INITIAL_SETUP_SECRET` in the private .env can be used instead of the generated code during its first issuance window. Use an independent random value of 32–256 characters, for example a third `openssl rand -hex 32` output. Never reuse any other credential. This alternative expires on the first code rotation, restart or successful claim. Remove it from .env after setup. The generated code is still printed. Clearing accounts or disabling administrators cannot reopen setup.
+
+For trusted console recovery on an established installation use `docker compose -p trackspindle-demo exec app python manage.py changepassword USERNAME` for an active account. If no administrator was ever created on an older installation, the trusted `createsuperuser` command is still available. Use the appropriate project and Compose file.
+
+### Published alpha.1 image
+
+The following older image still uses command-line provisioning. Its initial pause does not prevent library inventory.
+
+**Prebuilt image** (released alpha.1, Linux amd64):
+set `MUSIC_MANAGER_IMAGE=ghcr.io/bidaboh/trackspindle@sha256:ecb7e5ef350a7f3e79176da4143713558b277abf7a5cfa08d0c25eac4c6625fa` in `.env`. Check the [release](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) for source, notices and manifest. Source features after the tagged commit are not available in this image.
 Do not use the development tag. Create a private existing
 config directory writable by the chosen nonroot UID/GID, and set
 `APP_CONFIG_HOST_PATH` to its absolute path. Keep this directory separate
@@ -102,8 +142,7 @@ name for all later commands. Do not create an additional administrator if
 one already exists.
 
 The browser is available at `http://localhost:8095/` (or your selected port).
-PostgreSQL has no published port. Keep the service on localhost; for remote
-use configure an authenticated HTTPS reverse proxy, exact ALLOWED_HOSTS and
+PostgreSQL has no published port. For trusted LAN access only, change `HTTP_BIND` to the server's LAN address, include that address in `ALLOWED_HOSTS` (and the selected hostname if used), and restrict host/network access to the intended subnet. For remote use configure an authenticated HTTPS reverse proxy, exact ALLOWED_HOSTS and
 CSRF_TRUSTED_ORIGINS and SECURE_COOKIES=true. Do not expose it directly to the
 internet. Only set allowed hosts/origins for addresses you actually serve.
 
@@ -112,7 +151,7 @@ internet. Only set allowed hosts/origins for addresses you actually serve.
 Keep processing paused initially; inspect Dashboard, Settings and System for
 directory and provider status. Existing permanent media is observed, not
 automatically rewritten. Configure workers and MusicBrainz for your actual
-installation. Optional API keys must come from their issuers; enter them
+installation. In source versions containing Worker Manager, `NUMBER_OF_WORKERS` is the fixed count or adaptive ceiling, `ADAPTIVE_WORKERS=false` by default, and `PAUSED_JOB_TYPES=` permits all types. These are not alpha.1 image features. Optional API keys must come from their issuers; enter them
 through staff Settings. Disable optional services not authorized for your use.
 
 With a disposable library and backups only, you may later pause/drain,

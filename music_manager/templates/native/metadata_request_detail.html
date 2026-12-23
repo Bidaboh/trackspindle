@@ -1,17 +1,34 @@
-{% extends 'base.html' %}{% load music_privacy %}{% block content %}<div class="detail-page">
-<p class="detail-breadcrumb"><a href="{% url 'metadata-requests' %}">Metadata requests</a></p><div class="detail-heading"><h1>{{ mode_label }}</h1>
-<p>{{ scope_label }} · {% if record.track %}<a href="{% url 'catalog' %}?track={{ record.track_id }}">{{ record.track.title }}</a>{% elif record.edition %}<a href="{% url 'album' record.edition_id %}">{{ record.edition.title }}</a>{% elif record.artist %}<a href="{% url 'artist' record.artist_id %}">{{ record.artist.name }}</a>{% else %}Managed library{% endif %} · {{ record.created_at }}</p></div>
-<p>Existing share refresh: {{ record.refresh_share|yesno:"Requested,Not requested" }} · Restart failed groups: {{ record.restart_failed|yesno:"Requested,Not requested" }}.</p>
-{% if active %}<details><summary>Stop further dispatch</summary><p>Already queued or running child jobs remain in the processing queue and may finish. Stopping does not roll back completed changes. Manage individual jobs from Queue.</p><form data-confirm method="post" action="{% url 'metadata-request-stop' record.pk %}">{% csrf_token %} <button>Stop request</button></form></details>{% endif %}
-<div class="detail-panel" id="metadata-status" hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-select="#metadata-status" hx-target="#metadata-status" hx-swap="outerHTML">
-<div class="album-section-head"><h2>Request progress</h2>{% include 'native/status_badge.html' with state=record.state only %}</div>
-<p>Selection: {% if record.expanded %}Finished finding tracks{% else %}Still finding tracks{% endif %}.</p><div class="detail-metrics"><div class="detail-stat"><span>Discovered</span><strong>{{ record.counts.track_discovered|default:0 }}</strong></div><div class="detail-stat"><span>Succeeded</span><strong>{{ record.counts.track_succeeded|default:0 }}</strong></div><div class="detail-stat"><span>Partial</span><strong>{{ record.counts.track_partial|default:0 }}</strong></div><div class="detail-stat"><span>Failed</span><strong>{{ record.counts.track_failed|default:0 }}</strong></div><div class="detail-stat"><span>Skipped</span><strong>{{ record.counts.track_skipped|default:0 }}</strong></div><div class="detail-stat"><span>Stopped</span><strong>{{ record.counts.track_stopped|default:0 }}</strong></div></div>
-{% if record.details.dispatch_warning %}<p class="alert alert-warning">{{ record.details.dispatch_warning }}</p>{% endif %}{% if record.details.error %}<p class="alert alert-warning">{{ record.details.error|safe_diagnostic }}</p>{% endif %}{% if active and record.mode != 'enrich' and not writes %}<p class="alert alert-warning">Waiting for media writes to be enabled.</p>{% endif %}{% if record.finished_at %}<p>Finished {{ record.finished_at }}</p>{% endif %}
-</div>
-<section class="detail-panel"><h2>Track and edition outcomes</h2>
-<form method="get"><label>Outcome <select name="outcome"><option value="">All</option>{% for value in outcomes %}<option {% if outcome == value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label> <button>Filter</button></form>
-<div id="metadata-items" hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-select="#metadata-items" hx-target="#metadata-items" hx-swap="outerHTML"><div class="table-responsive"><table class="table"><thead><tr><th>Subject</th><th>Stage</th><th>Outcome</th><th>Details</th></tr></thead><tbody>{% for item in page %}<tr><td>{% if item.track %}<a href="{% url 'catalog' %}?track={{ item.track_id }}">{{ item.track.title }}</a>{% elif item.edition %}<a href="{% url 'album' item.edition_id %}">{{ item.edition.title }}</a> (edition){% else %}Artist lookup{% endif %}</td><td>{{ item.phase }}</td><td>{% include 'native/status_badge.html' with state=item.outcome only %}</td><td>{{ item.details.message|safe_diagnostic }}</td></tr>{% empty %}<tr><td colspan="4">No matching items yet.</td></tr>{% endfor %}</tbody></table></div>{% include 'native/pager.html' %}</div>
-</section><section class="detail-panel"><h2>Child jobs</h2><p>Recorded outcomes reflect this request's execution, even if a job is retried later. Select a job for its current status, attempts and error details.</p>
-{% include 'native/worker_motion_control.html' %}
-<div id="metadata-tasks" hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-select="#metadata-tasks" hx-target="#metadata-tasks" hx-swap="outerHTML"><div class="table-responsive"><table class="table"><thead><tr><th>Subject</th><th>Action</th><th>Recorded outcome</th><th>Job</th></tr></thead><tbody>{% for task in tasks %}<tr><td>{% if task.item.track %}{{ task.item.track.title }}{% elif task.item.edition %}{{ task.item.edition.title }}{% else %}Artist{% endif %}{% if task.anchor %}<p class="small text-break">{{ task.anchor.relative_path }}</p>{% endif %}</td><td>{{ task.kind }}</td><td>{% include 'native/status_badge.html' with state=task.outcome only %} {{ task.message|safe_diagnostic }}</td><td>{% if task.job %}<a href="{% url 'job' task.job_id %}">{{ task.job.state }}</a>{% include 'native/worker_progress.html' with job=task.job compact=True only %}{% else %}—{% endif %}</td></tr>{% empty %}<tr><td colspan="4">No child jobs yet.</td></tr>{% endfor %}</tbody></table></div>{% include 'native/pager.html' with page=tasks %}</div>
-</section></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}{% block page_title %}Metadata Request Details · {% endblock %}
+{% block content %}<div class="detail-page metadata-center" data-metadata-center>
+  {% if back %}<p class="detail-breadcrumb"><a data-way-native href="{{ history_url }}">← Back to Metadata Requests</a></p>{% endif %}
+  <div class="detail-heading metadata-heading"><div><h1>{{ record.subject_label }}</h1><p>{{ record.scope_label }} · {{ record.mode_label }} · {{ record.created_at }}</p></div><div class="detail-action-bar">
+    <a class="dashboard-button" href="{% url 'queue' %}">Queue</a>{% if record.track_id %}<a class="dashboard-button" data-way-related="Track locations" href="{% url 'catalog' %}?track={{ record.track_id }}">View track locations</a>{% elif record.edition_id %}<a class="dashboard-button" data-way-related="Album Details" href="{% url 'album' record.edition_id %}">View album</a>{% elif record.artist_id %}<a class="dashboard-button" data-way-related="Artist Details" href="{% url 'artist' record.artist_id %}">View artist</a>{% endif %}</div></div>
+  {% if notice %}
+    {% if notice.created %}{% include 'native/status_notice.html' with level="info" title="Request queued" body="Child jobs will be dispatched as eligible." href=jobs_url link="View child jobs" dismiss=True only %}
+    {% else %}{% include 'native/status_notice.html' with level="info" title="Existing request opened" body="An identical request was already outstanding. No duplicate was queued." href=outcomes_url link="Inspect outcomes" dismiss=True only %}{% endif %}
+  {% endif %}
+  <div data-sf-connection></div>
+  <p class="metadata-live-label" data-live-status role="status">Checking live status…</p>
+  <div data-live data-live-fixed data-live-job-details>
+    {% include 'native/metadata_request_overview.html' %}
+    <section class="detail-panel metadata-evidence">
+      <nav class="job-detail-tabs metadata-tabs" aria-label="Request evidence"><a href="{{ outcomes_url }}"{% if tab == 'outcomes' %} class="active" aria-current="page"{% endif %}>Track, edition &amp; artist outcomes</a><a href="{{ jobs_url }}"{% if tab == 'jobs' %} class="active" aria-current="page"{% endif %}>Child jobs</a></nav>
+      <form method="get" class="metadata-filters">
+        <input type="hidden" name="tab" value="{{ tab }}">{% if back %}<input type="hidden" name="back" value="{{ back }}">{% endif %}
+        {% if tab == 'outcomes' %}
+          <input type="hidden" name="task_outcome" value="{{ filters.task_outcome }}"><input type="hidden" name="task_kind" value="{{ filters.task_kind }}">
+          <label>Outcome <select name="outcome"><option value="">All outcomes</option>{% for value,label in outcomes %}<option value="{{ value }}"{% if filters.outcome == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+          <label>Subject type <select name="item_kind"><option value="">All subjects</option>{% for value,label in item_kinds %}<option value="{{ value }}"{% if filters.item_kind == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        {% else %}
+          <input type="hidden" name="outcome" value="{{ filters.outcome }}"><input type="hidden" name="item_kind" value="{{ filters.item_kind }}">
+          <label>Recorded outcome <select name="task_outcome"><option value="">All outcomes</option>{% for value,label in task_outcomes %}<option value="{{ value }}"{% if filters.task_outcome == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+          <label>Action <select name="task_kind"><option value="">All actions</option>{% for value,label in task_kinds %}<option value="{{ value }}"{% if filters.task_kind == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        {% endif %}
+        <label>Rows per page <select name="size">{% for value in sizes %}<option{% if filters.size == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
+        <button class="dashboard-button dashboard-button-primary" type="submit">Apply filters</button>
+      </form>
+      {% include 'native/metadata_request_evidence.html' %}
+      {% include 'native/metadata_pager.html' %}
+    </section>
+  </div>
+</div><script defer src="{% static 'metadata-requests.js' %}?v=at4"></script>{% endblock %}

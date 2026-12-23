@@ -18,7 +18,9 @@ from django.views.decorators.http import require_POST, require_safe
 from . import discovery, incremental, queue, retention
 from .configuration import ROLES, effective
 from .models import AudioAsset, Control, Job, Location, MaintenanceEvent, PermanentChange, Review
-from .pagination import page as keyset_page
+from .library_browse import library_page, page_size
+from .playback_views import catalog_preview_offers
+from .models import Statistics
 
 ACTIVE = ('queued','running')
 KINDS = {'changed':'Observation changed', 'content_changed':'File bytes changed',
@@ -65,7 +67,48 @@ def blocker(control, current=None):
     return ''
 
 
+def operations_context(request, focus):
+    control = Control.objects.get(pk=1)
+    checks = MaintenanceEvent.objects.filter(kind='source_check').order_by('-pk')
+    active_check = checks.filter(state__in=ACTIVE).first()
+    newest_check = checks.first()
+    last_check = newest_check
+    if focus and (not newest_check or newest_check.details.get('location') != focus):
+        # An ordinary navigation may locate the selected path's latest historical
+        # check. Polls use only the already selected check and current operation;
+        # do not repeatedly search an unbounded JSON history.
+        last_check = None
+        if request.GET.get('fragment') == 'operations':
+            check_id = request.GET.get('check', '')
+            if check_id.isdecimal() and len(check_id) <= 18:
+                last_check = checks.filter(pk=int(check_id), details__location=focus).first()
+            if active_check and active_check.details.get('location') == focus:
+                last_check = active_check
+        else:
+            last_check = checks.filter(details__location=focus).first()
+    scan = MaintenanceEvent.objects.filter(kind='permanent_reconcile').order_by('-pk').first()
+    inventory = Statistics.objects.filter(pk='permanent_inventory').first() if not control.adoption_scanned else None
+    staff = request.user.is_staff
+    scan_blocked = ''
+    if staff:
+        if MaintenanceEvent.objects.filter(kind='restore', state__in=ACTIVE).exists():
+            scan_blocked = 'Wait for the restore to finish.'
+        elif active_check:
+            scan_blocked = 'Wait for the individual file check to finish.'
+        elif not control.paused or Job.objects.filter(state='running').exists():
+            scan_blocked = 'Pause processing and wait for active jobs to finish.'
+    operations_url = reverse('permanent') + '?fragment=operations' + ('&location=' + focus if focus else '')
+    if focus and last_check:
+        operations_url += '&check=' + str(last_check.pk)
+    return {'control': control, 'inventory': inventory, 'online_scan': scan,
+            'last_check': last_check, 'active_check': active_check, 'focus': focus,
+            'blocked': blocker(control) if staff else '', 'scan_blocked': scan_blocked,
+            'operations_url': operations_url}
+
+
 @login_required
+@require_safe
+@never_cache
 def findings(request):
     config=effective()
     mode=request.GET.get('view','unresolved')
@@ -80,9 +123,15 @@ def findings(request):
     if focus:
         try:locations=locations.filter(pk=uuid.UUID(focus))
         except ValueError:return HttpResponse('Invalid location',status=400)
+    focus = str(uuid.UUID(focus)) if focus else ''
+    operations = operations_context(request, focus)
+    if request.GET.get('fragment') == 'operations':
+        return render(request, 'native/library_operations.html', operations)
+    filters = {'view': mode, 'role': role, 'q': query, 'location': focus, 'size': page_size(request.GET)}
     history=PermanentChange.objects.filter(location__in=locations)
     if mode=='history':
-        page=keyset_page(history.select_related('location').defer('location__observed_tags'),request,('-pk',))
+        context=library_page(request, history.select_related('location').defer('location__observed_tags'), ('-pk',), filters)
+        page=context['page']
         for item in page:item.label=KINDS.get(item.kind,item.kind)
     else:
         rows=(locations.exclude(configured(config)) if mode=='previous' else locations.filter(configured(config)))
@@ -99,14 +148,17 @@ def findings(request):
             if mode=='missing':
                 rows=rows.filter(Exists(PermanentChange.objects.filter(location_id=OuterRef('pk'),
                     generation=OuterRef('generation'),signature=OuterRef('signature'),kind='missing')))
-        page=keyset_page(rows,request,('role','pk'))
+        context=library_page(request, rows, ('role','pk'), filters)
+        page=context['page']
         ids=[loc.pk for loc in page]
         jobs={job.location_id:job for job in Job.objects.filter(kind='adopt',location_id__in=ids,
               generation=F('location__generation')).only('id','location_id','state','step','blocking_adoption')}
         reviews=dict(Review.objects.filter(job_id__in=[job.pk for job in jobs.values()],
                      state='pending').values_list('job_id','pk'))
         latest=latest_changes(ids)
+        preview_offers=catalog_preview_offers(page, config)
         for loc in page:
+            loc.preview_available=loc.pk in preview_offers
             loc.previous_root=loc.root!=config[ROLES[loc.role]]
             loc.adoption=jobs.get(loc.pk) if loc.present and not loc.previous_root else None
             if loc.adoption:loc.pending_review=reviews.get(loc.adoption.pk)
@@ -116,11 +168,12 @@ def findings(request):
             if item and (loc.present or item.generation==loc.generation):
                 loc.change_label=KINDS.get(item.kind,item.kind)
                 loc.change_time=item.created_at
-    checks=MaintenanceEvent.objects.filter(kind='source_check').order_by('-pk')
-    if focus:checks=checks.filter(details__location=str(uuid.UUID(focus)))
-    return render(request,'native/permanent.html',{'section':'catalog','page':page,'filters':FILTERS,
-        'mode':mode,'query':query,'role':role,'roles':incremental.ROLES_TO_SCAN,'focus':focus,
-        'last_check':checks.first(),'blocked':blocker(Control.objects.get(pk=1)) if request.user.is_staff else ''})
+    from urllib.parse import urlencode
+    tabs = [{'key': key, 'title': title, 'url': '?' + urlencode({**filters, 'view': key})} for key, title in FILTERS.items()]
+    context.update(operations, section='catalog', tabs=tabs, mode=mode, query=query, role=role,
+                   roles=incremental.ROLES_TO_SCAN,
+                   clear_focus_url='?' + urlencode({**filters, 'location': ''}))
+    return render(request, 'native/permanent.html', context)
 
 
 # Each evidence selector has an indexed equality predicate. The same path
@@ -230,9 +283,10 @@ def possible_moves(request, pk):
         return redirect(reverse('permanent-matches', args=[entry.pk]) + '?' + params.urlencode())
     if kind in queries:
         matches, order = queries[kind]
-        page = keyset_page(matches, request, order)
+        context = library_page(request, matches, order, {'state': state, 'match': kind, 'size': page_size(request.GET)}, count=False)
     else:
-        page = keyset_page(rows.none(), request, ('pk',))
+        context = library_page(request, rows.none(), ('pk',), {'state': state, 'match': kind, 'size': page_size(request.GET)}, count=False)
+    page = context['page']
 
     displayed = [source, *page]
     latest = latest_changes([loc.pk for loc in displayed])
@@ -243,7 +297,11 @@ def possible_moves(request, pk):
     for loc in displayed:
         explain_row(loc, entry, asset, config, latest, protections)
 
+    from urllib.parse import urlencode
+    for group in groups:
+        group['url'] = '?' + urlencode({'state': state, 'match': group['key'], 'size': page_size(request.GET)})
     return render(request, 'native/permanent_matches.html', {
+        **context,
         'section': 'catalog', 'entry': entry, 'change_label': KINDS.get(entry.kind, entry.kind),
         'source': source, 'asset': asset, 'groups': groups, 'kind': kind,
         'explanation': MATCH_KINDS[kind][1] if kind in queries else '',

@@ -1,6 +1,8 @@
 """On-demand read-only inspection of actual embedded tags at one catalog location."""
+from collections import Counter
+from pathlib import Path
+
 from django.contrib.auth.decorators import login_required
-from django.core.paginator import Paginator
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
@@ -10,6 +12,8 @@ from . import metadata, tag_adapter, metadata_fields, metadata_facts, metadata_p
 from .configuration import effective, ROLES
 from .discovery import checked_path, observation_matches, signature
 from .models import AudioAsset, Location, Publication, Review
+from .playback_views import catalog_preview_offers
+from .pagination import page as keyset_page
 
 def share_evidence(loc,profile):
     # A matched installed manifest is the authority for derivative markers.
@@ -44,25 +48,69 @@ LABELS = {
     'lossless_check': 'LOSSLESS_CHECK',
 }
 
+def recorded_context(loc, config):
+    """Display catalog evidence separately from a successful current tag read."""
+    root = Path(config[ROLES['pre-share' if loc.role == 'hold' else loc.role]])
+    context = {
+        'location': loc, 'section': 'catalog', 'rows': [], 'read_ok': False,
+        'file_name': Path(loc.relative_path).name or loc.relative_path,
+        'current_root': str(root) == loc.root,
+        'technical': loc.asset.technical if loc.asset_id else {},
+        'lossless_evidence': loc.asset.quality.get('lossless', {}) if loc.asset_id and loc.role != 'share' else {},
+        'quality_class': loc.asset.quality.get('quality', {}) if loc.asset_id else {},
+        'source_state': 'unread',
+    }
+    policy = None
+    try:
+        policy = metadata_policy.for_location(loc)
+        if policy:
+            context['policy_categories'] = [metadata_policy.CATEGORIES[k] for k in policy['categories']]
+            context['policy_inheritance'] = metadata_policy.INHERITANCE[policy['inheritance']]
+    except (ValueError, TypeError, KeyError, tag_adapter.TagAdapterError):
+        policy = None
+        context['policy_error'] = 'Desired output policy could not be interpreted safely.'
+    if loc.track_id:
+        try:
+            context['fact_rows'] = metadata_facts.inspection_rows(loc.track, loc.asset, policy)
+        except (ValueError, TypeError, KeyError, tag_adapter.TagAdapterError):
+            context['fact_error'] = 'Recorded catalog facts could not be interpreted safely.'
+    return context, policy
+
+
 @login_required
 @require_safe
 @never_cache
 def detail(request, pk):
     loc=get_object_or_404(Location.objects.filter(role__in=(*ROLES, 'hold')).select_related(
         'asset','track__edition__album_artist','track__recording__artist'),pk=pk)
-    context={'location':loc,'section':'catalog','rows':[], 'read_ok':False}
+    config = effective()
+    context, desired_policy = recorded_context(loc, config)
+    # A share marker describes its recorded publication source, not a scan
+    # of the derivative. Keep this history available even when unreadable.
+    share_item, marker = {}, None
+    if loc.role == 'share' and loc.track_id and loc.asset_id:
+        try:
+            output = loc.relative_path.split('/', 1)[0]
+            share_item, marker, source_lossless = share_evidence(loc, output)
+            context.update(source_lossless=source_lossless, share_marker_unknown=marker is None)
+        except (ValueError, TypeError, KeyError):
+            context['share_marker_unknown'] = True
     if loc.role == 'hold':
-        # Holds may be retained after a review resolves and may subsequently
-        # be reused by another review. Preserve the original history and
-        # route audio/identity actions through Review's source checks.
-        related = Review.objects.filter(held_location_id=loc.pk).select_related('job__location').order_by('-created_at','pk')
-        context['hold_reviews'] = Paginator(related, 25).get_page(request.GET.get('review_page'))
+        # A hold may be reused by a later review. Preserve history, with
+        # signed adjacent cursors instead of counting or deep offsets.
+        related = Review.objects.filter(held_location_id=loc.pk).select_related('job__location').only(
+            'id', 'state', 'created_at', 'job__location__relative_path')
+        context['hold_reviews'] = keyset_page(related, request, ('-created_at', 'pk'), size=25, param='review_cursor')
+    if not context['current_root']:
+        context.update(source_state='previous', error='This location belongs to a previous configured directory. No current file was read.')
+        return render(request, 'native/file_detail.html', context)
     if not loc.present:
-        context['error']=('This protected review location is unavailable in the catalog. Open the associated review to inspect the source status.'
-                          if loc.role == 'hold' else 'This location is unavailable in the catalog. It may be missing, excluded, or retired. Check the directory and scan again if the file has returned.')
+        context.update(source_state='unavailable', error=(
+            'This protected review location is unavailable in the catalog. Open the associated review to inspect the source status.'
+            if loc.role == 'hold' else 'This location is unavailable in the catalog. It may be missing, excluded, or retired. Check the directory and scan again if the file has returned.'))
         return render(request,'native/file_detail.html',context)
+    recorded = context.copy()
     try:
-        config=effective()
         path=checked_path(loc,config)
         before=path.stat()
         try:
@@ -79,47 +127,34 @@ def detail(request, pk):
                 asset_id=loc.asset_id,track_id=loc.track_id,root=loc.root,signature=loc.signature).exists():
             raise ValueError('Catalog location changed during inspection; refresh to read it again')
     except (OSError, ValueError, TypeError, EOFError, MutagenError, tag_adapter.TagAdapterError) as exc:
-        context['error']='Could not read current embedded tags safely. The file may be missing, changed or unsupported.'
-        return render(request,'native/file_detail.html',context)
+        recorded.update(source_state='unreadable', error='Could not read current embedded tags safely. The file may be missing, changed or unsupported.')
+        return render(request,'native/file_detail.html',recorded)
     context.update(read_ok=True, family=family, inspected_at=timezone.now(),
         observation_matches=observation_matches(before,loc.signature,loc.portable_signature))
+    context['source_state'] = 'current' if context['observation_matches'] else 'changed'
     expected={}
     report={}
-    desired_policy=None
-    context['lossless_evidence']=loc.asset.quality.get('lossless',{}) if loc.asset_id and loc.role!='share' else {}
     context['ancillary']=inventory.ancillary if inventory else None
     context['unknown_count']=len(inventory.unknown)+inventory.discarded if inventory else None
     try:
         if inventory:
             context['artwork_rows']=embedded_art.inspect_pictures(path)
-        desired_policy=metadata_policy.for_location(loc)
-        if loc.track_id:
-            context['fact_rows']=metadata_facts.inspection_rows(loc.track,loc.asset,desired_policy)
-        if desired_policy:
-            context['policy_categories']=[metadata_policy.CATEGORIES[k] for k in desired_policy['categories']]
-            context['policy_inheritance']=metadata_policy.INHERITANCE[desired_policy['inheritance']]
-        if loc.track_id and loc.asset_id:
+        # A changed observation can still expose safely read actual tags
+        # and pictures, but old asset evidence must not be used to claim a
+        # match or construct an authoritative current file policy plan.
+        if loc.track_id and loc.asset_id and context['observation_matches'] and loc.role != 'hold' and not context.get('policy_error'):
             if desired_policy and inventory:
                 output=loc.relative_path.split('/',1)[0] if loc.role=='share' else loc.role
                 candidates,context['cover_status']=artwork.candidates(loc.track.edition,config,remote=False)
                 measured=loc.asset.technical.get('local_measurements',{})
                 album={}
-                marker=None
                 if loc.role=='share':
-                    item,marker,source_lossless=share_evidence(loc,output)
-                    recorded=item.get('measurements') or {}
-                    if recorded:measured=recorded
-                    album=item.get('album_measurements',{})
-                    context['source_lossless']=source_lossless
-                    context['share_marker_unknown']=marker is None
-                elif context['observation_matches'] and loc.track.edition.provenance.get('local_album_measurements'):
+                    recorded_measurements=share_item.get('measurements') or {}
+                    if recorded_measurements:measured=recorded_measurements
+                    album=share_item.get('album_measurements',{})
+                elif loc.track.edition.provenance.get('local_album_measurements'):
                     album=measurements.permanent_album(loc.track.edition,loc.role,config,config['LOCAL_AUDIO_ANALYSIS'],read_only=True)
-                if not context['observation_matches']:
-                    measured={'mode':config['LOCAL_AUDIO_ANALYSIS'],'values':{},
-                              'status':'File changed since the last observation. Recorded measurements withheld.'}
-                    album={}
-                else:
-                    measured=measurements.inspection(measured,config['LOCAL_AUDIO_ANALYSIS'])
+                measured=measurements.inspection(measured,config['LOCAL_AUDIO_ANALYSIS'])
                 plan=output_metadata.plan(loc.track,loc.asset,inventory,output,policy=desired_policy,
                     derivative=loc.role=='share',marker=marker,
                     path=path,candidates=candidates,analysis_mode=config['LOCAL_AUDIO_ANALYSIS'],measured=measured,album=album)
@@ -129,15 +164,22 @@ def detail(request, pk):
                 context['measurement_sections']=measured.get('spectral',{}).get('sections',[])
                 expected=plan['tags']
                 report=plan['report']
+                context['policy_comparison'] = True
                 if not context.get('share_marker_unknown'):
                     context['text_matches_policy']=portable_tags.matches(inventory,expected)
             else:
-                # Raw originals are deliberately not policy targets.
+                # Raw originals are deliberately not policy targets; legacy
+                # formats can only compare canonical catalog text.
                 expected={k:[v] for k,v in metadata.canonical(loc.track,loc.asset).items() if v and k!='lossless_check'}
     except embedded_art.ArtworkPolicyError as exc:
         context['comparison_error']=str(exc)
     except (ValueError,TypeError,KeyError,tag_adapter.TagAdapterError):
         context['comparison_error']='Catalog comparison unavailable; current metadata or output policy could not be interpreted safely.'
+    if context.get('comparison_error'):
+        expected, report = {}, {}
+        for key in ('policy_comparison', 'text_matches_policy', 'artwork_report', 'artwork_matches',
+                    'measurement_report', 'measurement_sections'):
+            context.pop(key, None)
     rows=[]
     differences=0
     matches=0
@@ -157,7 +199,7 @@ def detail(request, pk):
                          'expected':[],'compared':False,'status':'Withheld'})
             continue
         if not values and not desired and field not in withheld_fields and field not in unsupported_fields:continue
-        compared=bool(expected) and (bool(desired) or bool(desired_policy and values)) and not (field=='lossless_check' and context.get('share_marker_unknown'))
+        compared=bool(expected) and (bool(desired) or bool(context.get('policy_comparison') and values)) and not (field=='lossless_check' and context.get('share_marker_unknown'))
         status=''
         if field in unsupported_fields and not desired:status='Unsupported'
         elif field in withheld_fields and not desired:status='Withheld'
@@ -173,15 +215,18 @@ def detail(request, pk):
     try:
         if checked_path(loc,config)!=path or signature(path.stat())!=signature(before):
             raise ValueError('File changed during inspection')
-        if not Location.objects.filter(pk=loc.pk,present=True,generation=loc.generation,asset_id=loc.asset_id,track_id=loc.track_id).exists():
+        if not Location.objects.filter(pk=loc.pk,present=True,generation=loc.generation,asset_id=loc.asset_id,track_id=loc.track_id,root=loc.root,signature=loc.signature).exists():
             raise ValueError('Catalog changed during inspection')
     except (OSError,ValueError):
-        return render(request,'native/file_detail.html',{'location':loc,'section':'catalog','read_ok':False,
-            'hold_reviews':context.get('hold_reviews'),
-            'error':'File or observation changed during inspection; refresh to read it again.'})
-    from collections import Counter
+        recorded.update(source_state='interrupted', error='File or observation changed during inspection; refresh to read it again.')
+        return render(request,'native/file_detail.html',recorded)
+    context['preview_available'] = bool(context['observation_matches'] and loc.pk in catalog_preview_offers([loc], config))
+    context['inspection_available'] = bool(context['observation_matches'] and loc.role != 'hold')
+    channels = context['technical'].get('channels')
+    context['inspection_channels'] = range(1, channels + 1) if type(channels) is int and 1 <= channels <= 32 else range(1, 2)
     counts=Counter(row['status'] or 'Uncompared' for row in rows)
     context['field_filters']=[(name,counts[name]) for name in
         ('Matches','Different','Missing','Unsupported','Withheld','Uncompared') if counts[name]]
-    context.update(rows=rows,comparison=bool(expected),matches=matches,differences=differences,metadata_report=report)
+    context.update(rows=rows,comparison=bool(expected),matches=matches,differences=differences,
+        compared_count=matches+differences,metadata_report=report)
     return render(request,'native/file_detail.html',context)

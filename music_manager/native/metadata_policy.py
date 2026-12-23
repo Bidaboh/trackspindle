@@ -146,6 +146,22 @@ def signature(policy):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def policy_fields(value):
+    fields = {'Metadata': ', '.join(label for k, label in CATEGORIES.items() if k in value['categories']),
+              'Inherited tags': INHERITANCE[value['inheritance']]}
+    for key, label in ARTWORK_TYPES.items():
+        art = value['artwork'][key]
+        fields[label] = '{} · {} · {} kB'.format(ARTWORK_MODES[art['mode']],
+                                                  DIMENSIONS[art['dimensions']], art['size_kb'])
+    return fields
+
+
+def policy_differences(value):
+    current = policy_fields(value)
+    return [(field, default, current[field]) for field, default in policy_fields(default_policy()).items()
+            if default != current[field]]
+
+
 def settings_rows():
     from .models import Setting
     saved = dict(Setting.objects.filter(name__in=[SETTING_PREFIX + o for o in OUTPUTS])
@@ -156,6 +172,11 @@ def settings_rows():
         rows.append({
             'name': output, 'label': 'Jellyfin playback' if output == 'jellyfin' else output,
             'saved': SETTING_PREFIX + output in saved,
+            'changed': policy != default_policy(),
+            'differences': policy_differences(policy),
+            'included': len(policy['categories']),
+            'preserve': INHERITANCE[policy['inheritance']],
+            'front': ARTWORK_MODES[policy['artwork']['front']['mode']],
             'categories': [{'key': k, 'label': v, 'checked': k in policy['categories']}
                            for k, v in CATEGORIES.items() if k != 'core'],
             'inheritance': [{'key': k, 'label': v, 'selected': k == policy['inheritance']}

@@ -1,0 +1,14 @@
+{% extends 'base.html' %}{% block content %}<div class="detail-page metadata-center">
+  <p class="detail-breadcrumb"><a href="{% url 'metadata-requests' %}">Metadata requests</a> / <a href="{% url 'metadata-request-new' %}">New request</a></p>
+  <div class="detail-heading"><h1>Choose {{ scope_label|lower }}</h1><p>Search the catalog for the specific subject. Eligibility is checked during dispatch, not assumed from a search result.</p></div>
+  <section class="detail-panel">
+    <form method="get" class="metadata-filters"><input type="hidden" name="choose" value="{{ scope }}"><label>{% if scope == 'artist' %}Artist name{% elif scope == 'edition' %}Album title or artist credit{% else %}Track title{% endif %} or internal ID <input name="q" value="{{ query }}" maxlength="512" required placeholder="At least 3 characters"></label>
+      <label>Rows per page <select name="size">{% for value in sizes %}<option{% if size == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select></label><button class="dashboard-button dashboard-button-primary">Search</button></form>
+    {% if query|length < 3 %}<p class="detail-help">Enter at least three characters or an exact internal UUID to find matching subjects.</p>{% else %}
+    <div class="table-responsive"><table class="table metadata-table align-middle"><thead><tr><th>Subject</th><th>Context</th><th></th></tr></thead><tbody>
+      {% for subject in page %}<tr><td><strong>{% if scope == 'artist' %}{{ subject.name }}{% else %}{{ subject.title }}{% endif %}</strong></td><td>{% if scope == 'artist' %}<span class="small text-break">{{ subject.pk }}</span>{% elif scope == 'edition' %}{{ subject.album_artist_credit }} · {{ subject.date|default:"Undated" }}{% if subject.country %} · {{ subject.country }}{% endif %}<span class="metadata-subline text-break">{{ subject.pk }}</span>{% else %}{{ subject.edition.title }} · {{ subject.edition.album_artist_credit }}<span class="metadata-subline">Disc {{ subject.disc }}, track {{ subject.position }} · {{ subject.edition.date|default:"Undated" }}{% if subject.edition.country %} · {{ subject.edition.country }}{% endif %}</span><span class="metadata-subline text-break">{{ subject.pk }}</span>{% endif %}</td>
+      <td><a class="dashboard-button dashboard-button-small dashboard-button-primary" href="{% url 'metadata-request-scope' scope subject.pk %}">Choose</a></td></tr>{% empty %}<tr><td colspan="3">No matching catalog subjects.</td></tr>{% endfor %}
+      </tbody></table></div>
+    {% include 'native/metadata_pager.html' %}{% endif %}
+  </section>
+</div>{% endblock %}

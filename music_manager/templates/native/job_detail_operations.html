@@ -1,0 +1,4 @@
+<h2>Outstanding file operations</h2>
+<div class="table-responsive"><table class="table"><thead><tr><th scope="col">State</th><th scope="col">Destination</th></tr></thead><tbody>{% for op in intents %}<tr><td>{% include 'native/status_badge.html' with state=op.state only %}</td><td class="text-break">{{ op.destination }}</td></tr>{% empty %}<tr><td colspan="2">None outstanding on this page.</td></tr>{% endfor %}</tbody></table></div>
+{% include 'native/job_detail_pager.html' with page=intents label='File operations' anchor='job-file-operations' only %}
+{% if user.is_staff %}<p>Recovery and file-operation decisions remain in the guarded System workflow.</p><a class="dashboard-button" href="{% url 'system' %}">System recovery controls</a>{% endif %}

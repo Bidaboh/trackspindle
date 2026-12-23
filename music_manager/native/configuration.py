@@ -5,24 +5,46 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from django.core.exceptions import ValidationError
 from .models import Setting
-from . import naming
+from . import naming, identification_policy as identification
+
+JOB_TYPES = {
+    'raw': 'Raw processing', 'adopt': 'Library adoption',
+    'metadata_update': 'Permanent metadata update', 'enrich': 'Track enrichment',
+    'enrich_artist': 'Artist enrichment', 'publish': 'Album publication',
+}
+
+def default_agent():
+    try:
+        version = (Path(__file__).resolve().parents[2] / 'VERSION').read_text(encoding='ascii').strip()
+    except OSError:
+        version = 'development'
+    return f'TrackSpindle/{version or "development"} (https://github.com/Bidaboh/trackspindle)'
+
+
+WORKER_PROFILES = {'conservative':'Conservative', 'balanced':'Balanced', 'aggressive':'Aggressive'}
 
 DEFAULTS = {
+    **{key: spec[0] for key, spec in identification.FIELDS.items()},
     'RAW_FILES_DIRECTORY_PATH': '/music/raw',
     'PRE_SHARE_DIRECTORY_PATH': '/music/pre-share',
     'SHARE_DIRECTORY_PATH': '/music/share',
     'JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH': '/music/jellyfin',
     'NUMBER_OF_WORKERS': 1,
+    'ADAPTIVE_WORKERS': False,
+    'ADAPTIVE_WORKER_PROFILE': 'balanced',
+    'PAUSED_JOB_TYPES': '',
     'MAX_CONCURRENT_CONVERSIONS': 0,
     'MAX_SCRATCH_MIB': 0,
     'MUSICBRAINZ_SERVER_URL': 'https://musicbrainz.org',
     'MUSICBRAINZ_SERVER_BACKUP_URL': '',
-    'MUSICBRAINZ_USER_AGENT': 'MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)',
+    'MUSICBRAINZ_USER_AGENT': default_agent(),
+    'MUSICBRAINZ_SELF_HOSTED_URL': '',
+    'MUSICBRAINZ_SELF_HOSTED_RPS': 1,
     'TIMEZONE': 'UTC',
     'DISCOVERY_STABLE_SECONDS': 30,
     'DISCOVERY_INTERVAL_SECONDS': 30,
     'DISCOVERY_EXCLUDE_GLOBS': 'test-*, *.part.*, *.tmp.*, *.partial.*, *.download.*, tmp, temp, incomplete, tests, fixtures',
-    'PROCESSING_AUTO_START': True,
+    'PROCESSING_AUTO_START': False,
     'AUTOMATIC_ALBUM_COMPLETION': True,
     'PROVIDER_REQUEST_TIMEOUT_SECONDS': 30,
     'PROVIDER_CACHE_TTL_SECONDS': 604800,
@@ -49,11 +71,28 @@ EDITABLE = set(DEFAULTS) - {'PROCESSING_AUTO_START'} - set(naming.KEYS.values())
 def validate(name, value):
     default = DEFAULTS[name]
     try:
+        if name == 'ADAPTIVE_WORKER_PROFILE':
+            if value not in WORKER_PROFILES:
+                raise ValidationError('Choose Conservative, Balanced or Aggressive.')
+            return value
+        if name in identification.RANGES:
+            low, high = identification.RANGES[name]
+            if not low <= int(value) <= high:
+                raise ValidationError(f'Enter a whole number from {low} to {high}.')
+            return int(value)
+        if name in identification.CHOICES:
+            if value not in identification.CHOICES[name]:
+                raise ValueError()
+            return value
         if name in naming.KEYS.values():return naming.validate(value)
         if isinstance(default, bool):
             if str(value).lower() not in ('true', 'false'):
                 raise ValueError()
             return str(value).lower() == 'true'
+        if name == 'MUSICBRAINZ_SELF_HOSTED_RPS':
+            if not str(value).isdecimal() or not 1 <= int(value) <= 20:
+                raise ValidationError('Enter a whole number from 1 to 20.')
+            return int(value)
         if isinstance(default, int):
             result = int(value)
             minimum = 0 if name in ('DISCOVERY_STABLE_SECONDS', 'PROCESSING_MAX_RETRIES', 'NUMBER_OF_WORKERS','MAX_CONCURRENT_CONVERSIONS','MAX_SCRATCH_MIB','BACKUP_INTERVAL_HOURS','PERMANENT_RESCAN_INTERVAL_SECONDS','STATISTICS_BUSY_DELAY_SECONDS','MIN_FREE_SPACE_MIB') else 1
@@ -66,12 +105,16 @@ def validate(name, value):
             if not path.is_absolute() or '..' in path.parts or path == Path('/'):
                 raise ValueError()
             return str(path)
-        if name in ('MUSICBRAINZ_SERVER_URL', 'MUSICBRAINZ_SERVER_BACKUP_URL'):
-            if not value and name.endswith('BACKUP_URL'):
+        if name in ('MUSICBRAINZ_SERVER_URL', 'MUSICBRAINZ_SERVER_BACKUP_URL', 'MUSICBRAINZ_SELF_HOSTED_URL'):
+            if not value and name != 'MUSICBRAINZ_SERVER_URL':
                 return ''
             url = urlsplit(value)
             if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
                 raise ValueError()
+            if name == 'MUSICBRAINZ_SELF_HOSTED_URL':
+                from .musicbrainz_policy import eligible
+                if not eligible(value):
+                    raise ValidationError('Use a private network address or local server name that you control.')
             return value.rstrip('/')
         if name == 'TIMEZONE':
             ZoneInfo(value)
@@ -79,6 +122,11 @@ def validate(name, value):
             from .metadata_policy import ANALYSIS_MODES
             if value not in ANALYSIS_MODES:
                 raise ValueError()
+        if name == 'PAUSED_JOB_TYPES':
+            kinds = {v.strip() for v in value.split(',') if v.strip()}
+            if not kinds.issubset(JOB_TYPES):
+                raise ValueError()
+            return ','.join(k for k in JOB_TYPES if k in kinds)
         if name == 'REVIEW_RETENTION' and value not in ('hold', 'raw'):
             raise ValueError()
         if name == 'MUSICBRAINZ_USER_AGENT' and (not value or '\n' in value or '\r' in value):
@@ -112,21 +160,27 @@ def source(name):
 
 
 HELP={
+    **{key: spec[2] for key, spec in identification.FIELDS.items()},
     'RAW_FILES_DIRECTORY_PATH':'Incoming transient audio. Music Manager never automatically deletes raw files.',
     'PRE_SHARE_DIRECTORY_PATH':'Eligible lossless tracks (validated GENUINE or INCONCLUSIVE) and optional hidden review holds.',
     'SHARE_DIRECTORY_PATH':'Six publication profile directories. Changing this setting never moves existing media.',
     'JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH':'Permanent playback audio and album artwork.',
     'MAX_CONCURRENT_CONVERSIONS':'Simultaneous publication track builds, including audio verification. 0 uses the available workers. Lower this if conversions compete for CPU. Running builds finish normally.',
     'MAX_SCRATCH_MIB':'Maximum combined estimated scratch space in MiB for publication builds and temporary lossless scans. 0 disables this extra limit. If one track exceeds this limit, raise it before retrying. An initial adoption failure holds raw processing until retried or deferred. This is an estimate, not a filesystem quota.',
-    'NUMBER_OF_WORKERS':'Concurrent processing jobs; 0 stops new worker slots after active jobs finish. More workers require additional CPU, memory, scratch space and PostgreSQL connections.',
+    'NUMBER_OF_WORKERS':'Concurrent processing jobs (maximum in adaptive mode); 0 stops new worker slots after active jobs finish. More workers require additional CPU, memory, scratch space and PostgreSQL connections.',
+    'ADAPTIVE_WORKERS':'Check ready work and resource pressure about every five seconds. Active jobs drain after reductions. Zero keeps workers off.',
+    'ADAPTIVE_WORKER_PROFILE':'Conservative adds one slot per step. Balanced adds up to four. Aggressive adds up to eight. All respect the worker limit and pause controls. Manual mode ignores this setting.',
+    'PAUSED_JOB_TYPES':'Comma-separated paused kinds. Running work finishes; initial adoption remains a prerequisite. Change using Worker Manager or this setting.',
     'MUSICBRAINZ_SERVER_URL':'Primary MusicBrainz server base URL, without /ws/2.',
     'MUSICBRAINZ_SERVER_BACKUP_URL':'Optional backup endpoint for appropriate service failures, not rate-limit evasion.',
-    'MUSICBRAINZ_USER_AGENT':'Application identification sent to MusicBrainz.',
+    'MUSICBRAINZ_USER_AGENT':'Application identification sent to MusicBrainz. Clear old overrides and environment values to use the installed TrackSpindle version.',
+    'MUSICBRAINZ_SELF_HOSTED_URL':'Optional. Copy the exact primary or backup base URL of your own MusicBrainz mirror. Use a private IP, single-label host, .lan, .local, .internal or .home.arpa name. Never select a proxy to the public service. All other servers keep at least 1.1 seconds between reservations. Use final URLs without redirects.',
+    'MUSICBRAINZ_SELF_HOSTED_RPS':'Whole requests per second (1–20) shared by workers on the selected mirror. Start low and increase only within its capacity. Cooldowns still apply.',
     'TIMEZONE':'IANA display timezone, for example America/Boise. Database timestamps remain UTC.',
     'DISCOVERY_STABLE_SECONDS':'Wait for an unchanged raw observation before queueing audio.',
     'DISCOVERY_INTERVAL_SECONDS':'Seconds between raw scans.',
     'DISCOVERY_EXCLUDE_GLOBS':'Comma-separated case-insensitive file or directory name patterns. Hidden paths are always excluded.',
-    'PROCESSING_AUTO_START':'Initial pause preference only. Later changes use Dashboard Pause/Resume.',
+    'PROCESSING_AUTO_START':'Compatibility setting. Fresh installations wait for explicit first start regardless of this value. Existing installations keep their saved state.',
     'AUTOMATIC_ALBUM_COMPLETION':'Automatically queue eligible complete editions; manual publication remains available.',
     'PROVIDER_REQUEST_TIMEOUT_SECONDS':'Network request timeout for provider lookups.',
     'PROVIDER_CACHE_TTL_SECONDS':'Provider response cache lifetime in seconds; processing history is retained.',
@@ -148,18 +202,14 @@ HELP={
 
 
 def settings_groups(rows):
-    groups = [
-        ('processing', 'Processing and workers', 'NUMBER_OF_WORKERS MAX_CONCURRENT_CONVERSIONS PROCESSING_AUTO_START PROCESSING_MAX_RETRIES AUTOMATIC_ALBUM_COMPLETION MEDIA_WRITE_ENABLED'),
-        ('music', 'Music directories', 'RAW_FILES_DIRECTORY_PATH PRE_SHARE_DIRECTORY_PATH SHARE_DIRECTORY_PATH JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'),
-        ('discovery', 'Discovery and reconciliation', 'DISCOVERY_STABLE_SECONDS DISCOVERY_INTERVAL_SECONDS DISCOVERY_EXCLUDE_GLOBS PERMANENT_RESCAN_INTERVAL_SECONDS'),
-        ('analysis', 'Audio quality and reviews', 'FLACCHECK_DETAILED_ANALYSIS LOCAL_AUDIO_ANALYSIS REVIEW_RETENTION'),
-        ('providers', 'MusicBrainz and providers', 'MUSICBRAINZ_SERVER_URL MUSICBRAINZ_SERVER_BACKUP_URL MUSICBRAINZ_USER_AGENT PROVIDER_REQUEST_TIMEOUT_SECONDS PROVIDER_CACHE_TTL_SECONDS'),
-        ('storage', 'Storage and backups', 'MIN_FREE_SPACE_MIB MAX_SCRATCH_MIB COMBINE_STORAGE_ESTIMATES BACKUP_DIRECTORY_PATH BACKUP_INTERVAL_HOURS'),
-        ('system', 'Time, statistics and logs', 'TIMEZONE STATISTICS_REFRESH_SECONDS STATISTICS_BUSY_DELAY_SECONDS LOG_RETENTION_DAYS LOG_MAX_BYTES'),
-    ]
+    from .settings_sections import SECTIONS
+    groups = [(key, title, ' '.join(names for _, _, names in specs))
+              for key, (title, specs) in SECTIONS.items()]
     for row in rows:
         label = row['name'].replace('_', ' ').capitalize()
         row['label'] = label.replace('Musicbrainz','MusicBrainz').replace('Flaccheck','FLACCheck').replace(' url',' URL').replace(' mib',' MiB').replace(' ttl',' TTL')
+        if row['name'] in identification.FIELDS:
+            row['label'] = identification.FIELDS[row['name']][1]
     remaining = {row['name']: row for row in rows}
     for key, title, names in groups:
         yield key, title, [remaining.pop(name) for name in names.split() if name in remaining]

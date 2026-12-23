@@ -6,17 +6,20 @@ import re
 import uuid
 from itertools import islice
 from pathlib import Path
+from urllib.parse import urlencode
 
 from django import forms
 from django.contrib.auth.decorators import login_required
 from django.core import signing
-from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef
 from django.http import HttpResponseForbidden
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
+
+from . import manual_desk
 
 from . import identity, local_identity, metadata_fields, review_comparison, reviews, retention
 from .catalog_views import named_artist
@@ -74,12 +77,12 @@ def album_group(pk):
 
 
 def draft_edition(pk):
-    edition = Edition.objects.filter(pk=pk).first()
+    edition = Edition.objects.select_related('album').filter(pk=pk).first()
     if edition is None:
         if Album.objects.filter(pk=pk).exists():
             raise ValueError('This is an album group UUID. Select a local draft edition from the search results.')
         raise ValueError('Local draft not found. Check the UUID or search the catalog.')
-    if edition.local_state != 'draft':
+    if edition.local_state != 'draft' or edition.album.merged_into_id:
         raise ValueError('This edition does not accept new positions. Select a local draft, create a separate edition, or use local placement search for an existing track.')
     return edition
 
@@ -184,7 +187,7 @@ def placement(edition, data, audit, save=False, duration=0):
 
 def suggestions(row):
     tags = review_comparison.visible_tags(row.job.result['analysis'])
-    hints = local_identity.filename(row.job.location.relative_path)
+    hints = local_identity.filename(row.job.location.relative_path) if row.job.location else {}
 
     def value(key, hint):
         values = tags.get(key, [])
@@ -226,7 +229,7 @@ def approve(request, row, data, token):
     config = effective()
     path = reviews.available(row, config)
     if not path:
-        return reviews.missing(config)
+        return reviews.missing(config, request)
     stamp = signature(path.stat())
     with transaction.atomic():
         gate()
@@ -273,10 +276,14 @@ def approve(request, row, data, token):
         job.save(update_fields=['state','step','finished_at','retry_baseline','available_at','updated_at'])
         Event.objects.create(job=job, kind='review_decision', message='Approved manual placement',
                              data={**audit,'track':str(track.pk),'edition':str(edition.pk)})
+    if request.POST.get('approve') == 'folder' and row.job.location_id:
+        query = urlencode({'folder': 1, 'inbox': request.GET.get('inbox', '') if reviews.inbox_query(request) else ''})
+        return redirect(reverse('review', args=[row.pk]) + '?' + query + '#folder-reviews')
     return redirect('album', pk=edition.pk)
 
 
 @login_required
+@never_cache
 @require_http_methods(['GET','POST'])
 def manual(request, pk):
     if not request.user.is_staff:
@@ -286,23 +293,38 @@ def manual(request, pk):
         return reviews.conflict('This review is no longer awaiting identification. Return to Reviews.')
     if not (row.job.result.get('analysis') or {}).get('sha256') or Control.objects.get(pk=1).review_sweeping:
         return reviews.conflict('Finish the review scan and source analysis first.')
+    if MaintenanceEvent.objects.filter(kind='restore', state__in=['queued', 'running']).exists():
+        return reviews.conflict('Wait for the database restore to finish.')
+    loc = row.job.location
+    if row.job.kind == 'adopt' and (not loc or not loc.present or
+            loc.generation != row.job.generation or loc.signature != row.job.signature):
+        return reviews.conflict('The original library file changed. Reopen the review.')
+    inbox = request.GET.get('inbox', '') if reviews.inbox_query(request) else ''
+    if request.method == 'GET':
+        desk = request.GET.get('desk')
+        if desk in ('album', 'recording', 'draft'):
+            return manual_desk.matches(request, desk)
+        if desk == 'positions':
+            info = manual_desk.positions(request.GET.get('draft'), request.GET.get('disc'),
+                                         request.GET.get('position'), request.GET.get('start'))
+            return render(request, 'native/manual_positions.html', dict(info, row=row, inbox=inbox))
     initial = suggestions(row)
     if request.GET.get('draft'):
         initial.update(draft=request.GET['draft'], target_mode='existing')
-    form = ManualForm(request.POST if request.method == 'POST' else None, initial=initial)
-    context = dict(lookup(request), form=form, row=row, section='reviews', manual_lookup=True)
-    if not context.get('q'):
-        context['drafts'] = Edition.objects.filter(local_state='draft').order_by('title','pk')[:25]
-    try:
-        selected = uuid.UUID(str(form['draft'].value()))
-    except (ValueError, TypeError):
-        selected = None
-    if selected:
-        context['selected_draft'] = Edition.objects.filter(pk=selected, local_state='draft').first()
-    context['destination_fields'] = [form[k] for k in ('target_mode','draft')]
-    context['new_edition_fields'] = [form[k] for k in ('album','name','credit','date')]
-    context['recording_fields'] = [form[k] for k in ('recording','recording_title','performer')]
-    context['placement_fields'] = [form[k] for k in ('title','artist','disc','position')]
+    post = request.POST if request.method == 'POST' else None
+    if post is not None and post.get('target_mode') == 'existing':
+        post = post.copy()
+        for key in ('album', 'name', 'credit', 'date'):
+            post[key] = ''
+    form = ManualForm(post, initial=initial)
+    context = dict(form=form, row=row, section='reviews', inbox=inbox,
+                   recent_drafts=[edition for edition in reviews.recent_local_editions(request.user)
+                                  if edition.local_state == 'draft'])
+    context.update(manual_desk.context(row, form))
+    if request.GET.get('q'):
+        context.update(lookup(request))
+    else:
+        context['drafts'] = context['recent_drafts']
     if form.is_valid():
         try:
             if request.POST.get('approve'):
@@ -311,10 +333,11 @@ def manual(request, pk):
             if not form.cleaned_data['recording']:
                 context['similar'] = Recording.objects.filter(
                     title__iexact=state[-1]['recording']).select_related('artist').order_by('pk')[:5]
-            context.update(preview=state[-1], token=signing.dumps(state, salt='manual-placement'))
+            context.update(preview=state[-1], token=signing.dumps(state, salt='manual-placement'),
+                           differences=list(manual_desk.comparison(context['tags'], state[-1])))
         except signing.BadSignature:
             form.add_error(None, 'Expired or invalid preview. Preview again.')
-        except (IntegrityError, OSError):
+        except (IntegrityError, OSError, Location.DoesNotExist, Edition.DoesNotExist):
             return reviews.conflict('Source or catalog changed. Reopen the review.')
         except ValueError as exc:
             form.add_error(None, str(exc))
@@ -333,7 +356,8 @@ def fingerprint(edition):
         digest.update(json.dumps(values, ensure_ascii=False, default=str).encode())
     feed([edition.id, edition.album_id, edition.title, edition.album_artist_credit, edition.date, edition.local_state])
     for t in roster(edition).iterator(chunk_size=250):
-        feed([t.pk, t.disc, t.position, t.title, t.recording_id, t.recording.title, local_identity.track_artist(t)])
+        feed([t.pk, t.disc, t.position, t.title, t.recording_id, t.recording.title, t.recording.artist_id,
+              t.recording.artist.name if t.recording.artist else None, local_identity.track_artist(t)])
     return digest.hexdigest()
 
 
@@ -364,6 +388,8 @@ def confirm(edition, actor, revision):
         position = number
     if not position:
         raise ValueError('Add the expected tracks first.')
+    from .identity_progress import signal, album_key
+    signal([album_key(edition.title)],'Local edition confirmed')
     edition.local_state = 'confirmed'
     edition.publication_dirty = True
     edition.provenance = {**edition.provenance, 'confirmed_by':actor, 'confirmed_at':timezone.now().isoformat(),
@@ -372,76 +398,10 @@ def confirm(edition, actor, revision):
 
 
 @login_required
-@require_http_methods(['GET','POST'])
+@never_cache
+@require_http_methods(['GET', 'POST'])
 def manage(request, pk=None, clone=False, target=None):
+    from . import edition_workspace
     if not request.user.is_staff:
         return HttpResponseForbidden()
-    base = get_object_or_404(Edition, pk=pk) if pk else None
-    if clone and not target and request.GET.get('target'):
-        try:
-            destination = uuid.UUID(request.GET['target'].strip())
-        except ValueError:
-            return reviews.conflict('Enter the destination draft UUID.')
-        return redirect('local-import', pk=pk, target=destination)
-    destination = get_object_or_404(Edition, pk=target, local_state='draft') if target else None
-    editing = bool(base and not clone)
-    if editing and base.local_state != 'draft':
-        return reviews.conflict('Create a separate local edition to change this tracklist.')
-    initial = dict(name=base.title, credit=base.album_artist_credit, album=base.album_id) if clone else {}
-    form_class = PlacementForm if editing else EditionForm
-    action = request.POST.get('action')
-    form = form_class(request.POST if request.method == 'POST' and action != 'confirm' else None, initial=initial)
-    actor = request.user.pk
-    state = [actor, str(pk or ''), clone, fingerprint(destination), fingerprint(base)]
-    context = dict(lookup(request), base=base, destination=destination, editing=editing, form=form, clone=clone, section='albums',
-                   token=signing.dumps([state, str(uuid.uuid4())], salt='local-tracklist'))
-    if base:
-        context['page'] = Paginator(roster(base), 100).get_page(request.GET.get('page'))
-    if request.method == 'POST' and (target or (editing and action == 'confirm') or form.is_valid()):
-        try:
-            previous, nonce = signing.loads(request.POST.get('token',''), salt='local-tracklist', max_age=3600)
-            if state != previous:
-                raise ValueError('Tracklist changed. Review the current list again.')
-            if (clone or action == 'confirm') and request.POST.get('agree') != 'yes':
-                raise ValueError('Confirm the entire list, including other pages, before continuing.')
-            audit = dict(source='local_catalog', actor=actor)
-            with retention.resource_lock('native-edition:' + str(target or pk or nonce)), transaction.atomic():
-                gate()
-                if base:
-                    base = Edition.objects.select_for_update().get(pk=pk)
-                    if fingerprint(base) != previous[-1]:
-                        raise ValueError('Edition changed. Reload the tracklist.')
-                if editing:
-                    edition = base
-                    if action == 'confirm':
-                        confirm(edition, actor, previous[-1])
-                        audit.update(action='confirmed', revision=previous[-1])
-                    else:
-                        track = placement(edition, form.cleaned_data, audit, save=True)
-                        audit.update(action='added', track=str(track.pk), recording=str(track.recording_id))
-                else:
-                    if clone:
-                        audit.update(based_on=str(pk), revision=previous[-1])
-                    if target:
-                        edition = Edition.objects.select_for_update().get(pk=target)
-                        if edition.local_state != 'draft' or fingerprint(edition) != previous[-2]:
-                            raise ValueError('Destination changed. Reload the draft.')
-                        occupied = Track.objects.filter(edition=edition, disc=OuterRef('disc'),
-                                                        position=OuterRef('position'))
-                        if Track.objects.filter(edition=base).filter(Exists(occupied)).exists():
-                            raise ValueError('One or more positions are occupied. Nothing was imported.')
-                    else:
-                        edition = new_edition(form.cleaned_data, audit, uuid.UUID(nonce))
-                    if clone:
-                        if not Track.objects.filter(edition=base).exists():
-                            raise ValueError('The source has no tracks to reuse.')
-                        copy_list(base, edition, audit)
-                    audit.update(action='extended' if target else 'created')
-                Event.objects.create(kind='local_tracklist', message='Local edition ' + audit['action'],
-                                     data={**audit, 'edition':str(edition.pk)})
-            return redirect('album', pk=edition.pk)
-        except (signing.BadSignature, IntegrityError):
-            return reviews.conflict('Expired or already applied. Reload the catalog before continuing.')
-        except ValueError as exc:
-            context['error'] = str(exc)
-    return render(request, 'native/local_tracklist.html', context)
+    return edition_workspace.workspace(request, pk, clone, target)

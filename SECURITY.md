@@ -7,6 +7,13 @@ independent generated secrets and private backups. Only trusted staff should
 be permitted to manage jobs, paths, provider settings, publication and
 database operations.
 
+On new installations with guided setup, the app prints a temporary ownership
+code directly to container output and attempts to write a private configuration
+file. Limit access to the container console, log aggregators, configuration
+mount and environment before starting the app. A valid code grants the ability
+to create the first superuser. Previously captured output can persist after
+expiry. Do not publish or forward it to untrusted readers.
+
 Do not include audio, artwork, filenames, catalog rows, manifests, database
 dumps, tokens, password values, private server names, IP addresses, local
 logs or secret keys in public issues or contributions. Redact screenshots

@@ -1,0 +1,67 @@
+<div class="rd-comparison" id="compare-{{ candidate.pk }}" data-way-row="candidate-{{ candidate.pk }}" tabindex="-1" role="region" aria-labelledby="placement-{{ candidate.pk }}">
+  <div class="section-head flex-wrap">
+    <h3 class="h6 m-0" id="placement-{{ candidate.pk }}">{{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}</h3>
+    {% if candidate.agreements %}<button hidden type="button" class="dashboard-button dashboard-button-small" data-fields="file" aria-expanded="false">Show all fields</button>{% endif %}
+  </div>
+  <p>{{ candidate.visible_text.albumartist|default:"Unknown album artist" }} · {{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
+  {% include 'native/candidate_evidence.html' with candidate=candidate only %}
+  {% if candidate.evidence.filename_conflicts %}<p class="text-warning-emphasis">Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
+  <div class="table-responsive">
+    <table class="table rd-fields">
+      <caption class="visually-hidden">Embedded tags compared with this placement</caption>
+      <thead><tr><th>Field</th><th>File tags</th><th>Placement</th><th>Result</th></tr></thead>
+      <tbody>
+        {% for label,values,proposed,status in candidate.comparison %}
+          <tr{% if status == 'Matches' %} data-match{% endif %}>
+            <th scope="row">{{ label }}</th><td>{{ values|join:" · "|default:"—" }}</td><td>{{ proposed|default:"—" }}</td>
+            <td class="{% if status == 'Different' %}text-warning-emphasis fw-bold{% elif status == 'Matches' %}text-success-emphasis{% else %}text-body-secondary{% endif %}">{{ status }}</td>
+          </tr>
+        {% endfor %}
+        {% if not candidate.differences and not candidate.gaps %}<tr hidden data-complete><td colspan="4">All compared fields match. Check the edition and identifiers separately.</td></tr>{% endif %}
+      </tbody>
+    </table>
+  </div>
+  <div class="dashboard-actions">
+    {% if candidate.catalog_edition_id %}<a class="dashboard-button dashboard-button-small" href="{% url 'album' candidate.catalog_edition_id %}">Catalog edition</a>{% endif %}
+    {% if candidate.evidence.local_track_id %}
+      {% if candidate.evidence.edition_uuid %}<a class="dashboard-button dashboard-button-small" href="{% url 'album' candidate.evidence.edition_uuid %}?track={{ candidate.evidence.local_track_id }}">Local placement</a>{% endif %}
+    {% elif candidate.evidence.release_id %}
+      <a class="dashboard-button dashboard-button-small" href="https://musicbrainz.org/release/{{ candidate.evidence.release_id }}" target="_blank" rel="noopener">MusicBrainz edition ↗</a>
+      <a class="dashboard-button dashboard-button-small" data-way-related="Group Approval · {{ candidate.visible_text.title|default:'Placement' }} · {{ candidate.evidence.release_id|slice:":8" }}" href="{% url 'review-group' candidate.evidence.release_id %}?origin={{ review.pk }}&amp;inbox={{ inbox|urlencode }}">Related reviews</a>
+    {% endif %}
+  </div>
+  <details><summary>Placement identifiers and source</summary>
+    {% if candidate.catalog_edition_id %}<p>Catalog edition · <code data-copy-id="catalog edition">{{ candidate.catalog_edition_id }}</code></p>{% endif %}
+    {% if candidate.evidence.local_track_id %}
+      <p>Local edition · <code data-copy-id="local edition">{{ candidate.evidence.edition_uuid|default:"Unknown" }}</code> {{ candidate.evidence.local_state }}</p>
+      <p>Local track · <code data-copy-id="local track">{{ candidate.evidence.local_track_id }}</code></p>
+      {% if candidate.evidence.recording_uuid %}<p>Local recording · <code data-copy-id="local recording">{{ candidate.evidence.recording_uuid }}</code></p>{% endif %}
+      {% if candidate.evidence.evidence_recording_id %}<p>MusicBrainz recording · <code data-copy-id="MusicBrainz recording">{{ candidate.evidence.evidence_recording_id }}</code></p>{% endif %}
+      <p>Local catalog evidence · {{ candidate.evidence.method }}{% if candidate.evidence.similarity != None %} · acoustic similarity {{ candidate.evidence.similarity|floatformat:3 }}{% endif %}</p>
+    {% else %}
+      <p>MusicBrainz release · <code data-copy-id="MusicBrainz release">{{ candidate.evidence.release_id|default:"Unknown" }}</code></p>
+      {% if candidate.evidence.recording_id %}<p>Recording · <code data-copy-id="MusicBrainz recording">{{ candidate.evidence.recording_id }}</code></p>{% endif %}
+      {% if candidate.evidence.track_id %}<p>Release track · <code data-copy-id="MusicBrainz release track">{{ candidate.evidence.track_id }}</code></p>{% endif %}
+    {% endif %}
+  </details>
+  {% if can_decide %}
+    <details class="rd-confirm">
+      <summary class="dashboard-button dashboard-button-primary">Approve this placement…</summary>
+      <p><strong>{{ filename }}</strong> → {{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}</p>
+      <p>{{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
+      <p class="detail-help">{% if candidate.evidence.local_track_id %}Local placement · {{ candidate.evidence.local_track_id }}{% else %}MusicBrainz release · {{ candidate.evidence.release_id }}{% endif %}</p>
+      {% if candidate.conflicts %}<p class="alert alert-warning">Check before approval · {{ candidate.conflicts|join:", " }}</p>{% endif %}
+      {% if candidate.evidence.filename_conflicts %}<p>Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
+      <p>{{ candidate.gaps }} field{{ candidate.gaps|pluralize }} with missing evidence. Approval returns this job to processing.</p>
+      <form method="post" action="{{ decision_url }}?inbox={{ inbox|urlencode }}">{% csrf_token %}
+        <input type="hidden" name="candidate" value="{{ candidate.pk }}">
+        <label class="d-block mb-2"><input type="checkbox" required name="confirmed" value="{{ candidate.pk }}"> I checked this edition and track position.</label>
+        <div class="dashboard-actions flex-wrap">
+          <button class="dashboard-button dashboard-button-primary" name="action" value="approve">Confirm placement</button>
+          {% if next_review %}<button class="dashboard-button" name="action" value="approve_next">Approve and open next</button>{% endif %}
+        </div>
+        {% if next_review %}<p class="detail-help mt-2 mb-0">Confirm placement returns to Reviews. Both actions approve only this file.</p>{% endif %}
+      </form>
+    </details>
+  {% endif %}
+</div>

@@ -1,30 +1,76 @@
-{% load static %}<!doctype html>
-<html lang="en" data-bs-theme="light" data-layout="standard">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TrackSpindle</title><link rel="icon" type="image/svg+xml" href="{% static 'brand/trackspindle.svg' %}"><script src="{% static 'appearance.js' %}"></script><link rel="stylesheet" href="{% static 'vendor/bootstrap/bootstrap.min.css' %}"><link rel="stylesheet" href="{% static 'app.css' %}?v=trackspindle-1">
-<script defer src="{% static 'vendor/alpinejs/cdn.min.js' %}"></script><script defer src="{% static 'vendor/htmx.org/htmx.min.js' %}"></script><script defer src="{% static 'audio-preferences.js' %}"></script><script defer src="{% static 'worker-motion.js' %}?v=2"></script><script defer src="{% static 'confirmations.js' %}"></script><script defer src="{% static 'player.js' %}"></script><script defer src="{% static 'live-status.js' %}"></script></head>
-<body><a class="skip-link" href="#main-content">Skip to content</a><header><a class="brand" href="/"><img width="42" height="42" src="{% static 'brand/trackspindle-light.svg' %}" alt=""> <span>TrackSpindle</span></a><div class="actions">
+{% load static orientation tz %}{% orientation as way %}{% firstof way.section section as nav_section %}<!doctype html>
+{% get_current_timezone as refresh_zone %}<html data-refresh-zone="{{ refresh_zone }}" lang="en" data-bs-theme="light" data-layout="standard">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1,viewport-fit=cover">
+<title>{% block page_title %}{% endblock %}TrackSpindle</title><link rel="icon" type="image/svg+xml" href="{% static 'brand/trackspindle.svg' %}"><script src="{% static 'appearance.js' %}"></script><link rel="stylesheet" href="{% static 'vendor/bootstrap/bootstrap.min.css' %}"><link rel="stylesheet" href="{% static 'app.css' %}?v=trackspindle-cc2">
+<link rel="stylesheet" href="{% static 'responsive.css' %}?v=no6">
+<link rel="stylesheet" href="{% static 'accessibility.css' %}?v=ak6">
+<script defer src="{% static 'accessibility.js' %}?v=at5"></script>
+<script defer src="{% static 'status-notices.js' %}?v=sf6"></script>
+<script defer src="{% static 'responsive.js' %}?v=at5"></script>
+<script defer src="{% static 'vendor/alpinejs/cdn.min.js' %}"></script><script defer src="{% static 'vendor/htmx.org/htmx.min.js' %}"></script><script defer src="{% static 'audio-preferences.js' %}"></script><script defer src="{% static 'worker-motion.js' %}?v=ak6"></script><script defer src="{% static 'confirmations.js' %}?v=cf6b"></script><script defer src="{% static 'player.js' %}?v=er3"></script><script defer src="{% static 'refresh.js' %}?v=lr6"></script><script defer src="{% static 'live-status.js' %}?v=wm6"></script><script defer src="{% static 'worker-chrome.js' %}?v=lr6"></script>{% if way %}<link rel="stylesheet" href="{% static 'orientation.css' %}?v=no6">
+<script defer src="{% static 'orientation.js' %}?v=at5"></script>{% endif %}<link rel="stylesheet" href="{% static 'recovery.css' %}?v=er6">
+<script defer src="{% static 'recovery.js' %}?v=er1"></script><link rel="stylesheet" href="{% static 'confirmations.css' %}?v=cf6"><link rel="stylesheet" href="{% static 'status-notices.css' %}?v=lr6"><link rel="stylesheet" href="{% static 'actionable-tables.css' %}?v=at6">
+<script defer src="{% static 'actionable-tables.js' %}?v=at6"></script></head>
+<body><a class="skip-link" href="#main-content">Skip to content</a><div id="ak-jumps" role="navigation" aria-label="Jump to page controls" hidden></div>
+<div id="ak-status" class="visually-hidden" role="status" aria-atomic="true"></div><header><a class="brand" href="/"><img width="42" height="42" src="{% static 'brand/trackspindle-light.svg' %}" alt=""> <span>TrackSpindle</span></a>{% if user.is_authenticated %}<button class="rm-menu" type="button" aria-haspopup="dialog" aria-controls="rm-directory">☰ Menu</button>{% endif %}<div class="actions">{% if user.is_authenticated %}<a class="header-worker-status" href="{% url 'workers' %}" data-worker-chrome="{% url 'worker-chrome' %}" aria-label="Worker Manager status"><span aria-hidden="true">◉</span> <span data-overall-workers>Checking workers…</span></a>{% endif %}
 <div id="appearance-options" class="appearance-options" hidden>
 <label>Appearance <select id="appearance-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
 <label>Layout <select id="layout-select" aria-label="Layout"><option value="standard">Standard</option><option value="compact">Compact Operations</option><option value="library">Library</option></select></label>
 </div>
-{% if user.is_authenticated %}<form action="{% url 'logout' %}" method="post">{% csrf_token %}<button>Sign out</button></form>{% endif %}</div></header>
-<div class="shell">{% if user.is_authenticated %}<nav class="main-navigation" aria-label="Main navigation">
-<a href="{% url 'dashboard' %}" {% if section == 'dashboard' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">◉</span>Dashboard</a>
-<a href="{% url 'queue' %}" {% if section == 'queue' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">≡</span>Queue</a>
-{% if user.is_staff %}<a href="{% url 'metadata-requests' %}" {% if section == 'metadata_requests' %}aria-current="page"{% endif %}>Metadata requests</a>{% endif %}
-<a href="{% url 'catalog' %}" {% if section == 'catalog' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">♫</span>Audio catalog</a>
-<a href="{% url 'artists' %}" {% if section == 'artists' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">♬</span>Artists</a>
-<a href="{% url 'albums' %}" {% if section == 'albums' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▣</span>Albums</a>
-<a href="{% url 'duplicates' %}" {% if section == 'duplicates' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">⧉</span>Duplicates</a>
-<a href="{% url 'profiles' %}" {% if section == 'publication' %}aria-current="page"{% endif %}>Publication profiles</a>
-<a href="{% url 'statistics' %}" {% if section == "statistics" %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▥</span>Statistics</a>
-<a href="{% url 'reviews' %}" {% if section == 'reviews' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">✓</span>Reviews</a>
-{% if user.is_staff %}<a href="{% url 'database' %}" {% if section == 'database' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">▤</span>Database</a>
-<a href="{% url 'system' %}" {% if section == 'system' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">⚙</span>System</a>{% endif %}
-<a href="{% url 'settings' %}" {% if section == 'settings' %}aria-current="page"{% endif %}><span class="nav-icon" aria-hidden="true">⚙</span>Settings</a>
-<a href="{% url 'about' %}" {% if section == 'about' %}aria-current="page"{% endif %}>About</a>
-<a href="{% url 'accounts' %}" {% if section == 'accounts' %}aria-current="page"{% endif %}>Accounts</a></nav>{% endif %}
-<main id="main-content" tabindex="-1">{% block content %}{% endblock %}</main></div>{% if user.is_authenticated %}<aside class="player-dock" id="player-dock" hidden aria-label="Audio preview"><div><strong id="player-title"></strong><p id="player-status" role="status" class="small mb-0"></p></div><audio controls preload="none" id="shared-player"></audio><button type="button" id="player-compatible">Compatible preview</button><button type="button" id="player-close">Close</button></aside>{% endif %}</body></html>
+{% if user.is_authenticated %}<form data-way-logout action="{% url 'logout' %}" method="post">{% csrf_token %}<button>Sign out</button></form>{% endif %}</div></header>
+<div class="shell">{% if user.is_authenticated %}<nav id="main-navigation" class="main-navigation" aria-label="Main navigation">
+<a href="{% url 'dashboard' %}" {% if nav_section == 'dashboard' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--dashboard" aria-hidden="true">◉</span>Dashboard</a>
+<a href="{% url 'workers' %}" {% if nav_section == 'workers' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--workers" aria-hidden="true">◈</span>Worker Manager</a>
+<a href="{% url 'queue' %}" {% if nav_section == 'queue' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--queue" aria-hidden="true">≡</span><span>Queue<span class="nav-count" data-nav-count="queue" title="Queued and running jobs"></span></span></a>
+{% if user.is_staff %}<a href="{% url 'metadata-requests' %}" {% if nav_section == 'metadata_requests' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--metadata-requests" aria-hidden="true">⇄</span><span>Metadata Requests<span class="nav-count" data-nav-count="requests" title="Queued and running requests"></span></span></a>{% endif %}
+<a href="{% url 'catalog' %}" {% if nav_section == 'catalog' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--catalog" aria-hidden="true">♫</span><span>Audio Catalog<span class="nav-count" data-nav-count="catalog" title="Recorded file locations with audio assets (periodic count)"></span></span></a>
+<a href="{% url 'artists' %}" {% if nav_section == 'artists' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--artists" aria-hidden="true">♙</span><span>Artists<span class="nav-count" data-nav-count="artists" title="Canonical artists (periodic count)"></span></span></a>
+<a href="{% url 'albums' %}" {% if nav_section == 'albums' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--albums" aria-hidden="true">▣</span><span>Albums<span class="nav-count" data-nav-count="albums" title="Editions (periodic count)"></span></span></a>
+<a href="{% url 'duplicates' %}" {% if nav_section == 'duplicates' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--duplicates" aria-hidden="true">⧉</span><span>Duplicates<span class="nav-count" data-nav-count="duplicates" title="Track placements with competing eligible pre-share assets (periodic count)"></span></span></a>
+<a href="{% url 'profiles' %}" {% if nav_section == 'publication' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--profiles" aria-hidden="true">⇧</span><span>Publication Profiles<span class="nav-count" data-nav-count="profiles" title="Configured publication profiles"></span></span></a>
+<a href="{% url 'statistics' %}" {% if nav_section == "statistics" %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--statistics" aria-hidden="true">▥</span>Statistics</a>
+<a href="{% url 'reviews' %}" {% if nav_section == 'reviews' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--reviews" aria-hidden="true">✓</span><span>Reviews<span class="nav-count" data-nav-count="reviews" title="Pending review cases"></span></span></a>
+<span class="nav-separator" aria-hidden="true"></span>
+{% if user.is_staff %}<a href="{% url 'database' %}" {% if nav_section == 'database' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--database" aria-hidden="true">▤</span>Database</a>
+<a href="{% url 'system' %}" {% if nav_section == 'system' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--system" aria-hidden="true">▧</span>System</a>{% endif %}
+<a href="{% url 'settings' %}" {% if nav_section == 'settings' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--settings" aria-hidden="true">⚙︎</span>Settings</a>
+<a href="{% url 'about' %}" {% if nav_section == 'about' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--about" aria-hidden="true">ⓘ</span>About</a>
+<a href="{% url 'accounts' %}" {% if nav_section == 'accounts' %}aria-current="page"{% endif %}><span class="nav-icon nav-icon--accounts" aria-hidden="true"></span><span>Accounts<span class="nav-count" data-nav-count="accounts" title="Account count (staff only)"></span></span></a></nav>{% endif %}
+<main id="main-content" tabindex="-1">{% if way %}{% include "native/orientation.html" %}{% endif %}{% if way %}<p id="ak-guidance" class="detail-help" hidden>Tab moves forward, Shift + Tab moves back. Use Keyboard help for this page’s controls. Jump links appear when you tab from the top.</p>
+<details data-ak-navigator hidden>
+  <summary>Navigate visible records</summary>
+  <p class="detail-help" id="ak-row-help">Use the arrow keys, Home or End to choose a record on this page. Enter moves focus to it. This never checks a box or performs an action.</p>
+  <div class="ak-tools"><select size="4" aria-label="Visible records" aria-describedby="ak-row-help"></select><button type="button">Go to record</button></div>
+</details>{% endif %}{% block content %}{% endblock %}</main></div>{% if user.is_authenticated %}<aside class="player-dock" id="player-dock" hidden aria-label="Audio preview"><div><strong id="player-title"></strong><p id="player-status" role="status" class="small mb-0"></p></div><button type="button" class="rm-player-control" id="rm-play">Play</button>
+<button type="button" class="rm-player-control" id="rm-expand" aria-controls="shared-player player-compatible" aria-expanded="false">Expand</button>
+<audio aria-label="Audio preview" controls preload="none" id="shared-player"></audio><button type="button" id="player-compatible">Compatible preview</button><button type="button" id="player-close" aria-label="Close audio player">Close</button></aside>
+{% if way %}<dialog id="ak-help" aria-labelledby="ak-help-title">
+  <form method="dialog" class="ak-tools"><h2 id="ak-help-title">Keyboard help</h2><button autofocus>Close</button></form>
+  <p><kbd>Tab</kbd> and <kbd>Shift</kbd> + <kbd>Tab</kbd> move between controls. The outline shows your position. Use <kbd>Enter</kbd> for links and <kbd>Space</kbd> for checkboxes.</p>
+  <p>Tab from the top of the page for jump controls. <kbd>Escape</kbd> closes this dialog. Close audio playback to return to the preview link when available.</p>
+  <p data-ak-row-help hidden>Use the row navigator to move among visible records with arrow keys. Enter goes to a record without selecting it for an action. Enable this in Settings → Browser preferences.</p>
+  {% if way.route == 'review' %}
+  <h3 class="h6">Review Audio</h3>
+  <p>Hold <kbd>Alt</kbd> + <kbd>Shift</kbd> and press 1 for source, 2 for decision or 3 for search. Up and Down move through candidates. Left and Right move between reviews.</p>
+  <p>These shortcuts are scoped to the review desk. They pause inside forms, media controls and dialogs. Edits or open confirmations can prevent navigation. Use the visible controls if your system reserves these keys.</p>
+  <p id="ak-key-state"></p>
+  {% elif way.route == 'job' or way.route == 'file-detail' %}
+  <p>On the section tabs, use Left or Right to move between sections and Home or End for the first or last section.</p>
+  {% endif %}
+  <a href="{% url 'settings' %}#accessibility">Accessibility preferences</a>
+</dialog>{% endif %}
+<dialog id="rm-directory" aria-label="TrackSpindle menu">
+  <div class="rm-top"><strong>Menu{% if way %} · {{ way.label }}{% endif %}</strong><form method="dialog"><button autofocus>Close</button></form></div>
+  <div id="rm-links"></div>
+  <h2>Display and account</h2>
+  <label class="rm-density">Mobile cards <select id="rm-density"><option value="standard">Standard</option><option value="compact">Compact</option></select></label>
+</dialog>
+<div id="rm-tabs" role="navigation" aria-label="Mobile shortcuts">
+<a href="{% url 'dashboard' %}" {% if nav_section == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
+<a href="{% url 'queue' %}" {% if nav_section == 'queue' %}aria-current="page"{% endif %}>Queue<span data-nav-count="queue"></span></a>
+<a href="{% url 'reviews' %}" {% if nav_section == 'reviews' %}aria-current="page"{% endif %}>Reviews<span data-nav-count="reviews"></span></a><button class="rm-menu" type="button" aria-haspopup="dialog" aria-controls="rm-directory" {% if way and nav_section != 'queue' and nav_section != 'reviews' and nav_section != 'dashboard' %}data-way-active aria-label="More, current section {{ way.label }}"{% endif %}>More</button></div>
+{% endif %}<template id="sf-unavailable">{% include 'native/status_notice.html' with level="warning" title="Live updates unavailable" body="Showing the last received state. Check current information before acting."  only %}</template>
+<template id="sf-restored">{% include 'native/status_notice.html' with level="success" title="Live updates restored" body="The connection is available again." dismiss=True only %}</template>
+</body></html>
 
 

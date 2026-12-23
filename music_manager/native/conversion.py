@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+from . import worker_runtime
 import sys
 import tempfile
 from pathlib import Path
@@ -18,6 +19,7 @@ PROFILES = {'aiff-24bit':('aiff',24,None), 'aiff-16bit':('aiff',16,None),
             'flac-24bit':('flac',24,None), 'flac-16bit':('flac',16,None),
             'mp3-320kbps':('mp3',None,320), 'mp3-128kbps':('mp3',None,128)}
 
+@worker_runtime.decorate('FFprobe: inspect output stream')
 def probe(path, binary):
     r=subprocess.run([str(binary),'-v','error','-protocol_whitelist','file,pipe','-show_streams','-show_format','-of','json',str(path)],capture_output=True,text=True,timeout=90,check=True)
     data=json.loads(r.stdout); streams=[s for s in data['streams'] if s['codec_type']=='audio']
@@ -111,6 +113,7 @@ def asf_picture(value):
     require(typ<=20 and size==len(img)>0 and valid,'Unsupported ASF picture payload')
     return dict(data=img,mime=mime,type=typ,desc=desc,width=0,height=0,depth=0,colors=0)
 
+@worker_runtime.decorate('FFmpeg: convert or verify audio')
 def command(args,timeout=3600):
     return subprocess.run(list(map(str,args)),capture_output=True,check=True,timeout=timeout)
 
@@ -159,6 +162,7 @@ def mp3_frames(path,bitrate,rate):
             f.seek(start+length);count+=1
     require(count>0,'No MPEG audio frames');return count
 
+@worker_runtime.decorate('Convert publication audio')
 def convert(source,out,plan,ffmpeg):
     args=[ffmpeg,'-nostdin','-v','error','-xerror','-n','-protocol_whitelist','file,pipe','-i',source,'-map','0:a:0','-vn','-sn','-dn','-map_metadata','-1','-map_chapters','-1']
     codec=plan['codec'];depth=plan['bit_depth']
@@ -169,6 +173,7 @@ def convert(source,out,plan,ffmpeg):
         else:args+=['-c:a',f'pcm_s{depth}be']
     command(args+[out]);return [str(x) for x in args+[out]]
 
+@worker_runtime.decorate('Verify converted audio')
 def verify_audio(source,out,src,plan,ffmpeg,ffprobe,work):
     info=probe(out,ffprobe);codec=plan['codec'];depth=plan['bit_depth']
     if issue:=output_issue(plan,info):raise ValueError(issue)
@@ -183,6 +188,9 @@ def verify_audio(source,out,src,plan,ffmpeg,ffprobe,work):
         else:
             require(na==nb and sha(a)==sha(b),'Lossless decoded PCM mismatch')
             evidence={'method':'EXACT_S32LE_PCM_EQUALITY','pcm_sha256':sha(a),'samples':na}
+    # The full output PCM was already decoded for verification. Store its
+    # duration without probing again or borrowing the source's duration.
+    info['duration_ms'] = round(nb * 1000 / (info['channels'] * info['sample_rate']))
     return {'probe':info,'audio_verification':evidence}
 
 

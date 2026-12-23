@@ -1,4 +1,5 @@
 """Explicit metadata maintenance in the common queue, never adopt-time writes."""
+from . import worker_runtime
 import uuid
 from django.db import transaction
 from django.db.models import Q
@@ -63,6 +64,7 @@ def validate_target(spec,asset,track,config):
         raise ValueError('Permanent file changed; reconcile before editing')
     return loc,path
 
+@worker_runtime.decorate('Update managed metadata')
 def process(job,config):
     if not config['MEDIA_WRITE_ENABLED']:
         return finish(job,'blocked','metadata_writes_disabled')

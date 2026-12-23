@@ -49,10 +49,10 @@ git pull --ff-only
 revision="$(git rev-parse HEAD)"
 # Confirm the intended revision before executing.
 bash tools/build-release-candidate.sh "$revision" \
-  "$HOME/trackspindle-candidate-amd64-${revision:0:12}" linux/amd64 0.1.0-alpha.1
+  "$HOME/trackspindle-candidate-amd64-${revision:0:12}" linux/amd64 0.1.0-alpha.2
 ```
 
-The approved initial candidate version is `0.1.0-alpha.1`. The script
+The next candidate version is `0.1.0-alpha.2`. The script
 reads VERSION from the selected commit, validates it, and rejects any
 explicit fourth argument that differs from that version. It records this
 version in build provenance and the OCI image version label; it never
@@ -97,7 +97,7 @@ This is not a bit-for-bit reproducible-build guarantee. The candidate must
 still be reviewed against actual package, native and layer evidence. Exact
 software versions do not prove identical Debian package or scanner bytes
 without additional evidence, and a compiler-built wheel is new object code.
-The release profile is limited to alpha.1 Linux amd64. Ordinary source
+The build helper accepts only alpha.1 and alpha.2 on Linux amd64. Alpha.2 retains the alpha1-named immutable dependency files, upstream base digests, scanner revision and local Psycopg build. Its provenance profile is alpha2-linux-amd64-local-psycopg. Compare the new inventories and notices before distribution. A private development snapshot cannot substitute for a candidate built from the approved public commit. Ordinary source
 builds use current signed Debian repositories and the existing non-Psycopg
 requirements; they still compile Psycopg from pinned source.
 

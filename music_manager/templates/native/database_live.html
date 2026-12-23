@@ -1,0 +1,20 @@
+<div id="db-live" data-revision="{{ revision }}" data-blocked="{{ restore_blocker|yesno:'yes,no' }}" data-busy="{{ active|yesno:'yes,no' }}">
+  {% if active %}
+    <div class="sf-notice sf-progress" data-sf-watch="maintenance">
+      <span class="sf-symbol" aria-hidden="true">…</span><div class="sf-copy">
+      <strong>{{ active.label }} · {{ active.state }}</strong> · {{ active.details.phase|default:"Waiting for maintenance" }}
+      {% if active.kind == 'archive_scan' %}<p>{{ active.details.examined|default:0 }} entries examined · {{ active.details.issues|default:0 }} needing inspection</p>{% endif %}
+      {% if active.details.bytes_total %}
+        <progress class="w-100" aria-label="Archive transfer" value="{{ active.details.bytes_processed|default:0 }}" max="{{ active.details.bytes_total }}"></progress>
+        <p>{{ active.details.bytes_processed|default:0|filesizeformat }} of {{ active.details.bytes_total|filesizeformat }}</p>
+      {% elif active.details.upload_body_bytes %}<p>{{ active.details.upload_received_bytes|default:0|filesizeformat }} of file data received · {{ active.details.upload_body_bytes|filesizeformat }} request including form overhead</p>
+      {% elif active.details.bytes_processed %}<p>{{ active.details.bytes_processed|filesizeformat }} processed</p>{% endif %}
+      <small>Other database operations must wait. <a href="?tab=history">View history</a></small></div>
+    </div>
+  {% endif %}
+  {% if restore_blocker %}{% url 'dashboard' as dashboard_url %}{% url 'system' as system_url %}
+    {% include 'native/status_notice.html' with level="warning" title="Restore blocked" body=restore_blocker href=dashboard_url link="Dashboard" extra_href=system_url extra_link="System" watch="restore" only %}
+  {% elif not last_restore.details.inventory_required %}<p class="db-ready">Processing paused and drained. Each archive still requires a restore review.</p>{% endif %}
+  {% include 'native/database_recovery.html' %}
+</div>
+{% if poll and active and tab == 'history' %}{% include 'native/database_event.html' with e=active %}{% endif %}

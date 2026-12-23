@@ -1,10 +1,10 @@
 <details {% if q or manual_lookup %}open{% endif %} class="mb-3"><summary>Find catalog UUIDs by title</summary>
 <p>Search before filling the form. Narrow the title if the first 25 results do not include it. {% if manual_lookup %}Choose a local draft to add a track to it. Selecting a draft reloads the suggested fields.{% else %}Copy the UUID of a matching row.{% endif %}</p>
-<form method="get"><label>Title <input name="q" value="{{ q }}" required></label> <button>Search</button></form>
+<form method="get">{% if manual_lookup and inbox %}<input type="hidden" name="inbox" value="{{ inbox }}">{% endif %}<label>Title <input name="q" value="{{ q }}" required></label> <button>Search</button></form>
 {% if q %}
 <h3>Recordings</h3>{% for r in recordings %}<p>{{ r.title }} · {{ r.artist.name|default:"Unknown artist" }} · {{ r.duration_ms|default:"Unknown duration" }} ms · <code>{{ r.pk }}</code></p>{% empty %}None{% endfor %}
 <h3>Album groups</h3>{% for a in albums %}<p><a href="{% url 'album-group' a.pk %}">{{ a.title }}</a> · {{ a.artist.name }} · <code>{{ a.pk }}</code></p>{% empty %}None{% endfor %}
 {% endif %}
 {% if q or manual_lookup %}
-<h3>Local draft editions</h3>{% for d in drafts %}<p><a href="{% url 'album' d.pk %}">{{ d.title }}</a> · {{ d.album_artist_credit }} · {{ d.date }} · <code>{{ d.pk }}</code>{% if manual_lookup %} · <a class="btn btn-sm btn-outline-primary" href="?q={{ q|default:''|urlencode }}&amp;draft={{ d.pk }}#identity-form">Use this draft</a>{% endif %}</p>{% empty %}No matching local drafts.{% endfor %}
+<h3>Local draft editions</h3>{% for d in drafts %}<p><a href="{% url 'album' d.pk %}">{{ d.title }}</a> · {{ d.album_artist_credit }} · {{ d.date }} · <code>{{ d.pk }}</code>{% if manual_lookup %} · <a class="btn btn-sm btn-outline-primary" href="?q={{ q|default:''|urlencode }}&amp;draft={{ d.pk }}&amp;inbox={{ inbox|urlencode }}#identity-form">Use this draft</a>{% endif %}</p>{% empty %}No matching local drafts.{% endfor %}
 {% endif %}</details>

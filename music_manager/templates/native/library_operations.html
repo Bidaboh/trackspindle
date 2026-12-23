@@ -1,0 +1,25 @@
+{% load music_privacy %}
+<section class="detail-panel library-operations" id="library-operations" hx-get="{{ operations_url }}" hx-trigger="{% if active_check or not control.adoption_scanned or online_scan.state == 'queued' or online_scan.state == 'running' %}every 5s{% else %}every 15s{% endif %}" hx-swap="outerHTML">
+  <div class="library-heading"><div><h2>Reconciliation operations</h2><p class="detail-help">Persisted operation status refreshes automatically; refresh the results page for updated records, actions and complete check history.</p></div><a class="dashboard-button dashboard-button-small" href="{% url 'dashboard' %}">Processing controls</a></div>
+  <div class="library-operation-grid">
+    <div class="library-operation"><h3>Permanent inventory</h3>
+      {% if control.adoption_error %}<span class="album-status album-status-danger">Inventory error</span><p>{{ control.adoption_error|safe_diagnostic }}</p>
+      {% elif not control.adoption_scanned %}<span class="album-status album-status-info">Pending inventory</span><p>{{ inventory.data.phase|default:'Preparing permanent inventory' }}{% if inventory.data.role %} · {{ inventory.data.role }} · {{ inventory.data.examined }} observations{% endif %}</p>
+      {% else %}<span class="album-status album-status-good">Initial observations complete</span><p>Adoption analysis may still be pending. <a href="{% url 'permanent' %}?view=unresolved">See unresolved paths</a>.</p>{% endif %}
+      {% if user.is_staff %}<form method="post" action="{% url 'reconcile' %}">{% csrf_token %}<input type="hidden" name="return_to" value="permanent"><button type="submit" class="dashboard-button dashboard-button-small"{% if scan_blocked %} disabled aria-describedby="library-scan-blocked"{% endif %}>Request library scan</button></form>
+      {% if scan_blocked %}<p class="detail-help" id="library-scan-blocked">{{ scan_blocked }}</p>{% else %}<p class="detail-help">Requests a full permanent scan. Processing stays paused; initial adoption gating applies.</p>{% endif %}{% endif %}
+    </div>
+    <div class="library-operation"><h3>Scheduled reconciliation</h3>
+      {% if online_scan %}{% include 'native/status_badge.html' with state=online_scan.state only %}<p>{{ online_scan.updated_at }}{% if online_scan.details.role %} · {{ online_scan.details.role }}{% endif %}{% if online_scan.details.phase %} · {{ online_scan.details.phase }}{% endif %}</p>
+      <p>{% if online_scan.details.examined != None %}{{ online_scan.details.examined }} observations checked{% else %}Observations not yet recorded{% endif %}{% if online_scan.details.changed != None %} · {{ online_scan.details.changed }} changed{% endif %}</p>
+      {% if online_scan.details.error %}<p>{{ online_scan.details.error|safe_diagnostic }}</p>{% endif %}
+      {% else %}<p>No scheduled reconciliation recorded yet.</p>{% endif %}
+      <p class="detail-help">Scheduled scans examine files in slices and drain active workers before applying changed batches.</p>
+    </div>
+    {% if user.is_staff %}<div class="library-operation"><h3>{% if focus %}Selected path file check{% else %}Latest file check{% endif %}</h3>
+      {% if last_check %}{% include 'native/status_badge.html' with state=last_check.state only %}<p class="library-path">{{ last_check.details.role }}/{{ last_check.details.path }}</p><p class="detail-help">{{ last_check.updated_at }} · {{ last_check.details.message|safe_diagnostic }}{% if last_check.state == 'interrupted' %} Inspection stopped; refresh and request a new check if needed.{% endif %}</p>{% else %}<p>No file check recorded{% if focus %} for this path{% endif %}.</p>{% endif %}
+      {% if focus and active_check and active_check.details.location != focus %}<p class="detail-help">A different path is currently being checked: <span class="library-path">{{ active_check.details.role }}/{{ active_check.details.path }}</span>.</p>{% endif %}
+      {% if blocked %}<p class="alert alert-warning mb-0">{{ blocked }}</p>{% else %}<p class="detail-help">File checks available for current configured paths.</p>{% endif %}
+    </div>{% endif %}
+  </div>
+</section>

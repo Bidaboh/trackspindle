@@ -1,35 +1,19 @@
-{% load music_privacy %}<div id="db-history" hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-select="#db-history" hx-target="#db-history" hx-swap="outerHTML">
-{% if last_restore %}
-<section class="mb-3">
-<h3>Last completed database restore</h3>
-<p>{{ last_restore.created_at }} · <code class="text-break">{{ last_restore.details.id }}</code></p>
-{% if last_restore.details.pre_restore_backup %}<p>Pre-restore safety backup · <code class="text-break">{{ last_restore.details.pre_restore_backup }}</code>. If the restored backup directory differs, check the previous directory for this pair.</p>{% endif %}
-{% if last_restore.details.inventory_required %}
-<p>{{ last_restore.details.phase }} · {{ last_restore.details.inventory_roles|length }} of 3 directories complete</p>
-<progress aria-label="Permanent inventory" value="{{ last_restore.details.inventory_roles|length }}" max="3"></progress>
-<p>Processing stays paused while TrackSpindle checks pre-share, share and Jellyfin. An interrupted inventory starts again on restart.</p>
-{% if control.adoption_error %}<p class="alert alert-warning">{{ control.adoption_error|safe_diagnostic }} Check your restored directory settings and mounts. Discovery retries automatically.</p>{% endif %}
-{% elif last_restore.details.inventory_roles %}
-<p>Permanent inventory completed after restore. This checks file locations. Queued audio analysis runs separately.</p>
-{% else %}<p>This restore predates inventory tracking.</p>{% endif %}
-{% if open_intents %}<p class="alert alert-warning">Pending or conflicting file operations need attention. <a href="{% url 'system' %}">Inspect recovery options</a></p>{% endif %}
-{% if control.paused and not last_restore.details.inventory_required %}<p>Processing is paused. Check <a href="{% url 'system' %}">System</a> before resuming from the <a href="{% url 'dashboard' %}">dashboard</a>.</p>{% endif %}
-</section>
-{% endif %}
-<div class="table-responsive"><table class="table"><thead><tr><th>Time</th><th>Operation</th><th>Status</th><th>Details</th></tr></thead><tbody>{% for e in page %}<tr><td>{{ e.created_at }}</td><td>{{ e.kind }}</td><td>{% include 'native/status_badge.html' with state=e.state only %}</td><td>{{ e.details.phase }} {{ e.details.index_warning }}
-{% if e.kind == 'archive_scan' %} · {{ e.details.examined|default:0 }} entries · {{ e.details.issues|default:0 }} needing inspection{% endif %}
-{% if e.state == 'interrupted' or e.state == 'failed' %}
-<p>{% if e.kind == 'restore' %}Check the latest completed restore and any safety backup before starting over. A new review and confirmation are required.
-{% elif e.kind == 'archive_scan' %}Rescan the backup directory to refresh the stored list.
-{% else %}Rescan first. If the signed pair is present, avoid repeating the transfer. Preserve partial files for inspection before retrying.{% endif %}</p>{% endif %}
-{% if e.details.archive_id or e.details.id %}<p>Archive <code>{% firstof e.details.archive_id e.details.id %}</code></p>{% elif e.details.backup.id %}<p>Archive <code>{{ e.details.backup.id }}</code></p>{% endif %}
-{% if e.details.upload_body_bytes %}<p>Browser file bytes received: {{ e.details.upload_received_bytes|default:0|filesizeformat }} (multipart request {{ e.details.upload_body_bytes|filesizeformat }}, including form overhead).</p>{% endif %}
-{% if e.details.bytes_processed or e.details.bytes_processed == 0 %}
-<div>{{ e.details.bytes_processed|filesizeformat }}{% if e.details.bytes_total %} of {{ e.details.bytes_total|filesizeformat }}
-{% if e.state == 'running' %}<progress aria-label="Archive copied" value="{{ e.details.bytes_processed }}" max="{{ e.details.bytes_total }}"></progress>{% endif %}{% endif %}</div>
-{% endif %}
-{% if e.details.error %}<p>{{ e.details.error|safe_diagnostic }}</p>{% endif %}{% if e.details.source_schema %}<p>Schema: {{ e.details.source_schema }} → {{ e.details.target_schema }}</p>{% endif %}{% if e.details.pre_restore_backup %}
-<p>Safety backup · <code class="text-break">{{ e.details.pre_restore_backup }}</code>
-{% if e.details.safety_readback %} · {{ e.details.safety_readback.size|filesizeformat }} · full archive hash matched during restore preparation.
-{% elif e.details.safety_attempt %} · Full read-back was not recorded. Preserve the pair and check the stored archives before retrying.{% endif %}</p>
-{% elif e.details.safety_attempt %}<p>Planned safety backup · <code class="text-break">{{ e.details.safety_attempt }}</code>. Completion is unconfirmed. Rescan the backup directory before retrying.</p>{% endif %}{% if e.details.temporary_database and not e.details.temporary_database_released %}<p>Temporary database: {{ e.details.temporary_database }} (inspect if interrupted)</p>{% endif %}{% if e.details.temporary_archive and e.state != 'succeeded' %}<p>Temporary archive name: {{ e.details.temporary_archive }} (if still present)</p>{% endif %}</td></tr>{% empty %}<tr><td colspan="4">No operations yet.</td></tr>{% endfor %}</tbody></table></div>{% include 'native/pager.html' %}</div>
+<form method="get" class="db-filters">
+  <input type="hidden" name="tab" value="history">
+  <label>Operation<select class="form-select" name="kind"><option value="">All operations</option>
+    {% for value,label in operations.items %}<option value="{{ value }}" {% if filters.kind == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select></label>
+  <label>Outcome<select class="form-select" name="state"><option value="">All outcomes</option>
+    {% for value,label in outcomes.items %}<option value="{{ value }}" {% if filters.state == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select></label>
+  {% include 'native/database_filter_actions.html' %}
+</form>
+<div id="db-results">
+  {% if page %}
+    <div class="db-line db-head" aria-hidden="true"><span>Started</span><span>Operation</span><span>Status</span><span>Phase</span><span>Details</span></div>
+    {% for e in page %}{% include 'native/database_event.html' %}{% endfor %}
+  {% elif page.number > 1 %}<p>This page changed. <a href="{{ page.first_url }}">First page</a></p>
+  {% elif filters.kind or filters.state %}<p>No matching operations. <a href="?tab=history">Clear filters</a></p>
+  {% else %}<p>No operations yet.</p>{% endif %}
+  {% include 'native/library_pager.html' %}
+</div>

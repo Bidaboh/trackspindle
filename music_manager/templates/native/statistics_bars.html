@@ -1,0 +1,5 @@
+<ul class="se-series">
+  {% for row in chart.rows %}
+    <li class="se-bar"><span>{{ row.label }}</span><span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span><strong>{{ row.count }}</strong><span class="se-share">{{ row.share }}</span></li>
+  {% empty %}<li>No records available.</li>{% endfor %}
+</ul>

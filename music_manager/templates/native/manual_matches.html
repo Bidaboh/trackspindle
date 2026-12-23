@@ -1,0 +1,18 @@
+<div data-mi-results>
+{% for item in results %}
+  <div class="mi-item">
+    <div><strong>{{ item.title }}</strong><small>{{ item.secondary }}</small>
+      <details><summary>Catalog ID</summary><code>{{ item.pk }}</code></details>
+    </div>
+    <button type="button" class="dashboard-button" data-pick="{{ kind }}" data-id="{{ item.pk }}" data-title="{{ item.title }}" data-detail="{{ item.secondary }}">
+      {% if kind == 'draft' %}Use draft{% elif kind == 'album' %}Use album group{% else %}Reuse recording{% endif %}
+    </button>
+  </div>
+{% empty %}
+  <p role="status">{% if not term and kind != 'draft' %}Enter a title to search.{% else %}No matches. Try fewer words.{% endif %}</p>
+{% endfor %}
+<div role="navigation" aria-label="Match pagination" class="dashboard-actions at-pager">
+  {% if results.previous_url %}<button type="button" class="dashboard-button" data-page="{{ results.previous_url }}">Previous Page</button>{% endif %}
+  {% if results.next_url %}<button type="button" class="dashboard-button" data-page="{{ results.next_url }}">Next Page</button>{% endif %}
+</div>
+</div>

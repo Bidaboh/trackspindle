@@ -9,8 +9,91 @@ from pathlib import Path
 DIRECTORY=Path('/config/logs')
 handler=None
 
+# stderr is untrusted: use an exact grammar for recognized decoder messages.
+# Strip process addresses and component indices; never return arbitrary input
+# filenames, command lines, metadata, tracebacks, HTTP data or unknown text.
+_AUDIO_COMPONENT = r'(?:flac|alac|aac|mp3(?:float)?|opus|vorbis|ape|wavpack|wmalossless|wmav[12]|wmapro|wmavoice|pcm_s(?:16|24|32)(?:le|be))'
+_AUDIO_PREFIX = re.compile(r'\[(?:(?:aist#\d{1,5}:\d{1,5}/|dec:)?(' + _AUDIO_COMPONENT + r'))(?: @ 0x[0-9a-fA-F]{1,16})?\]\s*')
+_AUDIO_FIXED = {
+    'invalid sync code', 'invalid frame header', 'decode_frame() failed',
+    'invalid residual', 'invalid CRC', 'CRC mismatch', 'invalid block size',
+    'Invalid data found when processing input', 'Error while decoding stream',
+    'Decoding error: Invalid data found when processing input',
+    'Error processing packet in decoder: Invalid data found when processing input',
+}
+_AUDIO_NUMBERED = (
+    re.compile(r'qlevel -?\d{1,4} not supported, maybe buggy stream'),
+    re.compile(r'Task finished with error code: -?\d{1,10} \(Invalid data found when processing input\)'),
+    re.compile(r'Terminating thread with return code -?\d{1,10} \(Invalid data found when processing input\)'),
+)
+
+
+_AUDIO_FAILURE_PREFIXES = ('Audio tool failed:', 'PCM precision analysis failed:',
+                           'Chromaprint failed:', 'FFprobe failed:')
+_FLAC_STRUCTURAL = {'invalid sync code', 'invalid frame header', 'invalid residual',
+                    'invalid CRC', 'CRC mismatch', 'invalid block size'}
+
+
+def audio_tool_failure(text):
+    prefix = next((item for item in _AUDIO_FAILURE_PREFIXES if text.startswith(item)), None)
+    if prefix is None:
+        return None
+    lines = text[len(prefix):].splitlines()
+    safe = []
+    hidden = len(lines) > 32
+    for line in lines[:32]:
+        line = line.strip()
+        if not line:
+            continue
+        if line == 'Additional unrecognized decoder details withheld.':
+            hidden = True
+            continue
+        components = []
+        for _ in range(2):
+            match = _AUDIO_PREFIX.match(line)
+            if not match:
+                break
+            components.append(match[1])
+            line = line[match.end():]
+        if line in _AUDIO_FIXED or any(pattern.fullmatch(line) for pattern in _AUDIO_NUMBERED):
+            label = '[' + components[-1] + '] ' if components else ''
+            safe.append(label + line)
+        else:
+            hidden = True
+    if not safe:
+        return prefix[:-1] + '. Unrecognized decoder details withheld.'
+    if hidden:
+        safe.append('Additional unrecognized decoder details withheld.')
+    # Do not split/truncate an accepted diagnostic mid-line.
+    while len('\n'.join(safe)) > 1800:
+        safe.pop(-2 if hidden else -1)
+        if not hidden:
+            hidden = True
+            safe.append('Additional unrecognized decoder details withheld.')
+    return prefix + '\n' + '\n'.join(safe)
+
+
+def flac_damage_likely(value):
+    """Advisory display only; never infer corruption from a filename or generic failure.
+
+    A failed tool with explicit, allowlisted FLAC structural errors is strong
+    evidence. A generic decode failure, timeout, permission error or FLACCheck
+    authenticity verdict alone is not. No untrusted text is returned.
+    """
+    if not isinstance(value, str):
+        return False
+    projected = audio_tool_failure(value)
+    return bool(projected and any(
+        line.startswith('[flac] ') and line[len('[flac] '):] in _FLAC_STRUCTURAL
+        for line in projected.splitlines()[1:]
+    ))
+
+
 def known_failure(text):
     """Summarize recognized runtime errors without displaying their arguments."""
+    audio = audio_tool_failure(text)
+    if audio is not None:
+        return audio
     # PostgreSQL's DETAIL can contain the entire rejected row, including
     # arbitrary provider text. Only use known schema identifiers from the
     # primary message; never render DETAIL, keys, row values or SQL.

@@ -7,7 +7,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import timedelta
 import django
 import psycopg
 
@@ -16,16 +15,31 @@ django.setup()
 from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 from .configuration import effective
+from . import worker_scaling
 from .providers import ProviderWait
 from .models import Statistics, Control, Job, Profile, ProviderCache, Worker, MaintenanceEvent
-from . import space, discovery, processing, queue, reviews, publication, backups, retention, logfiles, statistics, incremental
+from . import space, discovery, processing, queue, reviews, publication, backups, retention, logfiles, statistics, incremental, operations, worker_runtime
 
 log = logging.getLogger(__name__)
 console=logging.StreamHandler()
 console.setFormatter(logfiles.EventFormatter())
 logging.basicConfig(level=logging.INFO,handlers=[console])
 
+def wait_for_first_start(stop):
+    # Separate from ordinary Pause, which continues inventory and discovery.
+    while not stop.is_set():
+        try:
+            if Control.objects.filter(pk=1, setup_phase='ready').exists():
+                return True
+        finally:
+            connections.close_all()
+        stop.wait(2)
+    return False
+
+
 def discovery_loop(stop):
+    if not wait_for_first_start(stop):
+        return
     last_permanent_scan=time.monotonic()
     online=None;online_event=None;online_key=None
     last_raw_scan=0
@@ -50,6 +64,7 @@ def discovery_loop(stop):
                             current.save(update_fields=['adoption_scanned','updated_at'])
                             scan_needed=True
                     if scan_needed:
+                        print('Discovery: Starting read-only permanent library inventory.', flush=True)
                         if online_event:
                             MaintenanceEvent.objects.filter(pk=online_event.pk).update(state='interrupted',details=online_event.details,updated_at=timezone.now())
                             online=None;online_event=None
@@ -138,6 +153,7 @@ def reporting_loop(stop):
     from . import archive_index, bulk_cleanup
     indexed = None
     collector = statistics.Collector()
+    operational = operations.Collector()
     while not stop.is_set():
         try:
             config = effective()
@@ -145,10 +161,16 @@ def reporting_loop(stop):
             if indexed != folder and archive_index.request():
                 indexed = folder
             backups.recover_browser_import()
-            bulk_cleanup.tick(stop)
+            if Control.objects.filter(pk=1, setup_phase='ready').exists():
+                bulk_cleanup.tick(stop)
+            else:
+                # Explicit backup/import actions remain available before first start.
+                config = {**config, 'BACKUP_INTERVAL_HOURS': 0}
             if not stop.is_set():backups.tick(config, stop)
             if not stop.is_set() and collector.due(config) and not backups.busy():
                 collector.tick(config)
+            if not stop.is_set() and not backups.busy():
+                operational.tick(config)
         except Exception:
             log.exception('Backup or statistics iteration failed')
         finally:
@@ -157,16 +179,29 @@ def reporting_loop(stop):
 
 
 def maintenance_loop(stop):
+    if not wait_for_first_start(stop):
+        return
     try:
         while not stop.is_set():
             try:
-                from . import metadata_requests
+                from . import metadata_requests, bulk_retry
                 pending = set(MaintenanceEvent.objects.filter(
                     kind__in=['restore','source_check','album_metadata_request','album_enrichment_request'],
                     state__in=['queued','running']).values_list('kind',flat=True))
                 if 'source_check' in pending and 'restore' not in pending:
                     from .permanent import run_check
                     run_check(stop)
+                if 'restore' not in pending:
+                    bulk_retry.tick(stop)
+                    from . import reconsider, identity_progress
+                    try:
+                        identity_progress.tick(stop)
+                    except Exception:
+                        log.exception('Identity evidence notification interrupted')
+                    try:
+                        reconsider.tick(stop)
+                    except Exception:
+                        log.exception('Reconsideration interrupted. The last committed cursor is preserved.')
                 dispatch = 'restore' not in pending and metadata_requests.active().exists()
                 if 'restore' not in pending and (pending or dispatch):
                     config = effective()
@@ -212,6 +247,15 @@ class ClaimGate:
         self.delay = 0
         self.claims = 0
 
+    def wake(self):
+        # Do not hold up heartbeat publication behind an in-progress claim.
+        if self.condition.acquire(blocking=False):
+            try:
+                self.ready = self.delay = 0
+                self.condition.notify_all()
+            finally:
+                self.condition.release()
+
     def claim(self, name, stop, retire, stack):
         # Only serialize admission. The caller holds the shared reconciliation
         # barrier through processing, with no gate lock held while doing work.
@@ -249,13 +293,15 @@ def worker_loop(name, stop, retire, active, mutex, fatal, gate):
                             active[name] = (job.pk, job.token)
                         try:
                             connections.close_all()
-                            with space.worker(job):
-                                processing.process(job, config)
-                        except ProviderWait as exc:
-                            queue.fail(job,exc,config['PROCESSING_MAX_RETRIES'])
-                        except Exception as exc:
-                            log.exception('Job %s failed', job.pk)
-                            queue.fail(job, exc, config['PROCESSING_MAX_RETRIES'])
+                            with worker_runtime.attempt(name, job):
+                                try:
+                                    with space.worker(job):
+                                        processing.process(job, config)
+                                except ProviderWait as exc:
+                                    queue.fail(job,exc,config['PROCESSING_MAX_RETRIES'])
+                                except Exception as exc:
+                                    log.exception('Job %s failed', job.pk)
+                                    queue.fail(job, exc, config['PROCESSING_MAX_RETRIES'])
                         finally:
                             connections.close_all()
                             with mutex:
@@ -277,20 +323,30 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     os.umask(int(os.environ.get('UMASK', '002'), 8))
     # Dedicated connection, never pooled: protects the lifetime of this app process.
+    print('Startup: connecting to PostgreSQL and acquiring the supervisor lock.', flush=True)
     with psycopg.connect(os.environ['DATABASE_URL'], autocommit=True, connect_timeout=10) as lock:
         if not lock.execute('SELECT pg_try_advisory_lock(714203501)').fetchone()[0]:
             raise RuntimeError('Another Music Manager supervisor is running.')
+        print('Startup: Applying database migrations. Large indexes can take time.', flush=True)
         subprocess.run([sys.executable, 'manage.py', 'migrate', '--noinput'], check=True)
+        print('Startup: Preparing static assets.', flush=True)
         subprocess.run([sys.executable, 'manage.py', 'collectstatic', '--noinput'], check=True)
         config = effective()
         logfiles.configure(config)
-        Control.objects.get_or_create(pk=1, defaults={'paused': not config['PROCESSING_AUTO_START']})
+        from .setup_access import initialize, renew
+        phase = initialize()
+        if phase != 'ready':
+            print('Startup: discovery and workers await initial setup and first start.', flush=True)
+        space.configure(config)
         Control.objects.filter(pk=1).update(adoption_scanned=False, adoption_error='')
         Statistics.objects.update_or_create(pk='permanent_inventory',defaults={
-            'data':{'phase':'Starting permanent inventory','examined':0}})
+            'data':{'phase':'Starting permanent inventory' if phase == 'ready' else 'Waiting for first start','examined':0}})
         for profile in ('aiff-24bit','aiff-16bit','flac-24bit','flac-16bit','mp3-320kbps','mp3-128kbps'):
             Profile.objects.get_or_create(name=profile)
+        print('Startup: Recovering interrupted jobs.', flush=True)
         queue.recover()
+        # Disposable telemetry must not survive a restart or restored database.
+        Statistics.objects.filter(pk__in=['operations','worker_storage']).delete()
         # Restore confirmations and individual observation checks do not carry across restarts.
         MaintenanceEvent.objects.filter(kind__in=['restore','source_check'],state__in=['queued','running']).update(
             state='interrupted',updated_at=timezone.now())
@@ -299,8 +355,9 @@ def main():
         # Resume earlier analysis-only work; permanent observations need the new identity stage.
         Job.objects.filter(state='blocked',step='identity_pending').update(state='queued',finished_at=None,available_at=timezone.now())
         if config['MEDIA_WRITE_ENABLED']:
-            Job.objects.filter(state='blocked',step__in=['retention_disabled','publication_writes_disabled','metadata_writes_disabled']).update(state='queued',finished_at=None,available_at=timezone.now())
+            Job.objects.filter(state='blocked',step__in=['retention_disabled','review_hold_disabled','publication_writes_disabled','metadata_writes_disabled']).update(state='queued',finished_at=None,available_at=timezone.now())
         Job.objects.filter(kind='adopt',state='succeeded',step='adopted_observation').update(state='queued',finished_at=None,available_at=timezone.now())
+        print('Startup: Starting the web interface.', flush=True)
         web = subprocess.Popen(['gunicorn', 'music_manager.wsgi:application', '--bind',
             '0.0.0.0:' + os.environ.get('HTTP_PORT', '8095'), '--workers', '1', '--threads', '4',
             '--access-logfile', '-', '--error-logfile', '-'])
@@ -311,6 +368,8 @@ def main():
         reporting = threading.Thread(target=reporting_loop, args=(stop,), name='database-maintenance')
         reporting.start()
         gate = ClaimGate()
+        tuner = worker_runtime.Adaptive()
+        resources = worker_scaling.Resources()
         last_estimates = None
         next_sample = 0
         workers = {}
@@ -326,13 +385,46 @@ def main():
                 if restore_event:
                     # The request is admitted only paused/drained. Stop all other DB writers.
                     break
+                if phase != 'ready':
+                    phase = renew()
+                    if phase != 'ready':
+                        connections.close_all()
+                        stop.wait(2)
+                        continue
                 config=effective()
                 logfiles.configure(config)
                 space.configure(config)
-                wanted = config['NUMBER_OF_WORKERS']
+                before = worker_runtime.snapshot()
+                pressure_signal = worker_runtime.pressure()
+                pool = space.pool_status()
+                pressure_signal.update(resources.sample())
+                pressure_signal.update(worker_scaling.workload(space.snapshot()))
+                # Same admission as claim(), without locks, writes or whole-queue counts.
+                kinds = []
+                ready = None
+                adaptive = config['ADAPTIVE_WORKERS'] and config['NUMBER_OF_WORKERS'] > 0
+                if adaptive:
+                    control = Control.objects.get(pk=1)
+                    demand = queue.ready_jobs(control, timezone.now(), config['PAUSED_JOB_TYPES'])
+                    kinds = list(demand.order_by('-priority','created_at','pk')
+                                 .values_list('kind',flat=True)[:worker_scaling.DEMAND_SAMPLE])
+                    ready = len(kinds)
+                    if ready:
+                        gate.wake()
+                with mutex:
+                    busy = len(active)
+                    sole_job = next(iter(active.values()))[0] if busy == 1 else None
+                relief = (config['ADAPTIVE_WORKERS'] and config['NUMBER_OF_WORKERS'] >= 2
+                          and tuner.target == 1 and len(workers) == 1 and sole_job is not None
+                          and worker_runtime.long_attempt(sole_job))
+                wanted = tuner.choose(config, busy, ready, pressure_signal,
+                    sum(v['completed']-v['failed'] for v in before['slots'].values()),
+                    pool.get('waiting',0), relief=relief, workload_kinds=kinds,
+                    draining=any(retire.is_set() for _, retire in workers.values()))
                 for slot, (thread, retire) in list(workers.items()):
                     if not thread.is_alive():
                         workers.pop(slot)
+                        worker_runtime.slot_stopped(f'worker-{slot}')
                         Worker.objects.filter(pk=f'worker-{slot}').update(state='offline', job=None)
                     elif slot >= wanted:
                         retire.set()
@@ -341,22 +433,28 @@ def main():
                         retire = threading.Event()
                         thread = threading.Thread(target=worker_loop, args=(f'worker-{slot}',stop,retire,active,mutex,fatal,gate))
                         workers[slot] = (thread, retire)
+                        worker_runtime.slot_started(f'worker-{slot}')
                         thread.start()
                 with mutex:
                     snapshot = dict(active)
                 queue.heartbeat_batch([f'worker-{slot}' for slot in workers], snapshot)
                 estimates = space.snapshot()
-                pool = space.pool_status()
+                runtime = {**worker_runtime.snapshot(),'target':wanted,'maximum':config['NUMBER_OF_WORKERS'],
+                    'adaptive':config['ADAPTIVE_WORKERS'],'pressure':pressure_signal,'reason':tuner.reason,
+                    **tuner.telemetry(), 'profile':config['ADAPTIVE_WORKER_PROFILE'],
+                    'ready':ready, 'sample_limit':worker_scaling.DEMAND_SAMPLE,
+                    'busy':len(snapshot),'pool_wait':pool.get('waiting',0)}
                 # Publish changes to work and contention promptly. Do not rewrite
                 # an idle snapshot for every small cumulative counter change.
-                sample_key = (estimates, pool.get('waiting'), pool.get('errors'), pool.get('connect_errors'))
+                sample_key = (estimates, pool.get('waiting'), pool.get('errors'), pool.get('connect_errors'), runtime['tasks'], wanted, tuner.reason,
+                              runtime['profile'], runtime['maximum'], runtime['adaptive'], ready, runtime['recommended'])
                 if sample_key != last_estimates or time.monotonic() >= next_sample:
                     Statistics.objects.update_or_create(pk='worker_storage',
-                        defaults={'data': {**estimates, 'pool': pool}})
+                        defaults={'data': {**estimates, 'pool': pool, 'runtime': runtime}})
                     last_estimates = sample_key
-                    next_sample = time.monotonic() + 30
+                    next_sample = time.monotonic() + (worker_scaling.INTERVAL if adaptive and (busy or ready) else 30)
                 connections.close_all()
-                stop.wait(5)
+                stop.wait(worker_scaling.INTERVAL)
         finally:
             stop.set()
             # Do not abandon active audio analysis on a normal stop.

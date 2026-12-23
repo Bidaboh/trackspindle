@@ -1,16 +1,38 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page">
-<p class="detail-breadcrumb"><a href="{% url 'metadata-requests' %}">Metadata requests</a></p><div class="detail-heading"><h1>New metadata request</h1>
-<p><strong>{{ scope_label }}:</strong> {% if scope == 'artist' %}{{ subject.name }}{% elif subject %}{{ subject.title }}{% else %}All current managed permanent tracks{% endif %}</p></div>
-{% if scope == 'artist' %}<p>Includes the artist's accepted MusicBrainz identity (enrichment only), and managed tracks associated with the artist's recording, album or selected ordered artist credits. Other contributors are not included solely because they appear in a relationship.</p>{% elif scope == 'track' %}<p>Enrichment can run for this confirmed track even without a retained file. Application requires a current managed pre-share or Jellyfin location.</p>{% else %}<p>Includes current manager-installed pre-share and Jellyfin tracks observed by the time the request was created. Selection is paged as processing proceeds; it is not an immutable library snapshot. Missing and adopted-only tracks are not included.</p>{% endif %}
-{% if error %}<p class="alert alert-warning">{{ error }}</p>{% endif %}
-{% if not writes %}<p class="alert alert-warning">Media writes are disabled. Only catalog enrichment is available.</p>{% endif %}
-<section class="detail-panel"><h2>Request options</h2><form data-confirm method="post">{% csrf_token %}
-<fieldset><legend class="h5">Action</legend>
-{% for value,label in modes %}<p><label><input type="radio" name="mode" value="{{ value }}" {% if mode == value %}checked{% endif %} {% if not writes and value != 'enrich' %}disabled{% endif %} required> {{ label }}</label></p>{% endfor %}
-</fieldset>
-<ul><li>Enrich retrieves supplementary facts for accepted identities; no music or artwork files are written.</li><li>Apply uses the catalog and effective output settings, safely replacing only manager-installed permanent byte groups. Raw and adopted files are untouched.</li><li>Enrich and apply waits for each track's successful enrichment before dispatching application for that track.</li></ul>
-{% if writes %}<fieldset><legend class="h5">Application options</legend>
-<p><label><input type="checkbox" name="refresh_share" value="1"> Also refresh existing enabled share profiles</label></p><p class="small">After all selected tracks in an edition succeed, refresh the entire previously published album's metadata using existing equivalent source audio. This does not create profiles, relocate albums or encode replacement source audio. Even a single-track request can refresh its whole album. Ordinary automatic publication remains independent.</p>
-<p><label><input type="checkbox" name="restart_failed" value="1"> Restart previously failed or blocked update groups where safe</label></p><p class="small">Unresolved file operations and changed ownership still require resolution. Both options are ignored for enrichment-only requests.</p></fieldset>{% endif %}
-<p> <button>Queue request</button> <a href="{% url 'metadata-requests' %}">Cancel</a></p>
-</form></section></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}{% block page_title %}New Metadata Request · {% endblock %}
+{% block content %}<div class="detail-page metadata-center">
+  <div class="detail-heading"><h1>New metadata request</h1><p>Review the target, action and consequences before queueing.</p></div>
+  {% if error %}<p class="alert alert-warning" role="alert">{{ error }}</p>{% endif %}
+  {% if not writes %}<p class="alert alert-warning">Media writes are disabled. Only catalog enrichment is available.</p>{% endif %}
+  <div class="metadata-create-grid">
+    <section class="detail-panel">
+      <h2>Scope</h2><div class="metadata-scope-grid">
+        <a class="metadata-scope-choice{% if scope == 'library' %} is-selected{% endif %}" href="{% url 'metadata-request-new' %}"{% if scope == 'library' %} aria-current="page"{% endif %}><strong>Managed library</strong><span>Eligible permanent tracks</span></a>
+        <a class="metadata-scope-choice{% if scope == 'edition' %} is-selected{% endif %}" href="{% url 'metadata-request-new' %}?choose=edition"><strong>Album edition</strong><span>Choose a specific edition</span></a>
+        <a class="metadata-scope-choice{% if scope == 'artist' %} is-selected{% endif %}" href="{% url 'metadata-request-new' %}?choose=artist"><strong>Artist</strong><span>Choose a canonical artist</span></a>
+        <a class="metadata-scope-choice{% if scope == 'track' %} is-selected{% endif %}" href="{% url 'metadata-request-new' %}?choose=track"><strong>Track</strong><span>Choose a catalog track</span></a>
+      </div>
+      <div class="metadata-summary"><p class="detail-help mb-1">Selected {{ scope_label|lower }}</p><h3>{% if scope == 'artist' %}{{ subject.name }}{% elif scope == 'track' %}{{ subject.title }}{% elif scope == 'edition' %}{{ subject.title }}{% else %}All current managed permanent tracks{% endif %}</h3>
+      {% if scope == 'edition' %}<p>{{ subject.album_artist_credit }} · {{ subject.date|default:"Undated" }}{% if subject.country %} · {{ subject.country }}{% endif %}</p>{% elif scope == 'track' %}<p>{{ subject.edition.title }} · {{ subject.edition.album_artist_credit }} · Disc {{ subject.disc }}, track {{ subject.position }}</p>{% endif %}
+      {% if scope == 'artist' %}<p>Enrichment includes the accepted artist identity; managed tracks must match recording, album or selected ordered artist credits. Other contributors are not included solely because they appear in a relationship.</p>{% elif scope == 'track' %}<p>Enrichment can run for this track even without retained audio. Application requires a current manager-installed pre-share or Jellyfin location.</p>{% else %}<p>Includes current manager-installed pre-share and Jellyfin tracks observed by request creation. Selection is paged, not an immutable library snapshot. Missing and adopted-only tracks are excluded.</p>{% endif %}
+      {% if scope != 'library' %}<a href="{% url 'metadata-request-new' %}?choose={{ scope }}">Choose another {{ scope_label|lower }}</a>{% endif %}</div>
+    </section>
+    <section class="detail-panel">
+      <h2>Action</h2>
+      <form method="post" data-cf-page data-metadata-create action="{% if scope == 'library' %}{% url 'metadata-request-new' %}{% else %}{% url 'metadata-request-scope' scope subject.pk %}{% endif %}">{% csrf_token %}
+        <fieldset class="metadata-mode-group"><legend class="visually-hidden">Metadata action</legend>
+          {% for value,label in modes %}<label class="metadata-mode-choice"><input type="radio" name="mode" value="{{ value }}"{% if mode == value %} checked{% endif %}{% if not writes and value != 'enrich' %} disabled{% endif %} required><span><strong>{{ label }}</strong><span>{% if value == 'enrich' %}Retrieve supplementary facts for accepted identities. No audio or artwork files are written.{% elif value == 'apply' %}Apply current catalog facts and effective output settings to eligible manager-installed copies.{% else %}Enrich each track and apply its metadata only after successful enrichment.{% endif %}</span></span></label>{% endfor %}
+        </fieldset>
+        {% if writes %}<fieldset data-metadata-application class="metadata-application"><legend class="h5">Application options</legend>
+          <label><input type="checkbox" name="refresh_share" value="1"{% if refresh_share %} checked{% endif %}> Refresh existing enabled share profiles</label>
+          <p class="detail-help">May refresh the whole previously published album, even for a single-track request. Runs only after all selected tracks in the edition succeed. No new profiles, relocation or replacement source encoding.</p>
+          <label><input type="checkbox" name="restart_failed" value="1"{% if restart_failed %} checked{% endif %}> Restart previously failed or blocked update groups where safe</label>
+          <p class="detail-help">Unresolved file operations and changed ownership still require resolution. Both options are ignored for enrichment-only requests.</p>
+        </fieldset>{% endif %}
+        <details><summary>What is protected?</summary><p>Raw and adopted files are untouched. Effective output policy is used when jobs execute. Ordinary automatic publication remains independent. Opening this page or changing settings does not request a rewrite.</p></details>
+        <div class="metadata-summary" aria-live="polite"><h3>Request summary</h3><p>{{ scope_label }} · <span data-metadata-mode-summary>{% if mode == 'apply' %}Apply existing catalog metadata{% elif mode == 'enrich_apply' %}Enrich, then apply{% else %}Enrich catalog only{% endif %}</span></p>
+          <p class="detail-help" data-metadata-effect>{% if mode == 'enrich' %}Catalog only · No media writes{% else %}Eligible manager-installed copies only{% endif %}</p><p class="detail-help">One request dispatches at a time. Ordinary workers execute its jobs alongside the queue.</p></div>
+        <div class="detail-action-bar"><button class="dashboard-button dashboard-button-primary">Review and queue request</button><a href="{% url 'metadata-requests' %}">Cancel</a></div>
+      </form>
+    </section>
+  </div>
+</div><script defer src="{% static 'metadata-requests.js' %}?v=at4"></script>{% endblock %}

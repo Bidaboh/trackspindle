@@ -1,0 +1,57 @@
+{% if part.id == 'roots' %}
+<dl class="set-overview">
+{% for cat,heading,items in groups %}{% if cat == 'music' %}{% for item in items %}
+<dt><a href="#setting-{{ item.name }}">{{ item.label }}</a></dt><dd>{{ item.value }} · {{ item.help }}</dd>
+{% endfor %}{% endif %}{% endfor %}</dl>
+{% elif part.id == 'profiles' %}
+<p>Current profile · <strong>{{ values.IDENTIFY_PROFILE|capfirst }}</strong>. Minimum evidence families {{ limits.families }}, tracklist coverage {{ limits.coverage }}%, lead {{ limits.lead }}, tracklist tolerance {{ limits.tolerance }} ms. <a href="#custom-profile">Custom profile controls</a></p>
+{% elif part.id == 'online-identification' %}
+<a href="#musicbrainz">Server settings</a>{% if credentials %} · <a href="#credential-acoustid">AcoustID keys</a>
+{% for item in credentials %}{% if item.id == 'acoustid' %}<p>Client key · {{ item.state }}. User key · {{ item.user_state }}. Lookups require a working client key and, from January 1, 2027, a user key.</p>{% endif %}{% endfor %}{% endif %}
+{% elif part.id == 'quality-reviews' %}
+{% if values.IDENTIFY_PROFILE == 'review' %}<p>Review everything requires human decisions for every reason.</p>{% else %}
+<ul>{% for rule in part.rows %}{% if not forloop.first %}<li>{{ rule.label }} · {{ rule.current_label }}</li>{% endif %}{% endfor %}</ul>{% endif %}
+{% elif part.id == 'eligibility' %}
+<p>Validated GENUINE and INCONCLUSIVE results may qualify for lossless retention and publication after identity and technical checks. Only GENUINE verifies losslessness. Suspicious, transcoded and failed scans never qualify. <a href="#quality-reviews">Quality review actions</a></p>
+{% elif part.id == 'credentials' %}
+<p>Last recorded responses. Opening this page makes no provider requests.</p>
+<ul>{% for item in credentials %}<li><a href="#credential-{{ item.id }}">{{ item.label }}</a> · {{ item.state }} · {{ item.status }}</li>{% endfor %}</ul>
+{% elif part.credential %}
+<p>Use HTTPS or localhost. Keys are encrypted in PostgreSQL and never displayed. Saving checks access with the provider first, without library data. Clearing a key does not revoke it with its issuer.</p>
+{% elif part.id == 'layouts' %}
+<dl class="set-overview">{% for item in roles %}<dt><a href="#setting-{{ item.name }}">{{ item.role|capfirst }}</a> · {{ item.preset|capfirst }} · {{ item.source }}</dt><dd>{% firstof item.example.path item.example.error %}</dd>{% endfor %}</dl>
+{% elif part.role %}
+{% with item=part.role %}
+<div class="setting-row" id="setting-{{ item.name }}" data-source="{{ item.source }}" data-label="{{ item.role|capfirst }} naming" data-current="{{ item.preset|capfirst }}" data-default="Legacy" data-changed="{{ item.changed|yesno:'yes,no' }}">
+<div class="between-setting"><a data-way-related="{{ item.role|capfirst }} naming" href="{% url 'naming-settings' item.role %}">{{ item.role|capfirst }} naming · {{ item.preset|capfirst }} ↗</a><span class="source-pill">{{ item.source }}</span></div>
+<code>{{ item.name }}</code><p>{% firstof item.example.path item.example.error %}</p></div>
+{% endwith %}
+{% elif part.id == 'policy-overview' %}
+<div class="table-responsive"><table class="table"><thead><tr><th>Output</th><th>Source</th><th>Categories</th><th>Inherited tags</th><th>Front cover</th></tr></thead>
+<tbody>{% for item in metadata_policies %}<tr><th scope="row"><a href="#policy-{{ item.name }}">{{ item.label }}</a></th><td>{% if item.saved %}Saved override{% else %}Default{% endif %}</td><td>{{ item.included }}</td><td>{{ item.preserve }}</td><td>{{ item.front }}</td></tr>{% endfor %}</tbody></table></div>
+{% elif part.id == 'backups' %}
+<p>{% if values.BACKUP_INTERVAL_HOURS %}Scheduled every {{ values.BACKUP_INTERVAL_HOURS }} hours.{% else %}Scheduled backups are off. Manual backups remain available to administrators.{% endif %}</p>
+{% elif part.id == 'installation' %}
+<p>TrackSpindle · PostgreSQL · Media writes {{ values.MEDIA_WRITE_ENABLED|yesno:"enabled at startup,disabled" }}. <a href="#permissions">Media permissions</a></p>
+<p><a href="{% url 'about' %}">About</a> · <a href="{% url 'about' %}#version-history">Version history</a>{% if user.is_staff %} · <a href="{% url 'system' %}">System status</a>{% endif %}</p>
+{% elif part.id == 'motion' %}
+<div class="setting-row" data-source="Browser" id="worker-animation" data-label="Appearance and worker animation">
+<div id="set-appearance" class="dashboard-actions"></div>
+<label><input type="checkbox" data-ak-pref="reduce"> Always reduce motion</label>
+<p class="detail-help">This pauses worker decorations even when animation is on. By default, animation follows system motion preferences. Explicitly choosing On overrides the system preference.</p>
+{% include 'native/worker_motion_control.html' %}</div>
+{% elif part.id == 'access' %}
+<div class="setting-row ak-preferences" data-source="Browser" id="accessibility" data-label="Accessibility" hidden>
+<label><input type="checkbox" data-ak-pref="focus"> Stronger focus outline</label>
+<label><input type="checkbox" data-ak-pref="guidance"> Show keyboard guidance on each page</label>
+<a href="#motion">Reduce motion</a> · <a href="#keyboard">Keyboard navigation</a></div>
+{% elif part.id == 'keyboard' %}
+<div class="setting-row ak-preferences" data-source="Browser" id="keyboard-options" data-label="Keyboard navigation">
+<label><input type="checkbox" id="ak-review-keys"> Enable Review Audio shortcuts for this tab</label>
+<label><input type="checkbox" data-ak-pref="rows"> Keyboard row navigation</label>
+<p class="detail-help">Add a record chooser above supported lists. Ordinary Tab navigation remains available.</p></div>
+{% elif part.id == 'reset-browser' %}
+<div class="setting-row" data-source="Browser" id="reset-options">
+<p>Restore theme, layout, worker animation, accessibility, keyboard controls and Settings navigation. Review shortcuts reset only in this tab. Audio playback preferences and installation settings stay unchanged. This reloads the page and discards unsaved edits.</p>
+<button type="button" class="dashboard-button" id="reset-preferences">Reset browser preferences…</button></div>
+{% endif %}

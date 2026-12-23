@@ -11,17 +11,19 @@ import tempfile
 from datetime import timedelta
 from pathlib import Path
 from django.contrib.auth.decorators import login_required
-from django.http import FileResponse,HttpResponse,HttpResponseForbidden
+from django.http import JsonResponse,FileResponse,HttpResponse,HttpResponseForbidden
 from django.shortcuts import render,redirect,get_object_or_404
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 from django.utils import timezone
 from django.db.models import Count,Q
 from .configuration import effective,ROLES
 from .models import AudioAsset, Control, Edition, Job, Location, MaintenanceEvent, ProviderCache, ProviderLimit, Review, FileOperation, Worker
-from . import archive_index, backups, database_storage, space, storage_budget
+from . import archive_index, backups, database_page, database_storage, space, storage_budget
 from .logfiles import diagnostic, preview
 from .pagination import page as keyset_page
-from .models import Statistics, ArchiveEntry
+from .models import Statistics
+from .confirmations import problem as confirmation_problem
 from .queue import LEASE_SECONDS
 
 def maintenance_error(exc):
@@ -32,51 +34,69 @@ def staff(request):
     return request.user.is_staff
 
 @login_required
+@never_cache
 def database(request):
-    if not staff(request):return HttpResponseForbidden()
-    history=MaintenanceEvent.objects.filter(kind__in=backups.OPERATIONS)
-    page=keyset_page(history,request,('-pk',),param='history_cursor')
-    latest=backups.latest_restore()
-    control=Control.objects.get(pk=1)
-    status={'page':page,'last_restore':latest,'control':control}
+    if not staff(request):
+        return HttpResponseForbidden()
+    tab = request.GET.get('tab', 'archives')
+    if tab not in database_page.TABS:
+        tab = 'archives'
+    history = MaintenanceEvent.objects.filter(kind__in=backups.OPERATIONS)
+    latest = backups.latest_restore()
+    control = Control.objects.get(pk=1)
+    active = history.filter(state__in=('queued', 'running')).order_by('-pk').first()
+    if active:
+        active.label = database_page.OPERATIONS[active.kind]
+    # Changes of operation or state trigger a fresh snapshot. Byte updates
+    # only refresh the live region, never the filesystem or sampled counts.
+    last = history.order_by('-pk').only('id', 'state').first()
+    revision = f'{last.pk}-{last.state}' if last else 'empty'
+    if active:
+        revision += f'-{active.pk}-{active.state}'
+    status = dict(tab=tab, tabs=database_page.TABS, section='database',
+                  last_restore=latest, control=control, active=active, revision=revision,
+                  restore_blocker=backups.restore_blocker(control))
     if latest:
-        status['open_intents']=FileOperation.objects.filter(state__in=['pending','conflict']).exists()
-    if request.headers.get('HX-Request')=='true' and request.headers.get('HX-Target')=='db-history':
-        return render(request,'native/database_history.html',status)
-    config=effective()
-    # Never do archive I/O from the five-second history poll.
-    last_request=history.filter(kind='restore').order_by('-pk').first()
-    status['safety_copies']=[]
-    seen=set()
-    for event in (last_request,latest):
+        status['open_intents'] = FileOperation.objects.filter(state__in=['pending','conflict']).exists()
+    if request.headers.get('X-Database-Poll') == '1':
+        return render(request, 'native/database_live.html', {**status, 'poll': True})
+
+    config = effective()
+    status.update(database_page.export_summary(history))
+    attempt = status['latest_attempt']
+    interval = config['BACKUP_INTERVAL_HOURS']
+    due = attempt.created_at + timedelta(hours=interval) if interval and attempt else None
+    status.update(interval=interval, next_due=due if due and due > timezone.now() else None,
+                  current_schema=backups.SCHEMA, reserve=config['MIN_FREE_SPACE_MIB'] * 1024 * 1024,
+                  database_bytes=database_storage.live_bytes(), upload_budget=storage_budget.read().get('upload'))
+    try:
+        status['free'] = shutil.disk_usage(backups.root(config)).free
+    except (OSError, ValueError) as exc:
+        status.update(free=None, error=diagnostic(exc))
+
+    last_request = history.filter(kind='restore').order_by('-pk').first()
+    status['safety_copies'] = []
+    seen = set()
+    for event in (last_request, latest):
         if event and event.pk not in seen:
             seen.add(event.pk)
-            safety=backups.safety_status(config,event)
-            if safety:status['safety_copies'].append({**safety,'state':event.state})
-    latest_attempt=history.filter(kind='backup').order_by('-pk').first()
-    latest_success=history.filter(kind='backup',state='succeeded').order_by('-pk').first()
-    interval=config['BACKUP_INTERVAL_HOURS']
-    next_due=latest_attempt.created_at+timedelta(hours=interval) if interval and latest_attempt else None
-    error=''
-    free=None
-    try:
-        free=shutil.disk_usage(backups.root(config)).free
-    except (OSError,ValueError) as exc:
-        error=diagnostic(exc)
-    marker=archive_index.current(config)
-    rows=ArchiveEntry.objects.filter(generation=marker.data['generation']) if marker else ArchiveEntry.objects.none()
-    archives=keyset_page(rows.filter(available=True),request,('-created','name'),size=25,param='archive_cursor')
-    for row in archives:
-        row.details['restore_supported']=row.details.get('schema') in backups.SUPPORTED_SCHEMAS
-    issues=keyset_page(rows.filter(available=False),request,('-created','name'),size=25,param='issue_cursor')
-    return render(request,'native/database.html',{'archives':archives,'issues':issues,'marker':marker,
-        'database_bytes':database_storage.live_bytes(),
-        'scratch':database_storage.temporary_databases(request.GET.get('scratch_after','')),
-        **status,'latest_attempt':latest_attempt,'latest_success':latest_success,
-        'next_due':next_due if next_due and next_due>timezone.now() else None,'restore_blocker':backups.restore_blocker(control),'free':free,
-        'reserve':config['MIN_FREE_SPACE_MIB']*1024*1024,
-        'upload_budget':storage_budget.read().get('upload'),
-        'error':error,'section':'database','interval':config['BACKUP_INTERVAL_HOURS'],'current_schema':backups.SCHEMA})
+            safety = backups.safety_status(config, event)
+            if safety:
+                status['safety_copies'].append({**safety, 'state': event.state,
+                    'timestamp': database_page.archive_time(safety.get('created'))})
+    marker = archive_index.current(config)
+    rows = database_page.indexed(marker)
+    status.update(marker=marker, has_issues=rows.filter(available=False).exists())
+    if tab == 'archives':
+        status.update(database_page.archive_list(request, rows))
+        status['issues'] = keyset_page(rows.filter(available=False), request,
+                                      ('-created', 'name'), size=25, param='issue_cursor')
+    elif tab == 'storage':
+        status['scratch'] = database_storage.temporary_databases(request.GET.get('scratch_after', ''))
+    elif tab == 'history':
+        status.update(database_page.operation_list(request, history))
+    return render(request, 'native/database.html', status)
+
 
 @login_required
 @require_POST
@@ -142,6 +162,7 @@ def restore(request,identifier):
         if request.POST.get('action')=='review':
             response=render(request,'native/restore_review.html',{
                 'section':'database','archive':data,'upgrade':upgrade,'target':backups.SCHEMA,
+                'archive_time':database_page.archive_time(data.get('created_at')),
                 'storage':database_storage.restore_plan(data,upgrade,free,reserve,minimum),
                 'free':free,'reserve':reserve,'issue':issue,'ticket':signing.dumps(identity,salt=salt)})
             response['Cache-Control']='no-store'
@@ -159,12 +180,13 @@ def restore(request,identifier):
         token=secrets.token_urlsafe(32)
         backups.request_restore(identifier,identity,hashlib.sha256(token.encode()).hexdigest(),previous)
     except (OSError,ValueError,KeyError) as exc:
-        return maintenance_error(exc)
+        return confirmation_problem(request, diagnostic(exc), uncertain=True)
     response=redirect('restore-progress')
     response.set_cookie('mm_restore',token,httponly=True,secure=settings.SESSION_COOKIE_SECURE,samesite='Strict',max_age=86400)
     return response
 
 @login_required
+@never_cache
 def system(request):
     if not staff(request):return HttpResponseForbidden()
     config=effective()
@@ -188,7 +210,7 @@ def system(request):
     storage=readings.get('worker_storage')
     stale=not storage or storage.refreshed_at<timezone.now()-timedelta(seconds=45)
     snapshot=readings.get('library')
-    scan=MaintenanceEvent.objects.filter(kind='permanent_reconcile').order_by('-pk').first()
+    scan=MaintenanceEvent.objects.filter(kind='permanent_reconcile').order_by('-pk').first() if request.GET.get('tab') == 'library' else None
     stats=snapshot.data if snapshot else {}
     states=stats.get('jobs',[])
     counts=stats.get('locations',[])
@@ -200,11 +222,11 @@ def system(request):
         row=limits.get(key)
         info=row.health if row else {}
         status=info.get('status','No live response recorded')
+        credential = ''
         if key in ('acoustid', 'discogs'):
             from . import provider_keys
             ready, state = provider_keys.status(key)
-            if not ready:
-                status = state
+            credential = 'Configured' if ready else state
         endpoints=[]
         if key=='musicbrainz':
             primary=config['MUSICBRAINZ_SERVER_URL'].rstrip('/')
@@ -212,37 +234,39 @@ def system(request):
             for role in ('primary','backup'):
                 detail=info.get('endpoints',{}).get(role,{})
                 label=detail.get('status','No live response recorded')
+                configured = 'Configured'
                 if role=='backup' and (not backup or backup==primary):
-                    label='Same as primary' if backup else 'Not configured'
-                endpoints.append({'role':role,'status':label,'code':detail.get('http_status'),
+                    configured='Same as primary' if backup else 'Not configured'
+                endpoints.append({'role':role,'configured':configured,'status':label,'code':detail.get('http_status'),
                     'checked':parse_datetime(detail.get('checked_at') or ''),
                     'success':parse_datetime(detail.get('last_success') or ''),
                     'error':parse_datetime(detail.get('last_error_at') or ''),
                     'issue':detail.get('last_error'),'issue_code':detail.get('last_error_code')})
-        providers.append({'name':name,'requests':info.get('requests',0),'status':status,'endpoint':info.get('endpoint'),'code':info.get('http_status'),
+        providers.append({'name':name,'credential':credential,'checked':parse_datetime(info.get('checked_at') or ''),'requests':info.get('requests',0),'status':status,'endpoint':info.get('endpoint'),'code':info.get('http_status'),
             'success':parse_datetime(info.get('last_success') or ''),'error':parse_datetime(info.get('last_error_at') or ''),
             'endpoints':endpoints,'failover':parse_datetime(info.get('last_failover') or ''),
             'cooldown':bool(info.get('cooldown_until') or info.get('retry_after_seconds')),
             'wait_until':row.next_request if row and row.next_request>now else None})
     cache=[{**item,'next_expiry':parse_datetime(item.get('next_expiry') or '')} for item in stats.get('cache',[])]
-    from .artwork import open_installs
-    from .bulk_cleanup import candidates
-    ops=FileOperation.objects.filter(state__in=['pending','conflict']).order_by('-created_at')
-    return render(request,'native/system.html',{'disks':disks,'reserve':reserve,'workers':workers,
+    from . import recovery
+    from .system_page import overview
+    summary = overview(request, config, workers, stale, disks, providers, storage)
+    tab = summary['tab']
+    if tab == 'cleanup':
+        batches = MaintenanceEvent.objects.filter(kind='recovery_cleanup', details__batch=True)
+        summary['cleanup_batches'] = keyset_page(batches, request, ('-pk',), size=5, param='cleanup_cursor')
+    return render(request,'native/system.html',{**summary,'recurring':recovery.recurring(stats),'sample_time':now,'disks':disks,'reserve':reserve,'workers':workers,
         'estimates':storage,'estimates_stale':stale,'combined':config['COMBINE_STORAGE_ESTIMATES'],
-        'upload_budget':storage_budget.read().get('upload'),
-        'web_pool':space.pool_status(),'build_limit':config['MAX_CONCURRENT_CONVERSIONS'],
+        'upload_budget':storage_budget.read().get('upload') if tab == 'storage' else None,
+        'web_pool':space.pool_status() if tab == 'capacity' else None,'build_limit':config['MAX_CONCURRENT_CONVERSIONS'],
         'scratch_limit':config['MAX_SCRATCH_MIB']*space.MIB,
         'health':readings.get('library_health'),'collection_error':readings.get('library_last_error'),
         'scan':scan,'snapshot_due':snapshot and (timezone.now()-snapshot.refreshed_at).total_seconds()>=config['STATISTICS_REFRESH_SECONDS'],
         'target':config['NUMBER_OF_WORKERS'],'busy_delay':config['STATISTICS_BUSY_DELAY_SECONDS'],
         'refresh_interval':config['STATISTICS_REFRESH_SECONDS'],'states':states,'counts':counts,'providers':providers,
-        'cache':cache,'cache_time':parse_datetime(stats.get('cache_counted_at') or ''),'holds':keyset_page(candidates('hold'),request,('pk',),param='hold_cursor'),'page':keyset_page(ops,request,('-created_at','pk')),'section':'system','log_lines':recent_logs(),'stats':stats,'stats_time':snapshot.refreshed_at if snapshot else None,
-        'cover_installs':keyset_page(open_installs(),request,('pk',),param='cover_cursor'),
-        'metadata_stages':keyset_page(MaintenanceEvent.objects.filter(kind='metadata_stage',state__in=['staging','abandoned','recorded']),request,('-pk',),param='metadata_cursor'),
-        'archives':keyset_page(candidates('archive'),request,('-created_at','pk'),param='archive_cursor'),
-        'stages':keyset_page(candidates('stage'),request,('-pk',),param='stage_cursor'),
-        'cleanup_batches':keyset_page(MaintenanceEvent.objects.filter(kind='recovery_cleanup',details__batch=True),request,('-pk',),size=5,param='cleanup_cursor'),
+        'cache':cache,'cache_time':parse_datetime(stats.get('cache_counted_at') or ''),'section':'system',
+        'log_lines':recent_logs() if tab == 'logs' else '', 'stats':stats,
+        'stats_time':snapshot.refreshed_at if snapshot else None,
         'private_workspace':str(Path(config['PRE_SHARE_DIRECTORY_PATH'])/'.mm-work')})
 
 @login_required
@@ -256,7 +280,11 @@ def import_backup(request):
         handler.import_files(request.FILES)
     except (OSError,ValueError,KeyError,TypeError,space.InsufficientSpace) as exc:
         if handler is not None:handler.error=str(exc)[:1000]
+        if request.headers.get('X-Database-Upload') == 'progress':
+            return JsonResponse({'error': diagnostic(exc)}, status=409)
         return maintenance_error(exc)
+    if request.headers.get('X-Database-Upload') == 'progress':
+        return JsonResponse({'stored': True})
     return redirect('database')
 
 @login_required
@@ -275,7 +303,7 @@ def clean_hold(request,pk):
             with transaction.atomic():
                 control=Control.objects.select_for_update().get(pk=1)
                 if not control.paused or Job.objects.filter(state='running').exists() or MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists():
-                    return HttpResponse('Pause and drain processing before hold cleanup',status=409)
+                    return confirmation_problem(request, 'Pause and drain processing before hold cleanup')
                 event=MaintenanceEvent.objects.create(kind='hold_cleanup',state='running',details={'location':str(loc.pk),'actor':request.user.pk})
             try:
                 cleanup.remove_hold(loc,config,request.user.pk)
@@ -286,7 +314,7 @@ def clean_hold(request,pk):
             finally:
                 event.save(update_fields=['state','updated_at'])
     except (OSError,ValueError) as exc:
-        return maintenance_error(exc)
+        return confirmation_problem(request, diagnostic(exc), uncertain=True)
     return redirect('system')
 
 def recent_logs():
@@ -317,7 +345,7 @@ def clean_recovery(request,kind,identifier):
             with transaction.atomic():
                 control=Control.objects.select_for_update().get(pk=1)
                 if not control.paused or Job.objects.filter(state='running').exists() or FileOperation.objects.filter(state__in=['pending','conflict']).exists() or MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists():
-                    return HttpResponse('Pause/drain processing and finish pending operations before cleanup',status=409)
+                    return confirmation_problem(request, 'Pause/drain processing and finish pending operations before cleanup')
                 event=MaintenanceEvent.objects.create(kind='recovery_cleanup',state='running',details={'kind':kind,'identifier':identifier,'actor':request.user.pk})
             try:
                 if kind=='archive':
@@ -338,7 +366,7 @@ def clean_recovery(request,kind,identifier):
             finally:
                 event.save(update_fields=['state','updated_at'])
     except (OSError,ValueError,KeyError) as exc:
-        return maintenance_error(exc)
+        return confirmation_problem(request, diagnostic(exc), uncertain=True)
     return redirect('system')
 
 @login_required
@@ -364,7 +392,7 @@ def cancel_operation(request,pk):
             with transaction.atomic():
                 control=Control.objects.select_for_update().get(pk=1)
                 if not control.paused or Job.objects.filter(state='running').exists() or MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists():
-                    return HttpResponse('Pause and drain processing and finish active maintenance first',status=409)
+                    return confirmation_problem(request, 'Pause and drain processing and finish active maintenance first')
                 event=MaintenanceEvent.objects.create(kind='operation_recovery',state='running',details={'operation':str(pk),'actor':request.user.pk})
             try:
                 op=get_object_or_404(FileOperation,pk=pk,state__in=['pending','conflict'])
@@ -376,7 +404,7 @@ def cancel_operation(request,pk):
             finally:
                 event.save(update_fields=['state','updated_at'])
     except (ValueError,OSError,KeyError) as exc:
-        return maintenance_error(exc)
+        return confirmation_problem(request, diagnostic(exc), uncertain=True)
     return redirect('system')
 
 @login_required

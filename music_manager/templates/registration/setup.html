@@ -1,0 +1,96 @@
+{% extends 'base.html' %}{% load static %}{% block page_title %}{% if step == 'start' %}First Start{% else %}First-Time Setup{% endif %} · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'first-setup.css' %}">
+<div class="si-frame" data-signin>
+  <aside class="si-aside">
+    <img src="{% static 'brand/trackspindle-light.svg' %}" width="54" height="54" alt="">
+    <h2>First-time setup</h2>
+    {% if step != 'start' %}
+    <p class="rm-step">Step {% if step == 'owner' %}1{% elif step == 'admin' %}2{% elif step == 'basics' %}3{% else %}4{% endif %} of 4</p>
+    <ol>
+      <li {% if step == 'owner' %}aria-current="step"{% endif %}>Confirm ownership</li>
+      <li {% if step == 'admin' %}aria-current="step"{% endif %}>Create superuser</li>
+      <li {% if step == 'basics' %}aria-current="step"{% endif %}>Basic settings</li>
+      <li {% if step == 'review' %}aria-current="step"{% endif %}>Review and finish</li>
+    </ol>
+    {% endif %}
+    <p class="si-paused">Ⅱ &nbsp; {% if step == 'start' %}Waiting for first start{% else %}Setup required{% endif %} · Processing paused</p>
+    <p>Automatic music scans, scheduling and worker jobs wait for your separate first start.</p>
+  </aside>
+  <section class="si-body">
+    {% if error and error != blocker %}<p class="alert alert-warning" role="alert">{{ error }}</p>{% endif %}
+    {% if step == 'owner' %}
+      <h1>Welcome to TrackSpindle</h1><p>Confirm access to this installation before creating its first account.</p>
+      <form method="post">{% csrf_token %}
+        <label for="setup-code">One-time setup code</label>
+        <div class="si-input"><input class="form-control" name="code" type="password" id="setup-code" required maxlength="256" autocomplete="one-time-code" spellcheck="false" autocapitalize="none" autofocus>
+        <button type="button" class="dashboard-button" data-reveal="setup-code" hidden>Show</button></div>
+        <p class="small">Use the newest code from the app container logs or the private file <code>initial-setup-code.txt</code> in the configuration directory.</p>
+        <button class="dashboard-button dashboard-button-primary si-full" name="action" value="claim">Confirm ownership →</button>
+      </form>
+      <details><summary>How do I find or renew the code?</summary>
+        <p>Open the app service in your container manager and view its logs. From the Compose project you can also use <code>docker compose logs --tail=100 app</code>. Keep the output private.</p>
+        <p>The generated code lasts 30 minutes. After you use it, finish account creation in this browser within 15 minutes. If interrupted, wait for a new code or restart the app container. A configured installation secret also works during the first code window.</p>
+      </details>
+    {% elif step == 'admin' %}
+      <h1>Create your superuser</h1><p>This account has full control of TrackSpindle, including administrator access and database restores.</p>
+      <form method="post">{% csrf_token %}
+        {{ form.non_field_errors }}
+        {% for field in form %}
+          {{ field.label_tag }}<div class="si-input">{{ field }}
+          {% if field.name != 'username' %}<button type="button" class="dashboard-button" data-reveal="{{ field.id_for_label }}" hidden>Show</button>{% endif %}</div>
+          {{ field.errors }}
+          {% if field.help_text %}<div class="small" id="{{ field.auto_id }}_helptext">{{ field.help_text|safe }}</div>{% endif %}
+        {% endfor %}
+        <p class="si-notice">Creating this account closes first-time registration. You can sign in later to finish setup.</p>
+        <button class="dashboard-button dashboard-button-primary si-full" name="action" value="create">Create superuser →</button>
+      </form>
+    {% elif step == 'basics' %}
+      <h1>Basic settings</h1>
+      <p>Welcome, {{ user.username }}. Keep the current values or change them now. You can revisit both in Settings.</p>
+      <form method="post">{% csrf_token %}
+        <input type="hidden" name="ticket" value="{{ ticket }}">
+        {{ form.non_field_errors }}
+        {{ form.TIMEZONE.label_tag }}{{ form.TIMEZONE }}{{ form.TIMEZONE.errors }}
+        <datalist id="zones">{% for zone in zones %}<option value="{{ zone }}"></option>{% endfor %}</datalist>
+        <p class="small">Current · {{ config.TIMEZONE }} · {{ sources.TIMEZONE }}. Stored timestamps stay in UTC.</p>
+        <button class="dashboard-button" type="button" data-zone hidden>Use browser timezone</button>
+        {{ form.NUMBER_OF_WORKERS.label_tag }}{{ form.NUMBER_OF_WORKERS }}{{ form.NUMBER_OF_WORKERS.errors }}
+        <p class="small">Current · {{ config.NUMBER_OF_WORKERS }} · {{ sources.NUMBER_OF_WORKERS }}. {% if config.ADAPTIVE_WORKERS %}Adaptive maximum.{% else %}Fixed number of simultaneous jobs.{% endif %} Zero keeps worker slots off. Select a positive count before starting.</p>
+        <button class="dashboard-button dashboard-button-primary si-full" name="action" value="review">Review setup →</button>
+      </form>
+    {% else %}
+      {% if step == 'start' %}<h1>Start processing for the first time?</h1>
+        <p>TrackSpindle will inventory permanent music, discover raw files and schedule eligible work. Job claims remain subject to inventory and processing safeguards.</p>
+      {% else %}<h1>Review and finish</h1>
+        <p>Only changed settings become saved overrides. Finishing setup leaves processing paused, including after a restart.</p>
+      {% endif %}
+      <dl class="si-list">
+        <dt>Signed in as</dt><dd>{{ user.username }}</dd>
+        <dt>Display timezone</dt><dd>{% if values %}{{ values.TIMEZONE }}{% else %}{{ config.TIMEZONE }}{% endif %}</dd>
+        <dt>Workers{% if config.ADAPTIVE_WORKERS %} · maximum{% endif %}</dt><dd>{% if values %}{{ values.NUMBER_OF_WORKERS }}{% else %}{{ config.NUMBER_OF_WORKERS }}{% endif %}</dd>
+        {% for name,path in paths %}<dt>{{ name }}</dt><dd><code>{{ path }}</code></dd>{% endfor %}
+      </dl>
+      <p class="si-notice">{% if config.MEDIA_WRITE_ENABLED %}<strong>Media writes enabled.</strong> Eligible jobs can install files when the mount permits writing.{% else %}<strong>Read-only media.</strong> Processing does not enable media writes.{% endif %} Mount permissions remain unchanged.</p>
+      {% if step == 'start' %}
+        {% if blocker %}<p class="alert alert-warning" role="alert">{{ blocker }} <a href="{% url 'workers' %}">Worker Manager</a> · <a href="{% url 'database' %}">Database</a></p>{% endif %}
+        <form method="post" class="si-actions">{% csrf_token %}
+          <input type="hidden" name="ticket" value="{{ ticket }}">
+          <a class="dashboard-button" href="{% url 'dashboard' %}">Keep paused</a>
+          <button class="dashboard-button dashboard-button-primary" name="action" value="start" {% if blocker %}disabled{% endif %}>Confirm start</button>
+        </form>
+      {% else %}
+        <p class="small">Review directories and all other settings from the Dashboard before starting.</p>
+        <form method="post" class="si-actions">{% csrf_token %}
+          <input type="hidden" name="ticket" value="{{ ticket }}">
+          <input type="hidden" name="TIMEZONE" value="{{ values.TIMEZONE }}">
+          <input type="hidden" name="NUMBER_OF_WORKERS" value="{{ values.NUMBER_OF_WORKERS|stringformat:'d' }}">
+          <button class="dashboard-button" name="action" value="edit">Edit basics</button>
+          <button class="dashboard-button dashboard-button-primary" name="action" value="finish">Finish setup · Keep paused</button>
+        </form>
+      {% endif %}
+    {% endif %}
+  </section>
+</div>
+<script defer src="{% static 'first-setup.js' %}"></script>
+{% endblock %}

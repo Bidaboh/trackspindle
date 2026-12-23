@@ -1,3 +1,7 @@
+{% if candidate.evidence.type_alias %}<p>Single or EP suffix confirmed by the MusicBrainz release group.</p>{% endif %}
+{% if candidate.evidence.recording_fallback %}<p>Suggested by recording fallback. Confirm the edition manually.</p>{% endif %}
+{% if candidate.evidence.track_count %}<p class="detail-help">{{ candidate.evidence.medium_format|default:"Unknown medium" }} · {{ candidate.evidence.track_count }} track{{ candidate.evidence.track_count|pluralize }} on this medium · {{ candidate.evidence.disc_count }} disc{{ candidate.evidence.disc_count|pluralize }}</p>{% endif %}
+{% if candidate.evidence.review_only_tracklist %}<p class="detail-help">Included by the full tracklist rule. Check this position manually.</p>{% endif %}
 <p class="mb-2"><strong>{{ candidate.origin }}</strong> · {{ candidate.agreements }} matching fields
 {% if candidate.score != None %} · Rank score {{ candidate.score|floatformat:1 }}{% endif %}
 · {% if candidate.delta != None %}Duration difference {{ candidate.delta|floatformat:0 }} ms{% else %}Duration comparison unavailable{% endif %}</p>

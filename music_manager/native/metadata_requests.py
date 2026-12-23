@@ -36,7 +36,7 @@ def subject(scope,pk=None):
 
 
 @transaction.atomic
-def create(scope,pk,mode,refresh_share,restart_failed,actor,config):
+def create(scope,pk,mode,refresh_share,restart_failed,actor,config, *, report_created=False):
     Control.objects.select_for_update().get(pk=1)
     if MaintenanceEvent.objects.filter(kind='restore',state__in=ACTIVE).exists():raise ValueError('Restore queued or running')
     if mode not in MODES:raise ValueError('Choose a metadata action')
@@ -47,7 +47,7 @@ def create(scope,pk,mode,refresh_share,restart_failed,actor,config):
     params={scope:row} if row else {}
     # An identical outstanding request is not queued twice.
     existing=active().filter(scope=scope,mode=mode,refresh_share=refresh_share,restart_failed=restart_failed,**params).order_by('created_at').first()
-    if existing:return existing
+    if existing:return (existing, False) if report_created else existing
     details={'roots':roots(config)}
     if scope=='artist':
         try:details['artist_mbid']=enrichment.unique_id('artist',row.pk)
@@ -55,7 +55,7 @@ def create(scope,pk,mode,refresh_share,restart_failed,actor,config):
     request=MetadataRequest.objects.create(scope=scope,mode=mode,refresh_share=bool(refresh_share and mode!='enrich'),
         restart_failed=bool(restart_failed and mode!='enrich'),actor=actor,details=details,**params)
     Event.objects.create(kind='metadata_request',message='Explicit metadata request queued',data={'request':str(request.pk),'scope':scope,'mode':mode,'actor':actor})
-    return request
+    return (request, True) if report_created else request
 
 
 def eligible_tracks(req,config):

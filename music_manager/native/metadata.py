@@ -187,8 +187,14 @@ def prepare(job,config,asset,track,source,role,candidates=(),album=None):
         if plan['report'].get('ancillary',{}).get('blocked'):
             # An unsupported container layout is neither a quality verdict
             # nor an ordinary removable chunk. Do not create a doomed stage.
-            note(job,role,'original_preserved',plan['report'],plan['signature'],
-                 error='Container metadata layout requires manual resolution; original bytes preserved')
+            layout=plan['report']['ancillary']
+            message='Container metadata layout requires manual resolution; original bytes preserved'
+            if 'delta_bytes' in layout:
+                message+=(f". {layout['container']} header implies {layout['declared_bytes']:,} bytes, "
+                          f"file contains {layout['actual_bytes']:,} bytes "
+                          f"({layout['delta_bytes']:+,} {'byte' if abs(layout['delta_bytes'])==1 else 'bytes'}). "
+                          f"{layout['blocked'][0]}.")
+            note(job,role,'original_preserved',plan['report'],plan['signature'],error=message)
             return asset,source
         already=output_metadata.matches(source,plan)
         del inv

@@ -1,21 +1,199 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page">
-<p class="detail-breadcrumb"><a href="{% url 'reviews' %}">Reviews</a></p>
-<h1>Related edition reviews</h1>
-{% if rows %}{% with album=rows.0.candidates.0.visible_text %}
-<p>{{ album.albumartist }} · {{ album.album }} · {{ album.date }} · {{ album.releasecountry }}</p>{% endwith %}{% endif %}
-<p><a href="https://musicbrainz.org/release/{{ release_id }}" target="_blank" rel="noopener">View this MusicBrainz release</a></p>
-<p>Choose one placement for each file you recognize. Leave uncertain files pending. Approval establishes identity only. Quality checks still apply.</p>
-{% if sweeping %}<p>Review source scan in progress.</p>{% endif %}
-<form method="post" action="{% url 'approve-review-group' release_id %}" x-data="{choices:{}}" @change="if ($event.target.type==='radio') choices[$event.target.name]=$event.target.value">{% csrf_token %}
-{% for row in rows %}<fieldset class="detail-panel">
-<legend class="h5"><a href="{% url 'review' row.review.pk %}">{{ row.review.job.location.relative_path }}</a></legend>
-<p>{{ row.review.reason }}</p>
-{% if not sweeping %}<audio controls preload="none" src="{% url 'review-audio' row.review.pk %}"></audio>{% endif %}
-<label class="d-block mb-3"><input type="radio" name="candidate_{{ row.review.pk }}" value="" checked> Leave pending</label>
-{% for candidate in row.candidates %}<div class="detail-candidate">
-<label><input type="radio" name="candidate_{{ row.review.pk }}" value="{{ candidate.pk }}"> <strong>Disc {{ candidate.evidence.disc }} · Track {{ candidate.evidence.position }}</strong> · {{ candidate.visible_text.artist }} — {{ candidate.visible_text.title }}</label>
-{% include 'native/candidate_evidence.html' with candidate=candidate only %}
-</div>{% endfor %}</fieldset>{% empty %}<p>No pending related cases.</p>{% endfor %}
-{% if user.is_staff and not sweeping and rows %}<p aria-live="polite" x-text="Object.values(choices).filter(Boolean).length+' selected on this page'"></p>
-<button type="reset" @click="choices={}">Clear selection</button> <button type="submit" :disabled="!Object.values(choices).some(Boolean)">Approve selected placements</button>{% endif %}</form>
-{% include 'native/pager.html' %}</div>{% endblock %}
+{% extends 'base.html' %}
+{% load static %}
+{% block page_title %}Group Approval · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'group-approval.css' %}?v=2">
+<script defer src="{% static 'group-approval.js' %}?v=3"></script>
+<div class="detail-page ga" id="release-desk">
+  <div class="section-head flex-wrap mb-3">
+    <h1 class="m-0">Group Approval</h1>
+    <a class="dashboard-button" data-way-native href="{{ inbox_url }}">{% if inbox and not way.expired %}Back to Reviews{% else %}Browse Reviews{% endif %}</a>
+  </div>
+  {% if added %}<p role="status" class="alert alert-success">Added release suggestions for {{ added }} file{{ added|pluralize }}. All remain pending. Review the proposed tracks before approval.</p>{% endif %}
+  {% if approved %}<p role="status" class="alert alert-success">{{ approved }} approved and queued for processing. {{ total }} pending for this release. Processing pause settings still apply.</p>{% endif %}
+  {% if blocked %}<p role="alert" class="alert alert-warning">{{ blocked }}</p>{% endif %}
+  {% if not user.is_staff %}<p>Read-only view. Staff can approve placements.</p>{% endif %}
+  <div class="ga-banner">
+    <div><small>RELEASE DESK</small>
+      <h2>{{ album.album|default:"MusicBrainz release" }}</h2>
+      {% if album %}<p>{{ album.albumartist|default:"Unknown artist" }} · {{ album.date|default:"Undated" }} · {{ album.releasecountry|default:"Unknown country" }}</p>{% endif %}
+      <small>{{ release_id }}</small>
+    </div>
+    <a target="_blank" rel="noopener" href="https://musicbrainz.org/release/{{ release_id }}">View on MusicBrainz ↗</a>
+  </div>
+  <p class="my-3">This list includes files with suggestions for this exact release across all folders. Choose a placement only for files you recognize. Other files stay pending. Approval establishes identity only. Quality and retention checks still apply.</p>
+  {% if source_folder and siblings %}
+    <p class="alert alert-info text-break"><a class="alert-link" href="#folder-reviews">Other pending reviews in this folder · {{ siblings|length }}{% if siblings.next_url or siblings.previous_url %} on this page{% endif %}</a>
+      <br>These files have no placement for this release yet. They are listed separately below.</p>
+  {% elif folder_unavailable %}
+    <p role="status">The original folder is unavailable. Reopen Related reviews from Review Audio.</p>
+  {% endif %}
+  <div class="ga-stats">
+    <div><strong>{{ total }}</strong>Pending{% if q or slot %} matching filters{% endif %} · sampled</div>
+    <div><strong>{{ multiple }}</strong>Multiple placements · page</div>
+    <div><strong>{{ warnings }}</strong>Check evidence · page</div>
+    <div><strong data-total>0</strong>Selected · page</div>
+  </div>
+  <form class="ga-search my-3" method="get">
+    {% if origin %}<input type="hidden" name="origin" value="{{ origin }}">{% endif %}
+    <input type="hidden" name="inbox" value="{{ inbox }}">
+    <label>Search this release<input class="form-control" type="search" name="q" value="{{ q }}" maxlength="300" placeholder="Filename or folder"></label>
+    <label>Rows per page<select class="form-select" name="size">{% for n in sizes %}<option{% if size == n %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+    <button class="dashboard-button dashboard-button-primary">Apply filters</button>
+    <a class="dashboard-button" href="{{ directory_url }}">Clear filters</a>
+  </form>
+  {% if roster %}
+    <details class="detail-panel ga-map mb-2" data-coverage>
+      <summary>Release coverage · <span data-coverage-count>{{ roster|length }} positions</span></summary>
+      <p>Coverage compares your choices on this page with the cached MusicBrainz tracklist. This does not measure retained tracks or album completion.</p>
+      <div class="dashboard-actions flex-wrap">{% for slot_key in roster %}<span class="badge text-bg-secondary" data-expected="{{ slot_key }}">{{ slot_key }}</span>{% endfor %}</div>
+      <noscript>Preview approval to see unassigned positions.</noscript>
+    </details>
+  {% else %}<p class="detail-help">A complete cached tracklist is unavailable. Coverage and strong selection require a fresh release lookup. Individual evidence remains available.</p>
+    {% if user.is_staff and not blocked %}
+      <form method="post" action="{{ action_url }}">{% csrf_token %}
+        <button name="load_roster" value="1" class="dashboard-button">Load release tracklist</button>
+        <small class="detail-help">Contacts MusicBrainz if needed and resets unsaved choices.</small>
+      </form>
+    {% endif %}
+  {% endif %}
+  {% if discs or slot %}
+    <details class="detail-panel ga-map"{% if slot %} open{% endif %}>
+      <summary>Position map · suggested tracks across pages</summary>
+      <p class="detail-help">Counts show distinct pending files within the filename or folder search. Choose a position to find its files across pages. A file may appear more than once across the map. This view cannot establish missing tracks or album completion.</p>
+      {% for disc, tracks in discs.items %}
+        <h3 class="h6">Disc {{ disc }}</h3>
+        <div class="dashboard-actions flex-wrap mb-2">
+        {% for item in tracks %}
+          <a class="dashboard-button" href="{{ item.url }}" data-position="{{ item.slot }}" aria-label="Disc {{ disc }}, track {{ item.track }}, {{ item.count }} file{{ item.count|pluralize }}"{% if item.active %} aria-current="true"{% endif %}>Track {{ item.track }} · {{ item.count }} file{{ item.count|pluralize }}</a>
+        {% endfor %}
+        </div>
+      {% empty %}<p>No numbered suggestions match this search.</p>{% endfor %}
+    </details>
+  {% endif %}
+  <div id="directory">
+    {% if slot %}<p role="status">Showing files suggested for disc–track {{ slot }}. All their alternatives remain available. <a href="{{ clear_slot }}">Show all positions</a></p>{% endif %}
+  </div>
+  {% if rows %}
+    <div class="ga-search my-3" data-tools hidden>
+      <label>Filter this page<select class="form-select" id="ga-filter">
+        <option value="all">All files</option><option value="strong">Strong matches</option><option value="single">One placement</option>
+        <option value="multiple">Multiple placements</option><option value="warning">Conflicting evidence</option>
+        <option value="shared">Overlapping suggestions</option>{% if token %}<option value="selected">Selected files</option>{% endif %}
+      </select></label>
+      <button class="dashboard-button" type="button" data-show>Show all files on page</button>
+      <span role="status" data-visible></span>
+    </div>
+  {% endif %}
+  <form method="post" action="{{ action_url }}" data-cf-page id="ga-choices" autocomplete="off">
+    {% csrf_token %}<input type="hidden" name="page_token" value="{{ token }}">
+    {% if token %}
+      <div class="ga-bar">
+        <div role="status"><strong data-count>Choose up to 25 files on this page</strong><div data-warnings class="text-warning-emphasis"></div></div>
+        <div class="dashboard-actions flex-wrap">
+          <button class="dashboard-button" type="button" data-suggested-all hidden>Select all suggested tracks</button>
+          {% if strong_count %}<button class="dashboard-button" type="button" data-strong-all hidden>Select all strong matches ({{ strong_count }})</button>{% elif roster %}<small>No strong matches on this page. Choose tracks individually.</small>{% endif %}
+          <button class="dashboard-button" type="reset">Clear choices</button>
+          <button class="dashboard-button dashboard-button-primary" type="submit">Preview approval</button>
+        </div>
+      </div>
+      <p class="detail-help" data-choice-note role="status"></p>
+      <small class="detail-help">Strong matches require an unambiguous suggestion, matching title, artist, disc and track, duration within two seconds and no conflicting evidence. Select all suggested tracks fills visible, unassigned files, including suggestions with warnings or shared positions. Strong selection skips shared choices. Both preserve existing assignments. Choices stay on this page. Preview before changing the search, position or page. The page expires after 30 minutes.</small>
+    {% endif %}
+    {% for row in rows %}
+      <details class="ga-file" data-file data-tags="{% if row.strong %}strong {% endif %}{% if row.multiple %}multiple{% elif row.options %}single{% endif %}{% if row.warning %} warning{% endif %}{% if row.shared %} shared{% endif %}">
+        <summary>
+          <span><strong>{{ row.filename }}</strong><small>{{ row.folder|default:"Top level" }}</small></span>
+          <span>{% if row.suggestion %}<strong class="{% if row.strong %}text-success-emphasis{% endif %}">{% if row.strong %}Strong match{% else %}Suggested{% endif %} · {{ row.suggestion.coord }} · {{ row.suggestion.visible_text.title }}</strong><br>{% endif %}{{ row.placement_count }} placement{{ row.placement_count|pluralize }}{% if row.placement_count != row.options|length %} · {{ row.options|length }} records{% endif %}{% if row.warning %} · <b class="text-warning-emphasis">Check evidence</b>{% if row.concerns %}<small>{{ row.concerns|join:", " }}</small>{% endif %}{% endif %}{% if row.shared %} · Overlapping suggestions{% endif %}{% if row.block %} · {{ row.block }}{% endif %}</span>
+          <strong data-choice>Pending</strong>
+        </summary>
+        <div class="ga-body">
+          <p>{{ row.reason }}</p>
+          {% if user.is_staff and not blocked and not row.block %}<p class="detail-help">Missing a track option? <a target="_blank" rel="noopener" href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}&amp;suggest_release={{ release_id }}#rd-release">Search the full release for this file ↗</a></p>{% endif %}
+          {% if row.suggestion %}<p>Best-supported placement · {{ row.suggestion.coord }} · {{ row.suggestion.visible_text.artist }} — {{ row.suggestion.visible_text.title }}{% if row.suggestion.delta != None %} · Duration difference {{ row.suggestion.delta|floatformat:0 }} ms{% endif %}{% if row.suggestion.acoustic_score != None %} · AcoustID {{ row.suggestion.acoustic_score|floatformat:3 }}{% endif %}</p>{% endif %}
+          <p>Source tags · {{ row.source.artist|default:"Unknown artist" }} — {{ row.source.title|default:"Untitled" }} · Disc {{ row.source.discnumber|default:"—" }} · Track {{ row.source.tracknumber|default:"—" }}
+            {% if row.technical.format_family %} · {{ row.technical.format_family|upper }}{% endif %}{% if row.technical.duration %} · {{ row.technical.duration|floatformat:1 }} s{% endif %}</p>
+          {% if row.block %}<p class="alert alert-warning">{{ row.block }}</p>{% endif %}
+          <div class="dashboard-actions flex-wrap mb-2">
+            {% if not blocked and not row.block %}<audio controls preload="none" aria-label="Listen to {{ row.filename }}" src="{% url 'review-audio' row.pk %}"></audio>{% endif %}
+            <a class="dashboard-button" href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}" target="_blank" rel="noopener">Review Audio ↗</a>
+          </div>
+          {% if token and row.tracks %}
+            <label class="d-block mb-2" data-assign hidden>Assign a track for {{ row.filename }}
+              <select class="form-select" data-track>
+                <option value="">Leave pending</option>
+                {% for c in row.tracks %}<option value="{{ c.pk }}">{{ c.coord }} · {{ c.visible_text.title }} · {{ c.visible_text.artist }}{% if c.warning %} · Check evidence{% endif %}{% if row.placement_count != row.options|length %} · #{{ c.pk }}{% endif %}</option>{% endfor %}
+              </select>
+            </label>
+          {% endif %}
+          <fieldset>
+            <legend class="visually-hidden">Placement for {{ row.filename }}</legend>
+            {% if token and not row.block %}<label class="ga-option"><input type="radio" name="candidate_{{ row.pk }}" value="" checked> Leave pending</label>{% endif %}
+            {% for candidate in row.options %}
+              <div class="ga-option" data-coord="{{ candidate.coord }}">
+                <label>
+                  {% if token and candidate.allowed %}<input type="radio" name="candidate_{{ row.pk }}" value="{{ candidate.pk }}" data-slot="{{ candidate.coord }}"{% if candidate == row.suggestion %} data-suggested{% if row.strong %} data-strong{% endif %}{% endif %}{% if candidate.roster_conflict %} data-unlisted{% endif %} data-conflict="{{ candidate.warning|yesno:'1,0' }}">{% endif %}
+                  <strong>Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</strong>
+                  · {{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}
+                </label>
+                {% if not candidate.allowed and not row.block %}<p>Incomplete or local placement. Inspect individually in Review Audio.</p>{% endif %}
+                {% if row.placement_count != row.options|length %}<small>Evidence record #{{ candidate.pk }}</small>{% endif %}
+                {% if candidate.shared %}<p class="text-warning-emphasis">Another file also has this option. Check your selected positions for duplicates.</p>{% endif %}
+                {% if candidate.acoustic_conflict %}<p class="text-warning-emphasis">AcoustID also points to a different recording. Check the audio.</p>{% endif %}
+        {% if candidate.roster_conflict %}<p class="text-warning-emphasis">This recording or release track differs from the current cached tracklist. Check the release before approving.</p>{% endif %}
+        {% include 'native/candidate_evidence.html' with candidate=candidate only %}
+                {% if candidate.evidence.filename_conflicts %}<p class="text-warning-emphasis">Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
+                {% for label,values,proposed,status in candidate.comparison %}{% if status == 'Different' %}<p><strong>{{ label }}</strong> · {{ values|join:" / " }} → {{ proposed }}</p>{% endif %}{% endfor %}
+                <a href="{% url 'review' row.pk %}?pick={{ candidate.pk }}&amp;inspect={{ candidate.pk }}&amp;inbox={{ inbox|urlencode }}#placements" target="_blank" rel="noopener">Compare this placement ↗</a>
+              </div>
+            {% empty %}<p>Suggestions changed. Refresh the page.</p>{% endfor %}
+          </fieldset>
+        </div>
+      </details>
+    {% empty %}
+      <p class="detail-panel">{% if q or slot %}No files match these filters. <a href="{{ directory_url }}">Clear search</a>{% elif page.number > 1 %}This page has changed. <a href="{{ directory_url }}">Return to page 1</a>{% else %}No pending reviews for this release. <a href="{{ inbox_url }}">Return to Reviews</a>{% endif %}</p>
+    {% endfor %}
+  </form>
+  {% include 'native/library_pager.html' %}
+  {% if source_folder %}
+    <section class="detail-panel mt-3" id="folder-reviews" tabindex="-1">
+      <h2>Other pending reviews in this folder</h2>
+      <p class="text-break">{{ source_folder }}</p>
+      <p>These files have no suggestion for this exact release. Folder location alone cannot establish a match. Release filters and position counts apply only to the list above.</p>
+      {% if folder_token %}
+        <form id="ga-folder" action="{{ action_url }}" method="post" data-cf-page autocomplete="off">
+          {% csrf_token %}<input type="hidden" name="folder_token" value="{{ folder_token }}">
+          <p>Adding files saves possible placements only. Preview before confirming. Finish any unsaved track choices above first.</p>
+          <div class="dashboard-actions flex-wrap mb-2">
+            <label hidden data-folder-page><input type="checkbox" data-folder-all> Select eligible files on this page</label>
+            <button class="dashboard-button" name="mode" value="selected" data-folder-selected>Add selected to Group Approval</button>
+            <button class="dashboard-button" name="mode" value="all">Add all eligible files in this folder</button>
+          </div>
+          <small class="detail-help">Only pending identification reviews with saved analysis can be added. Add all includes eligible files on other pages.</small>
+        </form>
+      {% endif %}
+      <ul class="list-unstyled">
+        {% for case in siblings %}
+          <li class="section-head flex-wrap border-top py-2">
+            <div class="text-break">{% if folder_token and case.addable %}<input form="ga-folder" type="checkbox" name="files" value="{{ case.pk }}" aria-label="Select {{ case.filename }}">{% endif %} {{ case.filename }}
+              <small class="d-block text-body-secondary">{% if case.job__step == 'quality_review' %}Quality review{% elif case.job__step == 'identity_review' %}Identification{% else %}Other review{% endif %}</small>
+            </div>
+            <div class="dashboard-actions flex-wrap">
+              {% if folder_token and case.addable %}<button form="ga-folder" name="mode" value="{{ case.pk }}" class="dashboard-button dashboard-button-small">Add file<span class="visually-hidden"> {{ case.filename }}</span></button>{% endif %}
+              {% if user.is_staff and case.job__step == 'identity_review' %}
+                <a class="dashboard-button dashboard-button-small" target="_blank" rel="noopener" href="{% url 'review' case.pk %}?inbox={{ inbox|urlencode }}&amp;suggest_release={{ release_id }}#rd-release">Search this release ↗<span class="visually-hidden"> for {{ case.filename }}</span></a>
+              {% endif %}
+              <a class="dashboard-button dashboard-button-small" target="_blank" rel="noopener" href="{% url 'review' case.pk %}?inbox={{ inbox|urlencode }}">Review Audio ↗<span class="visually-hidden"> for {{ case.filename }}</span></a>
+            </div>
+          </li>
+        {% empty %}<li>No other pending files without a release suggestion on this page.</li>{% endfor %}
+      </ul>
+      <nav class="dashboard-actions flex-wrap" aria-label="Other folder reviews">
+        {% if siblings.previous_url %}<a class="dashboard-button" href="{{ siblings.previous_url }}#folder-reviews">Previous files</a>{% endif %}
+        {% if siblings.next_url %}<a class="dashboard-button" href="{{ siblings.next_url }}#folder-reviews">More files</a>{% endif %}
+        <a class="dashboard-button" href="{{ directory_url }}{% if '?' in directory_url %}&amp;{% else %}?{% endif %}recount=1">Refresh release and folder</a>
+      </nav>
+    </section>
+  {% endif %}
+</div>
+{% endblock %}

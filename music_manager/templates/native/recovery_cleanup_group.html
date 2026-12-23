@@ -1,22 +1,31 @@
 {% load music_privacy %}
 <section class="detail-panel"><h2>{{ heading }}</h2><p>{{ explanation }}</p>
 {% if rows %}
-<form method="post" action="{% url 'system-bulk-cleanup' %}" x-data="{chosen:[]}">{% csrf_token %}
+<form method="post" action="{% url 'system-bulk-cleanup' %}" id="system-selection" data-limit="{{ limit }}">{% csrf_token %}
 <input type="hidden" name="kind" value="{{ kind }}">
-<div class="review-bulk"><label><input type="checkbox" :checked="chosen.length>0 && chosen.length===$el.form.querySelectorAll('[name=item]').length" x-effect="$el.indeterminate=chosen.length>0 && chosen.length<$el.form.querySelectorAll('[name=item]').length" @change="chosen=$event.target.checked ? Array.from($el.form.querySelectorAll('[name=item]'), item=>item.value) : []"> Select page</label>
-<span aria-live="polite" x-text="chosen.length+' selected'"></span>
-<button class="btn btn-outline-danger" :disabled="!chosen.length">Review selected cleanup…</button></div>
+{% if not blocked %}
+<div class="review-bulk" data-at-bar>
+<label hidden id="system-master-label"><input type="checkbox" id="system-master"> Select eligible on page (up to {{ limit }})</label>
+<span aria-live="polite" id="system-count"></span>
+<div class="dashboard-actions" id="system-actions">
+<button type="submit" class="dashboard-button dashboard-button-danger" id="system-review">Review selected cleanup…</button>
+<button type="button" hidden id="system-clear" class="dashboard-button">Clear selection</button>
+</div></div>
+{% endif %}
 <div class="table-responsive"><table class="table"><thead><tr><th>Select</th><th>Recorded file or directory</th><th>State / details</th></tr></thead>
-<tbody>{% for entry in rows %}<tr><td>
-{% if kind != 'metadata' or entry.details.source_asset and entry.state == 'abandoned' or entry.details.source_asset and entry.state == 'recorded' and entry.details.sha256 %}
-<input class="review-choice" type="checkbox" name="item" value="{{ entry.pk }}" x-model="chosen" aria-label="Select recovery item {{ entry.pk }}">
-{% else %}—{% endif %}</td><td class="text-break">
+<tbody>{% for entry in rows %}<tr data-at-row data-way-row="cleanup-{{ kind }}-{{ entry.pk }}"><td>
+{% if blocked %}<span class="at-reason">Blocked</span>{% elif kind != 'metadata' or entry.details.source_asset and entry.state == 'abandoned' or entry.details.source_asset and entry.state == 'recorded' and entry.details.sha256 %}
+<label class="rm-check"><input class="review-choice" type="checkbox" name="item" value="{{ entry.pk }}" aria-label="Select recovery item {{ entry.pk }}"></label>
+{% else %}<span class="at-reason">Inspect only · incomplete evidence</span>{% endif %}</td><td class="text-break" data-at-name>
 {% if kind == 'hold' %}{{ entry.relative_path }}
-{% elif kind == 'archive' %}{% if entry.details.archived %}{{ entry.details.archived }}{% else %}{{ entry.details.archive }}{% endif %}<div class="detail-help">Installed destination: {{ entry.destination }}</div>
+{% elif kind == 'archive' %}{% if entry.details.archived %}{{ entry.details.archived }}{% else %}{{ entry.details.archive }}{% endif %}
 {% elif kind == 'stage' %}{{ entry.details.stage }}
-{% else %}{{ entry.details.workspace|default:entry.details.root }}/{{ entry.details.relative }}{% endif %}
+{% else %}{% firstof entry.details.workspace entry.details.root %}/{{ entry.details.relative }}{% endif %}
 </td><td>{% if kind == 'hold' %}Resolved{% elif kind == 'archive' %}Previous version · {{ entry.created_at }}{% else %}{{ entry.state }}{% endif %}
-{% if kind == 'metadata' %}<div>{{ entry.details.error|safe_diagnostic }}</div>{% if entry.details.job %}<a href="{% url 'job' entry.details.job %}">Processing job</a>{% endif %}{% endif %}</td></tr>{% endfor %}</tbody></table></div></form>
+<details><summary>Details</summary><div class="text-break">Record {{ entry.pk }}</div>
+{% if kind == 'archive' %}<div class="text-break">Installed destination · {{ entry.destination }}</div>{% endif %}
+<p>{{ explanation }}</p>
+{% if kind == 'metadata' %}<div>{{ entry.details.error|safe_diagnostic }}</div>{% if entry.details.job %}<a href="{% url 'job' entry.details.job %}">Processing job</a>{% endif %}{% endif %}</details></td></tr>{% endfor %}</tbody></table></div></form>
 {% else %}<p>No items listed.</p>{% endif %}
-{% include 'native/pager.html' with page=rows %}
+
 </section>

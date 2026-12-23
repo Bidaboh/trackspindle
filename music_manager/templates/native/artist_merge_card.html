@@ -1,0 +1,9 @@
+<div class="artist-merge-card">
+<h3>{{ role_label }}</h3>
+<h4>{{ artist.name|default:"Unnamed artist" }}</h4><code>{{ artist.pk }}</code>
+{% include 'native/artist_alias_preview.html' %}
+<div class="artist-labels">{% include 'native/artist_summary.html' %}{% include 'native/artist_association.html' %}</div>
+{% if artist.mapping_preview %}<dl class="artist-kv">{% for mapping in artist.mapping_preview %}<dt>{{ mapping.display_provider }}</dt><dd><code>{{ mapping.display_value }}</code></dd>{% endfor %}</dl>{% endif %}
+{% if artist.more_mappings %}<p class="detail-help">More mappings are available in identity details.</p>{% endif %}
+<a href="{{ evidence_url }}" class="dashboard-button dashboard-button-small" target="_blank" rel="noopener">Review identity &amp; aliases (new tab)</a>
+</div>

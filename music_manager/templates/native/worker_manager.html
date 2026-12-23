@@ -1,0 +1,87 @@
+{% extends 'base.html' %}{% load static %}{% block page_title %}Worker Manager · {% endblock %}
+{% block content %}
+<script defer src="{% static 'worker-countdown.js' %}?v=wm6"></script>
+<div class="detail-page worker-manager">
+  <div class="dashboard-heading">
+    <div><h1 class="page-heading">Worker Manager</h1><p class="detail-help page-purpose">Monitor worker capacity and see which jobs are running.</p></div>
+    <div class="dashboard-actions">
+      <a class="dashboard-button dashboard-button-small" href="{% url 'dashboard' %}">Dashboard</a>
+      <a class="dashboard-button dashboard-button-small" href="{% url 'queue' %}">Open Queue</a>
+      <a class="dashboard-button dashboard-button-small" href="{% url 'settings' %}#processing">Worker settings</a>
+      <a class="dashboard-button dashboard-button-small" href="{% url 'settings' %}#appearance-worker">Animation settings</a>
+    </div>
+  </div>
+  {% if notice %}<p role="status" class="alert {% if notice.ok %}alert-success{% else %}alert-warning{% endif %}">{{ notice.message }}</p>{% endif %}
+  <div data-sf-connection></div>
+  <p data-live-status role="status" class="detail-help">Live updates connecting…</p>
+  <div data-live="worker-manager" data-live-fixed class="manager-layout">
+    {% include 'native/worker_manager_metrics.html' %}
+    <div class="manager-controls">
+      <section class="detail-panel manager-panel">
+        <h2>Concurrency</h2>
+        {% if user.is_staff %}
+          <form method="post" action="{% url 'worker-concurrency' %}">
+            {% csrf_token %}
+            <label class="form-label" for="manager-count">Worker count / maximum</label>
+            <input class="form-control manager-count-input" id="manager-count" name="NUMBER_OF_WORKERS" type="number" min="0" step="1" required value="{{ max_workers|stringformat:'d' }}">
+            <p class="detail-help">Manual: fixed count. Adaptive: upper limit. Zero stops new worker slots; claimed jobs finish normally.</p>
+            <fieldset>
+              <legend class="form-label">Operating mode</legend>
+              <label class="manager-mode">
+                <input type="radio" name="ADAPTIVE_WORKERS" value="false" {% if not adaptive %}checked{% endif %}>
+                <span><strong>Manual</strong><small>Use the configured worker count.</small></span>
+              </label>
+              <label class="manager-mode">
+                <input type="radio" name="ADAPTIVE_WORKERS" value="true" {% if adaptive %}checked{% endif %}>
+                <span><strong>Adaptive</strong><small>Adjust to ready jobs and available resources within the maximum.</small></span>
+              </label>
+            </fieldset>
+            <label class="form-label mt-2" for="manager-speed">Adaptive scaling speed</label>
+            <select class="form-select" id="manager-speed" name="ADAPTIVE_WORKER_PROFILE" aria-describedby="manager-speed-help">
+              {% for key,label in profiles %}<option value="{{ key }}"{% if key == profile %} selected{% endif %}>{{ label }}</option>{% endfor %}
+            </select>
+            <p id="manager-speed-help" class="detail-help">Conservative adds one slot per 10 seconds. Balanced adds up to four and Aggressive up to eight per five seconds. Manual mode ignores this choice.</p>
+            <div class="dashboard-actions mt-3">
+              <button class="dashboard-button dashboard-button-primary" name="action" value="save">Save concurrency</button>
+            </div>
+            <details>
+              <summary>Clear saved overrides</summary>
+              <p class="detail-help mt-2">Saving sets count, mode and scaling speed. Clear any override to use its environment value or default.</p>
+              <div class="dashboard-actions">
+                <button class="dashboard-button dashboard-button-small" formnovalidate name="action" value="clear_count">Clear count override</button>
+                <button class="dashboard-button dashboard-button-small" formnovalidate name="action" value="clear_mode">Clear mode override</button>
+                <button class="dashboard-button dashboard-button-small" formnovalidate name="action" value="clear_profile">Clear speed override</button>
+              </div>
+            </details>
+          </form>
+          <p class="detail-help">Inputs keep your edits during live updates. Reload the page to discard a draft and load the current saved settings. Changes never resume paused processing.</p>
+        {% else %}
+          <p>Concurrency is managed by an administrator. Current effective values are displayed above.</p>
+        {% endif %}
+        <a class="dashboard-button dashboard-button-small" href="{% url 'settings' %}#setting-MAX_CONCURRENT_CONVERSIONS">Conversion and resource settings</a>
+      </section>
+      <section class="detail-panel manager-panel">
+        <h2>Allowed job types</h2>
+        <p class="detail-help">Allow new claims by type. Unchecking a type does not stop discovery or an active job.</p>
+        {% include 'native/worker_manager_admission.html' %}
+        {% if user.is_staff %}<form method="post" action="{% url 'worker-types' %}">{% csrf_token %}{% endif %}
+          <div class="manager-kind-list">
+            {% for row in estimate.rows %}
+              <div class="manager-kind-row">
+                {% if user.is_staff %}
+                  <label class="manager-kind-name"><input type="checkbox" name="allowed" value="{{ row.kind }}" {% if not row.paused %}checked{% endif %}> {{ row.name }}</label>
+                {% else %}<strong class="manager-kind-name">{{ row.name }}</strong>{% endif %}
+                {% include 'native/worker_manager_kind.html' %}
+              </div>
+            {% endfor %}
+          </div>
+          {% if user.is_staff %}<button class="dashboard-button dashboard-button-primary mt-3">Save allowed types</button></form>{% endif %}
+        <p class="detail-help">Counts come from the queue sample; admission badges show the effective saved policy, not unsaved checkbox changes. Pausing initial library adoption may hold other job types until adoption completes.</p>
+      </section>
+    </div>
+    {% include 'native/worker_manager_resources.html' %}
+    {% include 'native/worker_manager_roster.html' %}
+    {% include 'native/job_timings.html' %}
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,12 @@
+<div data-live-key="pager" class="queue-pager">
+  <div><strong>Page {{ page.number }}{% if sample.pages != None %}{% if page.number > sample.pages %} · sampled total {{ sample.pages }} changed{% else %} of {{ sample.pages }}{% endif %}{% endif %}</strong>
+    <p class="detail-help mb-0">{{ page|length }} results on this page{% if sample.history != None %} · {{ sample.history }} matching results{% endif %}</p>
+    <p class="detail-help mb-0">{% if sample.sampled_at %}Count sampled {{ sample.sampled_at|date:'M j, H:i:s T' }}{% if sample.stale %} · may be stale{% endif %}{% else %}Count available on refresh{% endif %}. <a href="{{ recount_url }}">Refresh count</a></p>
+  </div>
+  <div role="navigation" class="dashboard-actions queue-page-links" aria-label="Results pagination">
+    {% if page.previous_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.previous_url }}">Previous Page</a>{% else %}<button class="dashboard-button dashboard-button-small" type="button" disabled>Previous Page</button>{% endif %}
+    {% if page.number > 3 or page.number > 1 and not page.previous_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.first_url }}" aria-label="Page 1">1</a><span aria-hidden="true">…</span>{% endif %}
+    {% for item in nearby %}{% if item.url %}<a class="dashboard-button dashboard-button-small" href="{{ item.url }}" aria-label="Page {{ item.number }}">{{ item.number }}</a>{% else %}<span class="dashboard-button dashboard-button-small dashboard-button-primary" aria-current="page">{{ item.number }}</span>{% endif %}{% endfor %}
+    {% if page.next_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.next_url }}">Next Page</a>{% else %}<button class="dashboard-button dashboard-button-small" type="button" disabled>Next Page</button>{% endif %}
+  </div>
+</div>

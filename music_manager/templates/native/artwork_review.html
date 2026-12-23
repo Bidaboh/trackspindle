@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block content %}
 <div class="album-detail">
-  <p><a href="{% url 'album' edition.pk %}#album-artwork">Back to {{ edition.title }}</a></p>
+  <p><a data-way-native data-way-detail href="{% url 'album' edition.pk %}?tab=artwork#album-artwork">Back to {{ edition.title }}</a></p>
   <h1>Review artwork</h1>
   <p>{{ edition.album_artist_credit }} · {{ edition.title }} · {{ edition.date }} {{ edition.country }}</p>
   {% if error %}<p role="alert" class="alert alert-warning">{{ error }}</p>{% endif %}

@@ -1,0 +1,32 @@
+<section class="detail-panel" id="db-import">
+  <h2>Import a trusted backup</h2>
+  <p>Import stores a private copy. It leaves the current database unchanged. Use a matching TrackSpindle archive and manifest signed with this installation’s key.</p>
+  <p class="detail-help">Supported native schemas start at 0007 and end at {{ current_schema }}. The signature, size and full archive hash must match. Existing files are never overwritten.</p>
+  <div class="db-pair">
+    <div>
+      <h3>Browser upload</h3>
+      <p>Allow space for the temporary upload and stored copy, plus the reserve. Use the server inbox if the request size is unknown.</p>
+      <form method="post" enctype="multipart/form-data" action="{% url 'backup-import' %}" id="db-upload">{% csrf_token %}
+        <label>Archive (.dump)<input type="file" name="archive" class="form-control" required></label>
+        <label>Signed manifest (.json)<input type="file" name="manifest" class="form-control" required></label>
+        <button class="dashboard-button dashboard-button-primary" data-exclusive {% if active %}disabled{% endif %}>Import pair</button>
+      </form>
+      <div id="db-transfer" hidden>
+        <progress class="w-100" aria-label="Browser request sent"></progress>
+        <p role="status"></p>
+      </div>
+    </div>
+    <div>
+      <h3>Server inbox</h3>
+      <p>For large archives, put both files in <code>incoming/</code> inside the private backup directory. Import leaves those files in place.</p>
+      <details class="mb-3"><summary>Names and permissions</summary>
+        <p>Use the same 32-character backup ID for <code>&lt;id&gt;.dump</code> and <code>&lt;id&gt;.json</code>. The inbox must be private (0700) and each file private (0600).</p>
+      </details>
+      <form method="post" action="{% url 'backup-import-local' %}">{% csrf_token %}
+        <label>Backup ID<input class="form-control" name="identifier" required pattern="[0-9a-f]{32}" maxlength="32" title="32 lowercase hexadecimal characters" autocomplete="off"></label>
+        <button class="dashboard-button" data-exclusive {% if active %}disabled{% endif %}>Queue server import</button>
+      </form>
+    </div>
+  </div>
+  <p class="detail-help mt-3">One database operation runs at a time. Keep both files until completion. If interrupted, check <a href="?tab=history">History</a> and rescan before repeating a transfer.</p>
+</section>

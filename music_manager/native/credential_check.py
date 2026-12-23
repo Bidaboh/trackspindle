@@ -34,7 +34,7 @@ def accepted(provider, data):
 def check(provider, value, user_key):
     host, path, interval = TARGETS[provider]
     timeout = min(6, effective()['PROVIDER_REQUEST_TIMEOUT_SECONDS'])
-    headers = {'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)',
+    headers = {'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/music-manager)',
                'Cache-Control': 'no-store'}
     body = None
     if provider == 'discogs':
@@ -51,7 +51,7 @@ def check(provider, value, user_key):
     try:
         delay = providers.reserve(provider, interval)
         if delay:
-            raise ValidationError(f'Check delayed. Try again in {math.ceil(delay)} seconds.')
+            raise ValidationError(f'Check delayed. Try again in {math.ceil(delay)} seconds.', code='delay')
         connections.close_all()
         client.request('POST' if body else 'GET', path, body=body, headers=headers)
         with client.getresponse() as response:
@@ -59,10 +59,10 @@ def check(provider, value, user_key):
             if code != 200:
                 providers.http_status(provider, code, response.getheader('Retry-After'))
                 if code in (401, 403):
-                    raise ValidationError('Authorization denied. Check the credential and account permissions.')
+                    raise ValidationError('Authorization denied. Check the credential and account permissions.', code='denied')
                 if code == 400 and provider == 'acoustid':
-                    raise ValidationError('AcoustID rejected the request. Check the application and user keys.')
-                raise ValidationError(f'Could not confirm authorization (HTTP {code}). Try again later.')
+                    raise ValidationError('AcoustID rejected the request. Check the application and user keys.', code='request')
+                raise ValidationError(f'Could not confirm authorization (HTTP {code}). Try again later.', code='unconfirmed')
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise ValueError
@@ -70,13 +70,13 @@ def check(provider, value, user_key):
             if not accepted(provider, data):
                 raise ValueError
     except providers.ProviderWait:
-        raise ValidationError('The provider requested a delay. See System for the next request time.') from None
+        raise ValidationError('The provider requested a delay. See System for the next request time.', code='delay') from None
     except (ValueError, RecursionError, OverflowError):
         providers.observe(provider, 'authorization unconfirmed')
-        raise ValidationError('The response did not confirm access. Check your key and try again.') from None
+        raise ValidationError('The response did not confirm access. Check your key and try again.', code='unconfirmed') from None
     except (HTTPException, OSError):
         providers.observe(provider, 'unavailable')
-        raise ValidationError('Could not reach the provider securely. Try again later.') from None
+        raise ValidationError('Could not reach the provider securely. Try again later.', code='unconfirmed') from None
     finally:
         client.close()
     providers.observe(provider, 'ok', code=200)

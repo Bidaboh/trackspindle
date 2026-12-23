@@ -1,0 +1,23 @@
+{% load music_privacy %}<section class="detail-panel" data-live-key="metadata-overview">
+  <div class="album-section-head"><h2>Request progress</h2>{% include 'native/status_badge.html' with state=record.state only %}</div>
+  {% include 'native/metadata_progress.html' with record=record only %}
+  <div class="detail-metrics metadata-metrics">
+    {% for value,label,count,url in track_metric_links %}<a class="detail-stat metadata-metric-{{ value }}" href="{{ url }}" aria-label="Show {{ label|lower }} tracks: {{ count }}"><span>{{ label }}</span><strong>{{ count }}</strong></a>{% endfor %}
+  </div>
+  {% if record.other_outcomes %}<div class="metadata-secondary-outcomes"><strong>Other recorded outcomes</strong><ul>{% for kind,label,count in record.other_outcomes %}<li>{{ kind }}: {{ count }} {{ label|lower }}</li>{% endfor %}</ul></div>{% endif %}
+  {% if record.details.dispatch_warning and record.details.dispatch_warning != record.details.error %}{% include 'native/status_notice.html' with level="warning" title="Dispatch needs attention" body=record.details.dispatch_warning|safe_diagnostic watch="dispatch" only %}{% endif %}
+  {% if record.is_active and record.mode != 'enrich' and not writes %}{% include 'native/status_notice.html' with level="warning" title="Waiting for media writes" body="This request requires write access for eligible managed files." watch="writes" only %}{% endif %}
+  {% if record.is_active and paused %}{% include 'native/status_notice.html' with level="info" title="Processing paused" body="Dispatch can prepare or queue work. Workers cannot claim new jobs." watch="paused" only %}{% endif %}
+  {% if record.state == 'failed' or record.details.error %}
+    {% include 'native/status_notice.html' with level="error" title="Request error" body=record.details.error|safe_diagnostic detail="Completed changes may remain. Check outcomes and current child jobs before requesting another update." href=jobs_url link="Inspect child jobs" watch="request-error" only %}
+  {% elif record.state == 'partial' or record.issue_tracks %}
+    {% include 'native/status_notice.html' with level="warning" title="Some tracks need attention" body="Completed changes may remain. Use the counts above to inspect partial, failed or skipped tracks and compare their current jobs." href=jobs_url link="Inspect child jobs" watch="request-issues" only %}
+  {% endif %}
+  {% if record.state == 'stopped' %}{% include 'native/status_notice.html' with level="info" title="Dispatch stopped" body="Submitted child jobs may still finish. Completed changes remain in place." watch="stopped" only %}{% endif %}
+  {% if record.is_active %}<div class="detail-action-bar">{% include 'native/metadata_stop.html' with record=record back=back only %}<span class="detail-help">Stops new dispatch only. Already queued or running child jobs remain in Queue; no rollback.</span></div>{% endif %}
+  <details data-live-disclosure="request-config"><summary>Request options and timing</summary>
+    <dl class="metadata-config"><dt>Created</dt><dd>{{ record.created_at }}</dd><dt>Last request update</dt><dd>{{ record.updated_at }}</dd>{% if record.finished_at %}<dt>Finished</dt><dd>{{ record.finished_at }}</dd>{% endif %}
+    <dt>Existing share refresh</dt><dd>{{ record.refresh_share|yesno:"Requested,Not requested" }}</dd><dt>Restart failed groups</dt><dd>{{ record.restart_failed|yesno:"Requested,Not requested" }}</dd></dl>
+    <p class="detail-help mb-0">Track selection is not a fixed snapshot. Current effective output settings are used as child jobs execute.</p>
+  </details>
+</section>

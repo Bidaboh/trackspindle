@@ -1,9 +1,25 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page">
-<h1>Metadata requests</h1>
-<p>Enrich catalog facts without changing audio, apply current metadata to managed permanent files, or perform both in order. Request history records the outcome of each selected track and child job.</p>
-<p><a class="btn btn-primary" href="{% url 'metadata-request-new' %}">New managed-library request</a> <a href="{% url 'albums' %}">Choose an album</a> · <a href="{% url 'artists' %}">Choose an artist</a> · <a href="{% url 'catalog' %}">Choose a track</a></p>
-<p>One request dispatches at a time. Ordinary workers process its jobs alongside the rest of the queue. Nothing is automatically rewritten just because you open this page.</p>
-<form method="get"><label>State <select name="state"><option value="">All</option>{% for value in states %}<option {% if state == value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label> <button>Filter</button></form>
-<div class="detail-panel" id="metadata-list" hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-select="#metadata-list" hx-target="#metadata-list" hx-swap="outerHTML">
-<div class="table-responsive"><table class="table"><thead><tr><th>Scope</th><th>Action</th><th>State</th><th>Tracks found so far</th><th>Created</th></tr></thead><tbody>{% for r in page %}<tr><td><a href="{% url 'metadata-request' r.pk %}">{% if r.track %}{{ r.track.title }}{% elif r.edition %}{{ r.edition.title }}{% elif r.artist %}{{ r.artist.name }}{% else %}Managed library{% endif %}</a></td><td>{% if r.mode == 'enrich' %}Enrich{% elif r.mode == 'apply' %}Apply{% else %}Enrich and apply{% endif %}</td><td>{% include 'native/status_badge.html' with state=r.state only %}</td><td>{{ r.counts.track_discovered|default:0 }}</td><td>{{ r.created_at }}</td></tr>{% empty %}<tr><td colspan="5">No requests.</td></tr>{% endfor %}</tbody></table></div>{% include 'native/pager.html' %}
-</div></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}{% block page_title %}Metadata Requests · {% endblock %}
+{% block content %}
+<div class="detail-page metadata-center" data-metadata-center>
+  <div class="detail-heading metadata-heading"><div><h1 class="page-heading">Metadata Requests</h1><p>Coordinate catalog enrichment and metadata updates to eligible managed audio.</p></div>
+    <a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request-new' %}">+ New request</a></div>
+  <div class="metadata-live-label"><span data-live-status role="status">Checking live status…</span> · <a href="{% url 'queue' %}">Queue</a></div>
+  <div data-sf-connection></div>
+  <div data-live data-live-fixed data-live-job-details>
+    {% include 'native/metadata_dispatch.html' %}
+    <section class="detail-panel">
+      <div class="album-section-head"><h2>Request history</h2><span class="detail-help">Newest first · track outcomes, not child-job totals</span></div>
+      <form method="get" class="metadata-filters">
+        <label>State <select name="state"><option value="">All states</option>{% for value,label in states %}<option value="{{ value }}"{% if filters.state == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        <label>Scope <select name="scope"><option value="">All scopes</option>{% for value,label in scopes %}<option value="{{ value }}"{% if filters.scope == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        <label>Action <select name="mode"><option value="">All actions</option>{% for value,label in modes %}<option value="{{ value }}"{% if filters.mode == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        <label>Rows per page <select name="size">{% for value in sizes %}<option{% if filters.size == value %} selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
+        <button class="dashboard-button dashboard-button-primary" type="submit">Apply filters</button> <a class="dashboard-button" href="{% url 'metadata-requests' %}">Clear filters</a>
+      </form>
+      {% include 'native/metadata_history.html' %}
+      {% include 'native/metadata_pager.html' %}
+    </section>
+  </div>
+</div>
+<script defer src="{% static 'metadata-requests.js' %}?v=at4"></script>
+{% endblock %}

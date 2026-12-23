@@ -3,6 +3,7 @@ No audio access, tag writes, publication dirtiness, or identity re-selection.
 Network lookups occur outside transactions; facts and job completion are
 committed together after rechecking accepted mappings and placement.
 """
+from . import worker_runtime
 from collections import Counter
 import hashlib
 import json
@@ -473,6 +474,7 @@ def enqueue_artist(artist_id,actor):
     return job
 
 
+@worker_runtime.decorate('Enrich artist metadata')
 def process_artist(job,config):
     artist=Artist.objects.get(pk=job.enrichment_artist_id,merged_into__isnull=True)
     mid=unique_id('artist',artist.pk)
@@ -505,6 +507,7 @@ def enqueue(track,actor):
     return job
 
 
+@worker_runtime.decorate('Enrich track metadata')
 def process(job,config):
     track=Track.objects.select_related('edition__album','recording').get(pk=job.enrichment_track_id)
     if track.edition_id!=job.edition_id:raise ValueError('Track edition changed; request fresh enrichment')

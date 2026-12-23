@@ -1,1 +1,13 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page"><h1>Database restore</h1><section class="detail-panel"><h2>Restore progress</h2><p>{{ phase }}. Processing remains paused after restoration.</p><p>This page refreshes while maintenance proceeds. You may need to sign in with the restored account afterward.</p></section><div hx-get="{% url 'restore-progress' %}" hx-trigger="every 4s" hx-swap="none"></div><script>setTimeout(function(){location.reload()},4000)</script></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}{% block content %}
+<div class="detail-page db-page" id="db-restore-progress">
+  <script defer src="{% static 'database.js' %}?v=lr4"></script>
+  <h1 class="h3">Database restore</h1>
+  <section class="detail-panel">
+    <h2>{{ phase }}</h2>
+    <progress class="w-100" aria-label="Restore phase in progress"></progress>
+    <p>Web access will temporarily switch to a read-only progress page. Leave the backup files in place. A lost connection does not stop a restore.</p>
+    <p>After restart, sign in with the restored account. Open Database to check permanent inventory and the safety backup. Processing stays paused until you resume it.</p>
+    <a data-restore-progress href="{% url 'restore-progress' %}">Refresh progress</a> · Checks every 4 seconds while visible and idle.
+  </section>
+</div>
+{% endblock %}

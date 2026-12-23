@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% block page_title %}Add folder reviews · {% endblock %}
+{% block content %}
+<section class="detail-page detail-panel confirmation-panel p-3" id="action-confirmation">
+  {% if lookup %}
+    <h1 id="confirmation-title">Could not load the release</h1>
+    <p role="alert">{{ problem }}</p>
+  {% elif problem %}
+    <h1 id="confirmation-title">Folder addition stopped</h1>
+    <p role="alert">{{ problem }}</p>
+    <p>{{ saved }} file{{ saved|pluralize }} received suggestions during this request. No files were approved. Refresh before retrying. Files with saved suggestions are excluded from later additions.</p>
+  {% else %}
+    <h1 id="confirmation-title">Add {{ total }} file{{ total|pluralize }} to Group Approval?</h1>
+    <p class="text-break">{{ folder }} · MusicBrainz release {{ release_id }}</p>
+    {% include 'native/confirmation_effect.html' with effect="Look up this release and save possible placements for each listed file." protection="All files stay pending. No approvals, queue changes or media edits. Existing evidence stays available." only %}
+    {% if whole %}<p>Includes eligible identification reviews across all pages of this folder. Files already listed for this release and other review types are excluded.</p>{% endif %}
+    {% if total > 25 %}<p class="alert alert-warning">Showing the first 25 files. Each batch of up to 25 saves separately. If a source changes or the request stops, earlier batches remain available.</p>{% endif %}
+    <ul class="text-break">{% for name in names %}<li>{{ name }}</li>{% endfor %}</ul>
+    <p>Confirmation expires in 15 minutes. Check Group Approval before retrying an interrupted request.</p>
+    <form method="post" data-cf-final data-cf-status="{{ directory_url }}" action="{{ action_url }}" class="cf-actions">
+      {% csrf_token %}<input type="hidden" name="folder_ticket" value="{{ folder_ticket }}">
+      <button type="submit" class="dashboard-button dashboard-button-primary">Add {{ total }} file{{ total|pluralize }}</button>
+    </form>
+  {% endif %}
+  <a class="dashboard-button" href="{{ directory_url }}#folder-reviews">Return to Group Approval</a>
+</section>
+{% endblock %}

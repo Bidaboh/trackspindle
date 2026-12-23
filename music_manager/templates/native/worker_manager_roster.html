@@ -1,0 +1,22 @@
+<section class="detail-panel manager-panel" data-live-key="manager-roster">
+  <div class="dashboard-panel-heading">
+    <h2>Workers</h2>
+    <a class="dashboard-button dashboard-button-small" href="{% url 'dashboard' %}#worker-status">Live job progress</a>
+  </div>
+  <p class="detail-help">Statistics for this supervisor session. Busy time includes provider and resource waits, not just CPU work.</p>
+  {% if runtime %}
+    {% if online_slots %}
+      {% include 'native/worker_manager_slots.html' with slots=online_slots %}
+    {% else %}<p>No online slots in the latest supervisor sample.</p>{% endif %}
+    {% if retired_slots %}
+      <details data-live-disclosure="manager-retired">
+        <summary>Retired workers ({{ retired_slots|length }})</summary>
+        {% include 'native/worker_manager_slots.html' with slots=retired_slots %}
+      </details>
+    {% endif %}
+  {% else %}<p>Waiting for a fresh supervisor sample. Current worker assignments and counters are unavailable.</p>{% endif %}
+  <details data-live-disclosure="manager-counter-help">
+    <summary>About the session counters</summary>
+    <p class="detail-help mt-2">Utilization is the share of a slot's online time spent on claimed jobs (including waits). Finished attempts include retries; terminal jobs include success, failure, review and blocked outcomes. Requeued counts attempts returned to the queue. These session counters reset when the supervisor restarts; durable job and attempt history remains in the Queue.</p>
+  </details>
+</section>

@@ -1,0 +1,15 @@
+<div data-live-key="pager" class="queue-pager">
+  <div>{% if recovery_groups %}
+    <details class="er-history" data-live-disclosure="queue-groups"><summary>Outcomes and waits on this page</summary>
+      <p>Each link opens the first displayed job in its group. Check current evidence before deciding whether any action is needed.</p>
+      <ul>{% for group in recovery_groups %}<li><a href="{% url 'job' group.first %}?queue_return={{ queue_return|urlencode }}">{{ group.label }} · {{ group.count }}</a></li>{% endfor %}</ul>
+    </details>{% endif %}<strong>Page {{ page.number }}{% if sample.pages != None %}{% if page.number > sample.pages %} · sampled total {{ sample.pages }} changed{% else %} of {{ sample.pages }}{% endif %}{% endif %}</strong><p class="detail-help mb-0">{{ page|length }} results on this page{% if running %} + {{ running|length }} pinned running{% endif %}{% if sample.history != None %} · {{ sample.history }} matching paginated jobs{% endif %}</p>
+    <p class="detail-help mb-0">{% if sample.sampled_at %}Count sampled {{ sample.sampled_at|date:'M j, H:i:s T' }}{% if sample.stale %} · may be stale{% endif %}{% else %}Count not available until refresh{% endif %}. <a href="{{ recount_url }}">Refresh count</a></p>
+  </div>
+  <div role="navigation" class="dashboard-actions queue-page-links" aria-label="Queue pagination">
+    {% if page.previous_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.previous_url }}">Previous Page</a>{% else %}<button type="button" class="dashboard-button dashboard-button-small" disabled>Previous Page</button>{% endif %}
+    {% if page.number > 3 or page.number > 1 and not page.previous_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.first_url }}" aria-label="Page 1">1</a><span aria-hidden="true">…</span>{% endif %}
+    {% for item in nearby %}{% if item.url %}<a class="dashboard-button dashboard-button-small" href="{{ item.url }}" aria-label="Page {{ item.number }}">{{ item.number }}</a>{% else %}<span class="dashboard-button dashboard-button-small dashboard-button-primary" aria-current="page">{{ item.number }}</span>{% endif %}{% endfor %}
+    {% if page.next_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.next_url }}">Next Page</a>{% else %}<button type="button" class="dashboard-button dashboard-button-small" disabled>Next Page</button>{% endif %}
+  </div>
+</div>

@@ -1,0 +1,93 @@
+<section class="detail-panel">
+  <h2>Audio &amp; listening time</h2>
+  <div role="navigation" aria-label="Audio scope" class="se-line">
+    {% for key,label in scopes %}
+      <a class="dashboard-button dashboard-button-small{% if scope == key %} dashboard-button-primary{% endif %}"
+         href="?tab=audio&amp;scope={{ key }}" {% if scope == key %}aria-current="page"{% endif %}>{{ label }}</a>
+    {% endfor %}
+  </div>
+  <p class="detail-help mt-3">
+    {% if scope == 'collection' %}One source per non-draft track placement. Repeated appearances on different editions count separately.
+    {% elif scope == 'all' %}Every distinct recorded audio asset, including history, raw files and derivatives. Different encodings of a track can add to the total.
+    {% else %}Distinct audio assets recorded as present in the selected folder. Identical bytes at several paths count once. Different versions can add to the total.{% endif %}
+  </p>
+  {% if sources %}
+    <div class="se-line">{% for label,value in sources %}<span class="se-chip">{{ label }} · {{ value }}</span>{% endfor %}</div>
+  {% endif %}
+  <details>
+    <summary>How sources and durations are counted</summary>
+    <p>Collection uses the catalog’s eligible pre-share choice, including existing preferences, verified metadata-copy relationships and quality safeguards. An unresolved choice stays excluded. With no eligible master, a single distinct Jellyfin copy can supply playback statistics. This does not qualify it for lossless retention.</p>
+    <p>Figures come from saved observations sampled in batches. Only known positive durations enter the total, average and extremes. Some older exports lack duration. Ties show one example. Links open current catalog records, which may have changed.</p>
+    <p>Bit depths describe recorded technical fields for lossless formats. For generated files the effective field can reflect the output target. A format or depth does not prove the source was genuine.</p>
+    <div class="se-line"><a class="dashboard-button dashboard-button-small" href="?tab=quality">Scan evidence</a>
+      <a class="dashboard-button dashboard-button-small" href="{% url 'duplicates' %}">Compare sources</a>
+      <a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}">Audio catalog</a></div>
+  </details>
+</section>
+{% if audio_ready %}
+  <div class="se-metrics">
+    <div class="detail-stat"><span>Known listening time</span><strong>{{ total_time }}</strong>
+      <span>{{ known }} of {{ items }} {% if scope == 'collection' %}placements{% else %}assets{% endif %} timed</span>
+      {% if total_ms %}<details><summary>Exact total</summary>{{ total_ms }} ms</details>{% endif %}
+    </div>
+    <div class="detail-stat"><span>Average duration</span><strong>{{ mean_time }}</strong><span>{{ unavailable }} unknown durations</span></div>
+    {% for label,item in extremes %}
+      <div class="detail-stat"><span>{{ label }}</span><strong>{{ item.time|default:'—' }}</strong>
+        {% if item.track %}
+          <a class="dashboard-button dashboard-button-small" href="{% url 'album' item.edition %}?tab=tracks&amp;track={{ item.track }}#expected-tracks">{{ item.label }}</a>
+        {% elif item.location %}
+          <a class="dashboard-button dashboard-button-small" href="{% url 'file-detail' item.location %}">{{ item.label }}</a>
+        {% elif item %}<span>{{ item.label }} · No current link</span>{% endif %}
+      </div>
+    {% endfor %}
+  </div>
+  <div class="se-grid">
+    {% for chart in audio_charts %}
+      <section class="detail-panel{% if chart.wide %} se-wide{% endif %}">
+        <h2>{{ chart.title }}</h2>
+        {% if chart.present %}
+          <p class="detail-help">{{ chart.description }} Shares of {{ chart.total }} {% if scope == 'collection' %}placements{% else %}assets{% endif %}.</p>
+          {% if chart.columns %}
+            <div class="table-responsive" role="region" aria-label="{{ chart.title }}" tabindex="0">
+              <ul class="se-audio-columns">
+                {% for row in chart.rows %}
+                  <li><strong>{{ row.count }}</strong>
+                    <span class="se-column" aria-hidden="true"><i style="height:{{ row.height }}"></i></span>
+                    <span>{{ row.label }}</span><span class="text-body-secondary">{{ row.share }}</span>
+                  </li>
+                {% endfor %}
+              </ul>
+            </div>
+          {% else %}
+            <div{% if chart.donut %} class="se-composition"{% endif %}>
+              {% if chart.gradient %}<div class="se-donut" aria-hidden="true" style="background:conic-gradient({{ chart.gradient }})"><div><strong>{{ chart.total }}</strong>total</div></div>{% endif %}
+              <ul class="se-series">
+                {% for row in chart.rows %}
+                  <li class="{% if chart.donut %}se-key{% else %}se-bar{% endif %}">
+                    <span>{% if chart.donut %}<i aria-hidden="true" style="background:{{ row.color }}"></i>{% endif %}{{ row.label }}</span>
+                    {% if not chart.donut %}<span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span>{% endif %}
+                    <strong>{{ row.count }}</strong><span class="se-share">{{ row.share }}</span>
+                  </li>
+                {% endfor %}
+              </ul>
+            </div>
+          {% endif %}
+        {% else %}<p class="detail-help">No applicable records in this scope.</p>{% endif %}
+      </section>
+    {% endfor %}
+    <section class="detail-panel se-wide">
+      <h2>Declared and effective bit depth</h2>
+      {% if depths %}
+        <p class="detail-help">Each set of bars covers the same {{ precision_total }} lossless-format records. Unknown depth stays separate.</p>
+        <div class="table-responsive"><table class="table se-table se-depth" aria-label="Bit depth distributions">
+          <thead><tr><th scope="col">Depth</th><th scope="col">Declared</th><th scope="col">Effective</th></tr></thead>
+          <tbody>{% for depth,pair in depths %}<tr><th scope="row">{{ depth }}</th>
+            {% for count,width in pair %}<td>{{ count }}<span class="se-track" aria-hidden="true"><i style="width:{{ width }}"></i></span></td>{% endfor %}
+          </tr>{% endfor %}</tbody>
+        </table></div>
+      {% else %}<p class="detail-help">No lossless-format records in this scope.</p>{% endif %}
+    </section>
+  </div>
+{% else %}
+  <p class="detail-panel">Waiting for the first complete audio snapshot for the configured folders. Collection runs in the background.</p>
+{% endif %}

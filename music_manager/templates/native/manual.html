@@ -1,41 +1,134 @@
-{% extends 'base.html' %}{% block content %}
-<div class="detail-page">
-<p><a href="{% url 'review' row.pk %}">Back to evidence and existing placements</a></p>
-<h1>Identify manually</h1>
-<p class="text-break">{{ row.job.location.relative_path }}</p>
-{% include 'native/local_lookup.html' %}
-<section class="detail-panel" id="identity-form">
-<p>Check suggestions from tags and the filename. Leave unknown credits and dates blank. A recording UUID reuses that recording without changing it.</p>
-<form method="post">{% csrf_token %}
-{{ form.non_field_errors }}
-<fieldset class="mb-3"><legend class="h5">Destination edition</legend>
-{% for field in destination_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{% if field.help_text %}<div class="small text-body-secondary">{{ field.help_text }}</div>{% endif %}{{ field.errors }}</div>{% endfor %}
-{% if selected_draft %}<p class="alert alert-info">Selected draft: <a href="{% url 'album' selected_draft.pk %}">{{ selected_draft.title }}</a> · {{ selected_draft.album_artist_credit }} · {{ selected_draft.date|default:"Date unknown" }}</p>{% endif %}
-<p>If this position already exists in the chosen edition, return to <a href="{% url 'review' row.pk %}#search-placement">local catalog placement search</a> to approve that track.</p>
-</fieldset>
-<fieldset class="mb-3"><legend class="h5">New edition details</legend>
-<p class="small text-body-secondary">Only used when creating a new edition. The album group UUID is optional and does not select an existing edition.</p>
-{% for field in new_edition_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{% if field.help_text %}<div class="small text-body-secondary">{{ field.help_text }}</div>{% endif %}{{ field.errors }}</div>{% endfor %}
-</fieldset>
-<fieldset class="mb-3"><legend class="h5">Recording identity</legend>
-{% for field in recording_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{{ field.errors }}</div>{% endfor %}
-</fieldset>
-<fieldset class="mb-3"><legend class="h5">Track placement</legend>
-{% for field in placement_fields %}<div class="mb-2">{{ field.label_tag }} {{ field }}{{ field.errors }}</div>{% endfor %}
-</fieldset>
-<button class="btn btn-outline-primary">Preview identity</button>
-{% if preview %}
-<div class="alert alert-info mt-3">
-<h2>Check this placement</h2>
-{% if similar %}<p>Same-title recordings already exist. Check these before creating another (first five shown).</p>
-{% for match in similar %}<p>{{ match.title }} · {{ match.artist.name|default:"Unknown artist" }} · {{ match.duration_ms|default:"Unknown" }} ms · <code>{{ match.pk }}</code></p>{% endfor %}{% endif %}
-<p>{{ preview.group|default:"New album" }} · {{ preview.draft|default:"New draft" }}</p>
-<p>{{ preview.text.album }} · {{ preview.text.albumartist }} · {{ preview.text.date|default:"Date unknown" }}</p>
-<p>Disc {{ preview.text.discnumber }} · track {{ preview.text.tracknumber }} · {{ preview.text.title }} · {{ preview.text.artist|default:"Track artist unknown" }}</p>
-<p>{{ preview.reuse|default:"New recording" }} · {{ preview.recording }} · {{ preview.performer|default:"Performer unknown" }}</p>
-<p>Source tag conflicts or unconfirmed fields · {{ preview.conflicts|join:", "|default:"None" }}. Duration difference · {{ preview.delta|default_if_none:"Unknown" }} ms.</p>
-<p>Approval queues the original job. Quality rules still apply. A draft cannot publish until its expected tracklist is confirmed.</p>
-<input type="hidden" name="token" value="{{ token }}">
-<button class="btn btn-primary" name="approve" value="yes">Approve this identity and resume</button>
-</div>{% endif %}
-</form></section></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}
+{% block page_title %}Identify Manually · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'manual.css' %}?v=1">
+<script defer src="{% static 'manual.js' %}?v=1"></script>
+<div id="manual-desk" class="detail-page" data-inbox="{{ inbox }}" data-review="{% url 'manual-placement' row.pk %}">
+  <div class="mi-between mb-3">
+    <h1 class="h3 m-0">Identify manually</h1>
+    <a data-way-native data-way-detail href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}">Back to Review Audio</a>
+  </div>
+  <section class="detail-panel mi-source">
+    <div class="mi-between">
+      <div><h2>Source file</h2><strong>{{ row.job.location.relative_path|default:"Review audio" }}</strong>
+        <small>{{ technical.format_family|default:"Unknown format"|upper }} · {{ length }} · {% if row.job.kind == 'adopt' %}Existing library · Original stays unchanged{% elif row.held_location_id %}Review hold{% else %}Original source{% endif %}</small>
+      </div>
+      <audio class="review-audio" controls preload="none" aria-label="Review source" src="{% url 'review-audio' row.pk %}"></audio>
+    </div>
+    <details><summary>Source tags and compatible preview</summary>
+      <dl class="mi-facts">
+        <dt>Track</dt><dd>{{ tags.title|join:" · "|default:"Unknown" }}</dd>
+        <dt>Track credit</dt><dd>{{ tags.artist|join:" · "|default:"Unknown" }}</dd>
+        <dt>Album</dt><dd>{{ tags.album|join:" · "|default:"Unknown" }}</dd>
+        <dt>Album credit</dt><dd>{{ tags.albumartist|join:" · "|default:"Unknown" }}</dd>
+        <dt>Disc / track</dt><dd>{{ tags.discnumber|join:" · "|default:"—" }} / {{ tags.tracknumber|join:" · "|default:"—" }}</dd>
+      </dl>
+      <small>Compatible preview · First 90 seconds</small>
+      <audio class="review-audio" controls preload="none" aria-label="Compatible preview" src="{% url 'review-audio' row.pk %}?compatible=1"></audio>
+    </details>
+  </section>
+  <div class="mi-fallback">{% include 'native/local_lookup.html' with manual_lookup=True %}<p>Search before editing. Copy catalog IDs into the corresponding fields. Leave the draft ID blank when creating an edition.</p></div>
+  {% if form.errors %}
+  <div id="mi-errors" tabindex="-1" class="alert alert-warning" role="alert">
+    <strong>Review the placement before continuing.</strong>{{ form.non_field_errors }}
+    {% for field in form %}{% if field.errors %}<div>{{ field.label }} · {{ field.errors|join:" " }}</div>{% endif %}{% endfor %}
+  </div>
+  {% endif %}
+  <div class="mi-grid">
+    <form id="identity-form" tabindex="-1" method="post" action="{% url 'manual-placement' row.pk %}?inbox={{ inbox|urlencode }}#mi-review">
+      {% csrf_token %}
+      <section class="detail-panel">
+        <h2>1 · Destination edition</h2>
+        <fieldset><legend class="h6">Where should this track go?</legend>{{ form.target_mode }}{{ form.target_mode.errors }}</fieldset>
+        <div id="mi-existing">
+          <div class="mi-between my-2">
+            <div id="mi-picked-draft" data-id="{{ selected_draft.pk }}">{% if selected_draft %}{{ selected_draft.title }} · {{ selected_draft.album_artist_credit }} · {{ selected_draft.date|default:"Undated" }}{% else %}Choose a local draft{% endif %}</div>
+            <button type="button" data-find="draft" class="dashboard-button mi-js">Find a draft</button>
+          </div>
+          {% if recent_drafts %}
+            <details class="mi-js" {% if not selected_draft %}open{% endif %}><summary>Recent drafts</summary>
+            {% for draft in recent_drafts %}
+              <div class="mi-item">
+                <div>{{ draft.title }}<small>{{ draft.album_artist_credit }} · {{ draft.date|default:"Undated" }}</small></div>
+                <button type="button" class="dashboard-button dashboard-button-small" data-pick="draft" data-id="{{ draft.pk }}" data-title="{{ draft.title }}" data-detail="{{ draft.album_artist_credit }} · {{ draft.date|default:'Undated' }}">Use draft</button>
+              </div>
+            {% endfor %}</details>
+          {% endif %}
+          <details {% if form.draft.errors %}open{% endif %}><summary>Enter a draft ID</summary>{% include 'native/manual_field.html' with field=form.draft %}</details>
+        </div>
+        <div id="mi-new">
+          <div class="mi-fields">
+            {% include 'native/manual_field.html' with field=form.name %}
+            {% include 'native/manual_field.html' with field=form.credit %}
+            {% include 'native/manual_field.html' with field=form.date %}
+          </div>
+          <p>Each new edition begins as a separate draft. Optionally place it under an existing album group.</p>
+          <div id="mi-picked-album" data-id="{{ selected_album.pk }}">{% if selected_album %}{{ selected_album.title }} · {{ selected_album.artist.name }}{% else %}Create a new group{% endif %}</div>
+          <div class="dashboard-actions mi-js mt-2">
+            <button type="button" class="dashboard-button" data-find="album">Find album group</button>
+            <button type="button" class="dashboard-button" data-clear="album">Use new group</button>
+          </div>
+          <details {% if form.album.errors %}open{% endif %}><summary>Enter an album group ID</summary>{% include 'native/manual_field.html' with field=form.album %}</details>
+        </div>
+        <p class="mi-muted">Already listed? <a target="_blank" rel="noopener" href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}#rd-local">Compare existing placements ↗</a></p>
+      </section>
+      <section class="detail-panel">
+        <h2>2 · Track placement</h2>
+        <p>Check suggestions from this file’s tags and filename. Leave unknown credits blank.</p>
+        <div class="mi-fields">
+          {% include 'native/manual_field.html' with field=form.disc %}
+          {% include 'native/manual_field.html' with field=form.position %}
+          {% include 'native/manual_field.html' with field=form.title %}
+          {% include 'native/manual_field.html' with field=form.artist %}
+        </div>
+        <div id="mi-position-status" role="status"></div>
+        <a class="mi-js" href="#mi-disc">Inspect disc positions</a>
+      </section>
+      <section class="detail-panel">
+        <h2>3 · Recording identity</h2>
+        <div id="mi-picked-recording" data-id="{{ selected_recording.pk }}">{% if selected_recording %}{{ selected_recording.title }} · {{ selected_recording.artist.name|default:"Unknown artist" }}{% else %}Create a new recording{% endif %}</div>
+        <div class="dashboard-actions mi-js mt-2">
+          <button type="button" class="dashboard-button" data-clear="recording">Create recording</button>
+          <button type="button" class="dashboard-button" data-find="recording">Find existing recording</button>
+        </div>
+        <div id="mi-recording-fields" class="mi-fields">
+          {% include 'native/manual_field.html' with field=form.recording_title %}
+          {% include 'native/manual_field.html' with field=form.performer %}
+        </div>
+        <details {% if form.recording.errors %}open{% endif %}><summary>Enter a recording ID</summary>{% include 'native/manual_field.html' with field=form.recording %}</details>
+        <p class="mi-muted">Reusing a recording leaves it unchanged. Its performer may differ from the track credit.</p>
+      </section>
+      <button class="dashboard-button dashboard-button-primary" id="mi-preview" type="submit">Preview identity</button>
+    </form>
+    <aside>
+      <section class="detail-panel" id="mi-disc" tabindex="-1">
+        <h2>Disc positions</h2>
+        <div id="mi-positions">{% include 'native/manual_positions.html' %}</div>
+      </section>
+      <section class="detail-panel mi-js">
+        <h2>Proposed identity</h2>
+        <dl class="mi-facts">
+          <dt>Edition</dt><dd id="mi-edition"></dd>
+          <dt>Placement</dt><dd id="mi-place"></dd>
+          <dt>Track</dt><dd id="mi-track"></dd>
+          <dt>Track credit</dt><dd id="mi-credit"></dd>
+          <dt>Recording</dt><dd id="mi-sound"></dd>
+        </dl>
+        <p class="mi-muted">Preview checks the proposal before you can approve. Publication requires a separately confirmed expected tracklist.</p>
+      </section>
+    </aside>
+  </div>
+  <div id="mi-review" tabindex="-1">
+    {% if preview %}{% include 'native/manual_preview.html' %}{% endif %}
+  </div>
+  <dialog id="mi-dialog" aria-labelledby="mi-search-title">
+    <div class="mi-between"><h2 id="mi-search-title">Search catalog</h2><form method="dialog"><button class="dashboard-button">Close</button></form></div>
+    <form id="mi-search" class="dashboard-actions">
+      <label>Title <input type="search" maxlength="512" id="mi-query"></label>
+      <button class="dashboard-button dashboard-button-primary">Search</button>
+    </form>
+    <p class="mi-muted">Selecting a result keeps your track edits. Check the edition, credit and duration before reuse.</p>
+    <div id="mi-results" aria-live="polite"></div>
+  </dialog>
+</div>
+{% endblock %}

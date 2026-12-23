@@ -1,0 +1,44 @@
+<section class="detail-panel mt-3" id="mi-signed">
+  <div class="mi-between"><h2>Review this identity</h2><a href="#identity-form">Edit placement</a></div>
+  <p>{% if preview.draft %}Add one position to the existing local draft{% else %}Create a new local draft{% endif %} · <strong>{{ preview.text.album }}</strong> · {{ preview.text.albumartist }} · {{ preview.text.date|default:"Undated" }}</p>
+  <p>Album group · {{ preview.group|default:"Create new group" }}</p>
+  <p>Disc {{ preview.text.discnumber }} · Track {{ preview.text.tracknumber }} · <strong>{{ preview.text.title }}</strong> · {{ preview.text.artist|default:"Track credit unknown" }}</p>
+  <p>{% if preview.reuse %}Reuse recording unchanged{% else %}Create recording{% endif %} · {{ preview.recording }} · {{ preview.performer|default:"Performer unknown" }} · Duration difference {% if preview.delta != None %}{{ preview.delta }} ms{% else %}unknown{% endif %}</p>
+  <details><summary>Selected catalog IDs</summary>
+    <p>Album group · {{ preview.group_id|default:"New" }}<br>Edition · {{ preview.draft|default:"New" }}<br>Recording · {{ preview.reuse|default:"New" }}</p>
+  </details>
+  {% if similar %}
+    <div class="alert alert-warning mt-3">
+      <h3 class="h6">Same-title recordings</h3>
+      <p>Up to five matches shown. A matching title alone does not establish identity. Reuse only a recording you have checked.</p>
+      {% for match in similar %}
+      <div class="mi-item">
+        <div>{{ match.title }} · {{ match.artist.name|default:"Unknown artist" }} · {% if match.duration_ms %}{{ match.duration_ms }} ms{% else %}Unknown duration{% endif %}
+          <small><code>{{ match.pk }}</code></small></div>
+        <button class="dashboard-button dashboard-button-small mi-js" type="button" data-pick="recording" data-id="{{ match.pk }}" data-title="{{ match.title }}" data-detail="{{ match.artist.name|default:'Unknown artist' }}">Reuse and edit</button>
+      </div>
+      {% endfor %}
+    </div>
+  {% endif %}
+  <h3 class="h6 mt-3">Source tags and proposed placement</h3>
+  {% if preview.conflicts %}<p class="alert alert-warning">Conflicting or unconfirmed fields · {{ preview.conflicts|join:", " }}</p>{% endif %}
+  <div class="table-responsive">
+    <table class="table mi-comparison">
+      <thead><tr><th>Field</th><th>Source tags</th><th>Proposed</th></tr></thead>
+      <tbody>{% for label,source,proposed,conflict in differences %}
+        <tr {% if conflict %}class="table-warning"{% endif %}>
+          <th scope="row">{{ label }}{% if conflict %}<small>Check</small>{% endif %}</th>
+          <td>{{ source|default:"Unavailable" }}</td><td>{{ proposed|default:"Unknown" }}</td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  <p>Approval creates one placement and requeues the original job. Quality rules still apply. Processing stays paused if already paused. A draft cannot publish until its expected tracklist is confirmed.</p>
+  <p class="mi-muted">Preview valid for 30 minutes. Changes require a new preview. Opening folder reviews leaves every other file undecided.</p>
+  <input form="identity-form" type="hidden" name="token" value="{{ token }}">
+  <div class="dashboard-actions">
+    <button data-cf-approve data-cf-status="{% url 'reviews' %}" form="identity-form" class="dashboard-button dashboard-button-primary" name="approve" value="yes">Approve and open edition</button>
+    {% if row.job.location.relative_path %}<button data-cf-approve data-cf-status="{% url 'reviews' %}" form="identity-form" class="dashboard-button" name="approve" value="folder">Approve and show folder reviews</button>{% endif %}
+  </div>
+</section>
+<div id="mi-invalid" role="status" class="alert alert-info mt-3" hidden>Placement edited. <a href="#mi-preview">Preview again before approving.</a></div>

@@ -1,0 +1,17 @@
+{% load music_privacy %}<section class="detail-panel metadata-dispatch" data-live-key="metadata-dispatch">
+  <div class="album-section-head"><h2>Dispatching now</h2>{% if dispatching %}{% include 'native/status_badge.html' with state=dispatching.state label="Running" only %}{% else %}<span class="album-status album-status-neutral">Idle</span>{% endif %}</div>
+  {% if dispatching %}
+    <div class="metadata-subject"><h3>{{ dispatching.subject_label }}</h3><p class="detail-help">{{ dispatching.scope_label }} · {{ dispatching.mode_label }}</p></div>
+    {% include 'native/metadata_progress.html' with record=dispatching only %}
+    {% if dispatching.details.dispatch_warning %}<p class="alert alert-warning">{{ dispatching.details.dispatch_warning|safe_diagnostic }}</p>{% endif %}
+    {% if dispatching.details.error %}<p class="alert alert-warning">{{ dispatching.details.error|safe_diagnostic }}</p>{% endif %}
+    {% if dispatching.mode != 'enrich' and not writes %}<p class="alert alert-warning">Waiting for media writes to be enabled. The request cannot dispatch further file application while writes are disabled.</p>{% endif %}
+    <div class="detail-action-bar">
+      <a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request' dispatching.pk %}?back={{ back|urlencode }}">View request</a>
+      {% include 'native/metadata_stop.html' with record=dispatching back=back only %}
+    </div>
+  {% else %}<p>No request is currently dispatching.</p>{% endif %}
+  <div class="metadata-dispatch-foot"><span>{% if waiting %}<a href="{% url 'metadata-requests' %}?state=queued">Queued requests waiting</a>{% else %}No requests waiting{% endif %}</span>
+    <span class="detail-help">One dispatcher at a time; ordinary workers execute child jobs.</span></div>
+  {% if paused %}<p class="alert alert-warning mb-0">Processing is paused. Requests may still prepare and queue work, but workers will not claim new jobs until processing resumes.</p>{% endif %}
+</section>

@@ -1,23 +1,65 @@
-{% extends 'base.html' %}{% load static %}{% block content %}<script defer src="{% static 'queue-waits.js' %}"></script><div class="detail-page processing-queue"><h1>Processing queue</h1>
-{% if notice %}<p role="status" class="alert alert-success">{{ notice }}</p>{% endif %}
-<details class="context-help"><summary>How this works</summary><p class="detail-help">Progress reflects saved checkpoints. Blocked jobs need a configuration change or existing-version resolution. Review jobs need a decision. Finished shows the last completed processing attempt (or recorded cancellation/supersession). The default lists jobs without a finish time first, then the most recently finished; choose creation order or priority if needed.</p></details>
-<details class="detail-help"><summary>How workers choose the next job</summary>
-<p>Workers normally take higher priorities first. Every eighth pickup gives the oldest eligible job a turn if its availability time was at least 15 minutes ago. Pauses, initial adoption, retry delays and maintenance restrictions still apply. Sorting this table only changes the display.</p></details>
-<form method="get">{% if bulk %}<input type="hidden" name="bulk" value="1">{% endif %}<label>Search <input name="q" value="{{ query }}" placeholder="Path, album, job UUID"></label> <label>Sort <select name="sort"><option value="finished" {% if sort == 'finished' %}selected{% endif %}>Latest finished (unfinished first)</option><option value="recent" {% if sort == 'recent' %}selected{% endif %}>Newest created</option><option value="priority" {% if sort == 'priority' %}selected{% endif %}>Queue priority</option></select></label> <label>State <select name="state"><option value="">All</option>{% for value in states %}<option {% if state == value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label> <label>Job type <select name="kind"><option value="">All</option><option value="raw" {% if kind == 'raw' %}selected{% endif %}>Raw processing</option><option value="adopt" {% if kind == 'adopt' %}selected{% endif %}>Library adoption</option><option value="metadata_update" {% if kind == 'metadata_update' %}selected{% endif %}>Permanent metadata update</option><option value="enrich" {% if kind == 'enrich' %}selected{% endif %}>Catalog metadata enrichment</option><option value="enrich_artist" {% if kind == 'enrich_artist' %}selected{% endif %}>Artist enrichment</option><option value="publish" {% if kind == 'publish' %}selected{% endif %}>Publication</option></select></label> <button>Filter</button></form>
-{% include 'native/worker_motion_control.html' %}
-{% if request.user.is_staff %}<p><a class="btn btn-outline-primary" href="{{ bulk_url }}">{% if bulk %}Exit bulk retry{% else %}Bulk retry…{% endif %}</a></p>{% endif %}
-<p data-live-status role="status" class="detail-help">{% if bulk %}Live updates paused for selection{% else %}Live updates connecting…{% endif %}</p><div class="detail-panel" id="job-list" {% if not bulk %}data-live="queue"{% endif %}>
-{% if bulk %}
-<form method="post" action="{% url 'queue-bulk-retry' %}" x-data="{chosen:[], total:{{ retryable_count }}}">
-{% csrf_token %}
-<input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="state" value="{{ state }}"><input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="sort" value="{{ sort }}">
-<div class="review-bulk">
-<label><input type="checkbox" :disabled="!total" :checked="total>0 && chosen.length===total" x-effect="$el.indeterminate=chosen.length>0 && chosen.length<total" @change="chosen=$event.target.checked ? Array.from($el.form.querySelectorAll('[name=job]'), item=>item.value) : []"> Select retryable jobs on this page</label>
-<span aria-live="polite" x-text="chosen.length+' selected'"></span>
-<button class="btn btn-primary" :disabled="!chosen.length">Retry selected…</button>
+{% extends 'base.html' %}{% load static %}{% block page_title %}Queue · {% endblock %}
+{% block content %}
+<script defer src="{% static 'queue-waits.js' %}"></script>
+<script defer src="{% static 'queue-controls.js' %}?v=at6"></script>
+<div class="detail-page processing-queue queue-center">
+  <div class="dashboard-heading">
+    <div><h1 class="page-heading">Queue</h1><p class="detail-help page-purpose">Find processing jobs, follow their progress and inspect attempts.</p></div>
+    <div class="dashboard-actions">
+      <a class="dashboard-button dashboard-button-small" href="{% url 'workers' %}">Worker Manager</a>
+      {% if user.is_staff %}<a class="dashboard-button dashboard-button-small" href="{% url 'queue-retry-history' %}">Bulk retry history</a>{% endif %}
+    </div>
+  </div>
+  {% if notice.pk %}
+    {% url 'job' notice.pk as receipt_job %}
+    {% with encoded=queue_return|urlencode %}
+    {% include 'native/status_notice.html' with level=notice.level title=notice.title body=notice.body href=receipt_job|add:"?queue_return="|add:encoded link="View job" dismiss=True only %}{% endwith %}
+  {% elif notice %}{% include 'native/status_notice.html' with level="info" title="Queue update" body=notice dismiss=True only %}{% endif %}
+  {% include 'native/queue_estimate.html' %}
+  <section class="detail-panel queue-filter-panel">
+    <div class="queue-state-filters" aria-label="Filter by job state">
+      {% for item in state_filters %}<a class="dashboard-button dashboard-button-small{% if item.selected %} dashboard-button-primary{% endif %}" href="{{ item.url }}"{% if item.selected %} aria-current="true"{% endif %}>{{ item.label }}</a>{% endfor %}
+    </div>
+    <form method="get" id="queue-filters" class="queue-filters">
+      <input type="hidden" name="state" value="{{ state }}">
+      <label>Search<input name="q" class="form-control" value="{{ query }}" placeholder="Title, path, album, artist, job UUID"></label>
+      <label>Job type<select name="kind" class="form-select"><option value="">All types</option>{% for key,label in job_types.items %}<option value="{{ key }}"{% if kind == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+      <label>Sort by<select name="sort" class="form-select"><option value="finished" {% if sort == 'finished' %}selected{% endif %}>Unfinished, then latest finish</option><option value="recent" {% if sort == 'recent' %}selected{% endif %}>Newest created</option><option value="priority" {% if sort == 'priority' %}selected{% endif %}>Queue priority</option></select></label>
+      <label>Rows per page<select name="size" class="form-select" data-queue-page-size>{% for option in sizes %}<option value="{{ option }}"{% if size == option %} selected{% endif %}>{{ option }}</option>{% endfor %}</select></label>
+      <div class="dashboard-actions"><button class="dashboard-button dashboard-button-primary">Apply filters</button><a class="dashboard-button" href="{{ clear_url }}">Clear filters</a></div>
+    </form>
+  </section>
+  <div data-sf-connection></div>
+  <section class="detail-panel queue-list-panel" id="job-list" data-live="queue" data-live-queue-groups>
+    <div class="dashboard-panel-heading"><h2>Jobs</h2><p data-live-status role="status" class="detail-help">Live updates connecting…</p></div>
+    <p data-at-draft-message hidden role="status" class="detail-help">A job priority has unsaved changes. Set the priority or discard the draft before closing that row or refreshing rows.</p>
+    {% if user.is_staff %}
+      <form id="queue-bulk-form" method="post" action="{% url 'queue-bulk-retry' %}" data-count-url="{% url 'queue-retry-count' %}">
+        {% csrf_token %}
+        <input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="state" value="{{ state }}"><input type="hidden" name="kind" value="{{ kind }}"><input type="hidden" name="sort" value="{{ sort }}"><input type="hidden" name="size" value="{{ size }}"><input type="hidden" name="cursor" value="{{ cursor }}">
+        <input type="hidden" name="scope_selection" value="">
+        <div data-queue-selection hidden class="queue-selection">
+          <div class="dashboard-actions"><strong data-queue-selected role="status">0 selected</strong><button data-queue-retry class="dashboard-button dashboard-button-primary" type="submit">Retry All Selected</button><button type="button" data-queue-clear class="dashboard-button">Clear selection</button></div>
+          <p class="detail-help" data-queue-selection-note>Live rows are paused while selected. Check the selection before confirming. Only current failed, blocked and cancelled jobs can be retried.</p>
+          <div data-queue-all-offer hidden><span role="status" data-queue-all-message></span> <button data-queue-select-all type="button" class="dashboard-button dashboard-button-small" hidden></button></div>
+        </div>
+        <noscript><p>Select individual eligible jobs and confirm before retrying.</p><button type="submit">Review selected jobs</button></noscript>
+      </form>
+    {% endif %}
+    {% if not state %}<p class="detail-help">Matching running jobs are pinned above the selected page size. Other results follow the chosen sort.</p>{% endif %}
+    <div class="table-responsive"><table class="table queue-table queue-center-table" data-live-rows>
+      <thead><tr>{% if user.is_staff %}<th scope="col" class="queue-check"><label class="rm-check"><input type="checkbox" data-queue-check-all aria-label="Select eligible on page"></label></th>{% endif %}<th scope="col">Job / type</th><th scope="col">State</th><th scope="col">Step / wait</th><th scope="col">Checkpoint</th><th scope="col">Priority / finish</th><th scope="col"><span class="visually-hidden">Quick actions</span></th></tr></thead>
+      {% for job in running %}{% include "native/live_job_row.html" %}{% endfor %}
+      {% for job in page %}{% include "native/live_job_row.html" %}{% empty %}{% if not running %}{% include 'native/queue_empty.html' %}{% endif %}{% endfor %}
+    </table></div>
+    {% include 'native/queue_pager.html' %}
+  </section>
+  <section class="detail-panel queue-help">
+    <details><summary>Queue states, processing estimates and scheduling</summary>
+      <p>Progress is the last saved checkpoint, not elapsed time. Blocked jobs need a prerequisite, configuration change or existing-version resolution. Failed jobs encountered a processing failure; review jobs need a decision. Finished indicates a recorded attempt outcome, cancellation or supersession, not necessarily success.</p>
+      <p>Workers normally take higher priorities first. Every eighth pickup gives the oldest eligible job a turn if its availability time was at least 15 minutes ago. Pauses, initial adoption, retry delays and maintenance restrictions still apply. Sorting only changes the display.</p>
+      <p>Counts are calculated on ordinary navigation and sampled independently of live rows. Nearby numbered links follow signed cursors; changes in processing may shift the results between pages. Select only after resolving the underlying cause of a failure or block. Preparing a bulk retry does not queue jobs; confirmation is required.</p>
+    </details>
+  </section>
 </div>
-<p class="detail-help">Failed, blocked and cancelled current jobs may be retried. Resolve any blocking cause first. Selection is limited to this page; live refresh is paused while selecting. Review the list before confirming.</p>
-{% endif %}
-<div class="table-responsive"><table class="table queue-table"><thead><tr>{% if bulk %}<th>Select</th>{% endif %}<th>Source</th><th>Kind</th><th>State</th><th>Step</th><th>Progress</th><th>Priority</th><th>Finished ({{ display_zone }})</th></tr></thead><tbody data-live-rows>{% for job in page %}{% include "native/live_job_row.html" %}{% empty %}<tr data-live-key="empty"><td colspan="{% if bulk %}8{% else %}7{% endif %}">No jobs</td></tr>{% endfor %}</tbody></table></div>{% if bulk %}</form>{% endif %}<div data-live-key="pager">{% include 'native/pager.html' with filter_key='state' filter_value=state %}</div></div></div>{% endblock %}
-
-
+{% endblock %}

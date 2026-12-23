@@ -1,0 +1,1 @@
+<form method="post" action="{% url 'metadata-request-stop' record.pk %}" data-confirm class="metadata-stop-form">{% csrf_token %}{% if back %}<input type="hidden" name="back" value="{{ back }}">{% endif %}<button class="dashboard-button dashboard-button-danger metadata-danger" type="submit">Stop dispatch</button></form>

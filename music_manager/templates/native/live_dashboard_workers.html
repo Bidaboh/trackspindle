@@ -1,1 +1,49 @@
-{% load music_privacy %}<section class="detail-panel" data-live-key="workers"><div class="album-section-head"><h2>Workers</h2><span class="detail-help">Live checkpoint updates</span></div><div class="worker-grid">{% for worker in workers %}<article class="worker-card"><div class="worker-card-head"><strong>{{ worker.name }}</strong>{% include 'native/status_badge.html' with state=worker.state only %}</div>{% if worker.job_id %}<p><a href="{% url 'job' worker.job_id %}">{% if worker.job.enrichment_track %}{{ worker.job.enrichment_track.title }}{% elif worker.job.edition %}{{ worker.job.edition.title }}{% elif worker.job.enrichment_artist %}{{ worker.job.enrichment_artist.name }}{% else %}{{ worker.job.location.relative_path }}{% endif %}</a></p><p class="detail-help">{{ worker.job.step }} · {{ worker.job.state }}</p>{% include 'native/worker_progress.html' with job=worker.job only %}{% include 'native/wait_reason.html' with job=worker.job only %}{% else %}<p class="detail-help">No assigned job</p>{% endif %}<p class="worker-heartbeat">Last heartbeat: {{ worker.heartbeat }}</p></article>{% empty %}<p>No current workers</p>{% endfor %}</div><p class="detail-help">Progress shows the last saved processing checkpoint, not an estimate of time remaining.</p></section>
+<section class="detail-panel dashboard-panel" data-live-key="workers">
+  <div class="dashboard-panel-heading">
+    <h2>Live workers</h2>
+    <a class="dashboard-button dashboard-button-small" href="{% url 'workers' %}">Open Worker Manager</a>
+  </div>
+  {% if workers %}
+    <p class="detail-help">{{ assigned_workers|length }} with assigned jobs · {{ unassigned_workers|length }} unassigned</p>
+  {% else %}
+    <p>No current workers.</p>
+  {% endif %}
+  {% if assigned_workers %}
+    <div class="worker-grid dashboard-worker-grid">
+      {% for worker in assigned_workers %}
+        <article class="worker-card">
+          <div class="worker-card-head">
+            <strong><span title="{{ worker.name }}">{{ worker.display_name }}</span></strong>
+            {% include 'native/status_badge.html' with state=worker.state only %}
+          </div>
+          <p><a href="{% url 'job' worker.job_id %}">{% if worker.job.enrichment_track %}{{ worker.job.enrichment_track.title }}{% elif worker.job.edition %}{{ worker.job.edition.title }}{% elif worker.job.enrichment_artist %}{{ worker.job.enrichment_artist.name }}{% else %}{{ worker.job.location.relative_path }}{% endif %}</a></p>
+          <p class="detail-help">{{ worker.job.step_label }} · {{ worker.job.state }}</p>
+          {% include 'native/worker_progress.html' with job=worker.job only %}
+          {% include 'native/wait_reason.html' with job=worker.job only %}
+          {% include 'native/worker_task.html' with job=worker.job dashboard_detail=True only %}
+          <p class="worker-heartbeat">Last heartbeat: <time data-relative-time datetime="{{ worker.heartbeat|date:'c' }}" title="{{ worker.heartbeat }}">~{{ worker.heartbeat|timesince }} ago</time></p>
+        </article>
+      {% endfor %}
+    </div>
+  {% elif workers %}
+    <p>No assigned jobs.</p>
+  {% endif %}
+  {% if unassigned_workers %}
+    <details data-live-disclosure="unassigned-workers">
+      <summary>Show unassigned workers ({{ unassigned_workers|length }})</summary>
+      <div class="worker-grid dashboard-worker-grid">
+        {% for worker in unassigned_workers %}
+          <article class="worker-card">
+            <div class="worker-card-head">
+              <strong><span title="{{ worker.name }}">{{ worker.display_name }}</span></strong>
+              {% include 'native/status_badge.html' with state=worker.state only %}
+            </div>
+            <p class="detail-help">No assigned job</p>
+            <p class="worker-heartbeat">Last heartbeat: <time data-relative-time datetime="{{ worker.heartbeat|date:'c' }}" title="{{ worker.heartbeat }}">~{{ worker.heartbeat|timesince }} ago</time></p>
+          </article>
+        {% endfor %}
+      </div>
+    </details>
+  {% endif %}
+  <p class="detail-help">Progress shows the last saved processing checkpoint, not an estimate of time remaining.</p>
+</section>

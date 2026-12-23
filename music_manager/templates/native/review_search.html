@@ -1,0 +1,30 @@
+<section class="detail-panel" id="search-placement" tabindex="-1">
+  <h2>Find another placement</h2>
+  <p>Search adds candidates only. It never approves a placement or edits the source file.</p>
+  {% if can_manual %}<p><a class="dashboard-button dashboard-button-small" data-way-related="Identify manually" href="{% url 'manual-placement' review.pk %}?inbox={{ browse.inbox|urlencode }}">Identify manually</a> Create or reuse a recording at a local position without a provider match.</p>{% endif %}
+  <details id="rd-release" data-default-search{% if suggested_release %} open{% endif %}><summary>Search MusicBrainz by release</summary>
+<form method="post" action="{% url 'review-decision' review.pk %}?inbox={{ inbox|urlencode }}{% if picks %}&amp;pick={{ picks.0.pk }}{% endif %}{% if pair_fields %}&amp;versus={{ picks.1.pk }}{% endif %}" class="detail-candidate">{% csrf_token %}
+
+<label>Release UUID or link <input class="form-control" name="release_id" value="{{ suggested_release }}" placeholder="https://musicbrainz.org/release/…"></label>
+<p class="detail-help">A release link or UUID takes precedence over the album search.</p>
+<label>Album <input class="form-control" name="album" value="{{ prefill.album }}"></label>
+<label>Album artist <input class="form-control" name="album_artist" value="{{ prefill.albumartist }}"></label>
+<label>Release date <input class="form-control" name="date" placeholder="{{ prefill.date }}"></label>
+<label>Disc <input class="form-control" name="disc" type="number" min="1"></label> <label>Track <input class="form-control" name="position" type="number" min="1"></label>
+<button class="dashboard-button" name="action" value="search">Find release placements</button></form>
+</details>
+<details id="rd-recording"><summary>Search MusicBrainz by recording</summary>
+<form method="post" action="{% url 'review-decision' review.pk %}?inbox={{ inbox|urlencode }}{% if picks %}&amp;pick={{ picks.0.pk }}{% endif %}{% if pair_fields %}&amp;versus={{ picks.1.pk }}{% endif %}" class="detail-candidate">{% csrf_token %}
+<label>Title <input class="form-control" name="recording_title" value="{{ prefill.title }}" required></label>
+<label>Artist <input class="form-control" name="recording_artist" value="{{ prefill.artist }}" required></label>
+<button class="dashboard-button" name="action" value="search">Find recordings</button></form></details>
+<details id="rd-local"><summary>Search the local catalog</summary>
+<form method="post" action="{% url 'review-decision' review.pk %}?inbox={{ inbox|urlencode }}{% if picks %}&amp;pick={{ picks.0.pk }}{% endif %}{% if pair_fields %}&amp;versus={{ picks.1.pk }}{% endif %}" class="detail-candidate">{% csrf_token %}
+<label>Track <input class="form-control" name="title" value="{{ prefill.title }}"></label>
+<label>Album <input class="form-control" name="album" value="{{ prefill.album }}"></label>
+<label>Album artist <input class="form-control" name="album_artist" value="{{ prefill.albumartist }}"></label>
+<label>Or internal track UUID <input class="form-control" name="local_track"></label>
+<button class="dashboard-button" name="action" value="local_search">Find local placements</button></form></details>
+
+</section>
+{% include 'native/discogs_panel.html' %}

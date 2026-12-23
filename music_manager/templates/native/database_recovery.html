@@ -1,0 +1,19 @@
+{% load music_privacy %}
+{% if last_restore %}
+<section class="detail-panel" id="db-recovery">
+  <div class="section-head flex-wrap"><h2 class="m-0">After restore</h2>
+    <a class="dashboard-button dashboard-button-small" href="?tab=storage#safety-copies">Safety backup</a>
+  </div>
+  <p class="mt-2">Last completed restore · {{ last_restore.created_at }} · <code data-backup-id>{{ last_restore.details.id }}</code></p>
+  {% if last_restore.details.inventory_required %}
+    <strong>{{ last_restore.details.phase }} · {{ last_restore.details.inventory_roles|length }} of 3 directories</strong>
+    <progress class="w-100" aria-label="Permanent inventory" value="{{ last_restore.details.inventory_roles|length }}" max="3"></progress>
+    <p>Processing stays paused while pre-share, share and Jellyfin are checked. An interrupted inventory starts again on restart.</p>
+    {% if control.adoption_error %}{% include 'native/status_notice.html' with level="warning" title="Permanent inventory needs attention" body=control.adoption_error|safe_diagnostic detail="Check restored paths and mounts. Discovery retries automatically." watch="inventory" only %}{% endif %}
+  {% elif last_restore.details.inventory_roles %}
+    <p>Permanent inventory complete. This checks file locations. Queued audio analysis runs separately.</p>
+  {% else %}<p>Inventory status unavailable for this older restore.</p>{% endif %}
+  {% if open_intents %}{% url 'system' as system_url %}{% include 'native/status_notice.html' with level="warning" title="File operations need attention" body="Pending or conflicting operations remain." href=system_url|add:"?tab=recovery" link="Inspect recovery options" watch="file-operations" only %}{% endif %}
+  {% if control.paused and not last_restore.details.inventory_required %}<p>Processing remains paused. Check <a href="{% url 'system' %}">System</a> before manually resuming on the <a href="{% url 'dashboard' %}">Dashboard</a>.</p>{% endif %}
+</section>
+{% endif %}

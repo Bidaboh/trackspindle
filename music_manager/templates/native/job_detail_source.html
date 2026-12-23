@@ -1,0 +1,19 @@
+<section class="job-detail-evidence-section">
+  <h2>Identity &amp; source</h2>
+  <div class="job-detail-source-grid">
+    <div>
+      {% if job.location %}<h3 class="h6">Recorded source observation</h3><dl class="job-detail-facts"><dt>Location</dt><dd class="text-break">{{ job.location.root }}/{{ job.location.relative_path }}</dd><dt>Storage role</dt><dd>{{ job.location.role }}</dd><dt>Job generation</dt><dd>{{ job.generation }}</dd></dl><p class="detail-help">The recorded source observation is not proof that the file is still present or unchanged. Playback checks the source again.</p>{% endif %}
+      {% if track %}<p>Associated track: <span class="text-break">{{ track }}</span></p><a class="dashboard-button" href="{% url 'catalog' %}?track={{ track|urlencode }}">Audio Locations</a>{% endif %}
+      {% if job.edition_id %}<p><a class="dashboard-button" href="{% url 'album' job.edition_id %}">View album · {{ job.edition.title }}</a></p>{% endif %}
+      {% if job.enrichment_artist_id %}<p><a class="dashboard-button" href="{% url 'artist' job.enrichment_artist_id %}">View artist · {{ job.enrichment_artist.name }}</a></p>{% endif %}
+      {% if review %}<p><a class="dashboard-button" href="{% url 'review' review %}">{% if review_decision_required %}Open Review{% elif review_state == 'approved' %}View approved review{% else %}View Review{% endif %}</a>{% if review_state_label %} <span class="detail-help">{{ review_state_label }}</span>{% endif %}</p>{% endif %}
+    </div>
+    {% if job.result.analysis.tags %}<div>{% with analysis=job.result.analysis %}<h3 class="h6">Original file tags (processing-time evidence)</h3><dl class="row">
+<dt class="col-sm-3">Artist</dt><dd class="col-sm-9 text-break">{{ analysis.tags.artist|join:", "|default:"Unknown" }}</dd>
+<dt class="col-sm-3">Album</dt><dd class="col-sm-9 text-break">{{ analysis.tags.album|join:", "|default:"Unknown" }}</dd>
+<dt class="col-sm-3">Title</dt><dd class="col-sm-9 text-break">{{ analysis.tags.title|join:", "|default:"Unknown" }}</dd>
+</dl>
+{% endwith %}</div>{% endif %}
+  </div>
+  {% include 'native/acoustic_summary.html' with evidence=job.result.analysis.acoustic_summary only %}
+</section>

@@ -1,11 +1,12 @@
-<details class="detail-panel audio-inspection" data-player="{{ player }}" hx-history="false">
+<details class="detail-panel audio-inspection" data-player="{{ player }}" hx-history="false"{% if inspection_open %} open{% endif %}>
 <summary class="text-break"><strong>Waveform and spectrum</strong>{% if source_label %} · {{ source_label }}{% endif %}</summary>
 <p class="mt-2">Inspect a channel of the original audio. An excerpt can miss changes elsewhere. These plots cannot establish lossless quality or change a scanner verdict.</p>
 <form action="{{ inspection_url }}" method="post" class="d-flex flex-wrap gap-2 align-items-end">
 {% csrf_token %}
+{% if inspection_source %}<input type="hidden" name="expected_generation" value="{{ inspection_source.generation }}"><input type="hidden" name="expected_asset" value="{{ inspection_source.asset_id|default_if_none:'' }}"><input type="hidden" name="expected_track" value="{{ inspection_source.track_id|default_if_none:'' }}"><input type="hidden" name="expected_signature" value="{{ inspection_source.signature }}">{% endif %}
 <label>Start (seconds)<input type="number" class="form-control" name="start" min="0" step="0.001" value="0" required style="width:9rem"></label>
 <label>Window<select class="form-select" name="seconds"><option value="0.25">250 ms</option><option value="1">1 s</option><option value="5" selected>5 s</option><option value="10">10 s</option></select></label>
-<label>Channel<select class="form-select" name="channel"><option value="0">1</option></select></label>
+<label>Channel<select class="form-select" name="channel">{% if inspection_channels %}{% for channel in inspection_channels %}<option value="{{ forloop.counter0 }}">{{ channel }}</option>{% endfor %}{% else %}<option value="0">1</option>{% endif %}</select></label>
 <button type="submit" disabled>Inspect</button>
 {% if player %}<button type="button" data-current>At playhead</button>{% endif %}
 </form>

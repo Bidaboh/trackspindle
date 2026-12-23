@@ -1,0 +1,24 @@
+{% extends 'base.html' %}{% load static %}{% block content %}
+<link rel="stylesheet" href="{% static 'naming.css' %}">
+<section class="detail-panel dn" data-naming-review aria-labelledby="dn-review-title">
+<h1 id="dn-review-title">{% if clearing %}Clear {{ label }} override?{% else %}Save {{ label }} layout?{% endif %}</h1>
+<p>Only new {{ label }} outputs use this policy. Nothing moves or gets renamed. Other destinations and publication quality settings stay unchanged.</p>
+<div class="dn-pair">
+<div><h2>Current · {{ current.preset|capfirst }}</h2><p>{{ active.origin }}</p>{% include 'native/naming_rule.html' with rule=current %}</div>
+<div><h2>Proposed · {{ proposed.preset|capfirst }}</h2><p>{{ proposed_origin }}</p>{% include 'native/naming_rule.html' with rule=proposed %}</div>
+</div>
+{% if clearing %}<p class="dn-warning">This removes the saved policy. Unsaved editor changes will be discarded.</p>{% endif %}
+{% include 'native/naming_impact.html' %}
+<p class="small">Fictional examples only. These do not check existing files, collisions or publication eligibility. {% if role == 'share' %}Example profile · {{ profile }}. This layout applies across Share profiles.{% endif %}</p>
+{% include 'native/naming_paths.html' %}
+<p>Confirmation expires after 15 minutes. Processing and settings are checked again at save.</p>
+{% if blockers %}<p role="alert" class="dn-warning">{{ blockers|join:" " }}</p>{% endif %}
+<form data-cf-final data-cf-status="{% url 'naming-settings' role %}" method="post" action="{% url 'naming-settings' role %}" class="dn-inline">{% csrf_token %}
+<input type="hidden" name="expected" value="{{ expected }}">
+<input type="hidden" name="ticket" value="{{ ticket }}">
+<input type="hidden" name="profile" value="{{ profile }}">
+<input type="hidden" name="clear" value="{% if clearing %}1{% else %}0{% endif %}">
+{% for key,value in draft.items %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+<button class="dashboard-button" data-back name="action" value="back">Back to editor</button>
+<button class="dashboard-button dashboard-button-primary" name="action" value="save" {% if blockers %}disabled{% endif %}>{% if clearing %}Confirm clear override{% else %}Confirm save layout{% endif %}</button>
+</form></section>{% endblock %}

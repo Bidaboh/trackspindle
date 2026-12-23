@@ -1,0 +1,8 @@
+{% if recurring %}
+<details class="er-history" data-live-disclosure="recurring-attempts">
+  <summary>Repeated failures in attempt history{% if recurring.stamp %} · {{ recurring.stamp|date:"M j, Y H:i T" }}{% endif %}</summary>
+  <p>Categories with at least two failed attempts in the recorded statistics. Multiple attempts can belong to one job, including a job that later succeeded. {% if not recurring.stamp %}Count time unavailable.{% endif %}</p>
+  <ul>{% for category,count in recurring.groups %}<li>{{ category }} · {{ count }} failed attempts</li>{% endfor %}</ul>
+  <a href="{% url 'statistics' %}?tab=processing">Processing statistics</a> · <a href="{% url 'queue' %}?state=failed">Jobs currently marked failed</a>
+</details>
+{% endif %}

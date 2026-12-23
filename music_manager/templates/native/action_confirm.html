@@ -1,13 +1,17 @@
-{% extends 'base.html' %}{% block content %}
-<section class="detail-panel confirmation-panel" id="action-confirmation">
+{% extends 'base.html' %}{% block page_title %}{{ title }} · {% endblock %}{% block content %}
+<section class="detail-panel confirmation-panel" id="action-confirmation"{% if full_review %} data-full-review{% endif %}>
+<div class="cf-label">{% if entry_error %}Check your entry{% elif restore_review %}Step 2 of 2 · Final replacement confirmation{% elif danger %}Review carefully{% else %}Review action{% endif %}</div>
 <h1 id="confirmation-title">{{ title }}</h1>
-<p>{{ effect }}</p><p class="text-body-secondary small text-break">Target: {{ subject }}</p>
-{% if choices %}<dl>{% for key, value in choices %}<dt>{{ key }}</dt><dd class="text-break">{{ value }}</dd>{% endfor %}</dl>{% endif %}
-<p>Confirm only if this is the intended action. The server will check current state again before accepting it.</p>
-<form method="post" action="{{ destination }}">{% csrf_token %}
+{% if entry_error %}<p role="alert">{{ entry_error }}</p><a data-dismiss-confirm href="{{ cancel_url }}">{{ return_label|default:"Return to the field" }}</a>
+{% else %}<p class="text-break"><strong>Target</strong> · {{ subject }}</p>
+{% include 'native/confirmation_effect.html' %}
+{% if choices %}<dl class="cf-choices">{% for key, value in choices %}<dt>{{ key }}</dt><dd class="text-break"{% if request.resolver_match.url_name == "metadata-facts" %} style="white-space:pre-wrap"{% endif %}>{{ value }}</dd>{% endfor %}</dl>{% endif %}
+<p>This confirmation expires after 15 minutes.{% if prior_preview %} The original review must also still be valid. Opening this page does not extend its deadline.{% endif %} Current conditions are checked again when you confirm.</p>
+<p class="detail-help">If the connection drops after you confirm, <a href="{{ status_url }}">check current status</a> before submitting again.</p>
+<form data-cf-final data-cf-status="{{ status_url }}" method="post" action="{{ destination }}">{% csrf_token %}
 {% for key, values in fields %}{% for value in values %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}{% endfor %}
 <input type="hidden" name="_approval" value="{{ ticket }}">
-<div class="detail-action-bar"><button type="submit" class="btn btn-primary">{{ title }}</button><a data-dismiss-confirm href="{{ cancel_url }}">Cancel</a></div>
-</form>
+<div class="cf-actions"><a class="btn btn-outline-secondary" data-dismiss-confirm href="{{ cancel_url }}">{% if restore_review %}Return without restoring{% else %}Cancel{% endif %}</a><button type="submit" class="btn {% if danger %}btn-danger{% else %}btn-primary{% endif %}">{{ action_label }}</button></div>
+</form>{% endif %}
 </section>
 {% endblock %}

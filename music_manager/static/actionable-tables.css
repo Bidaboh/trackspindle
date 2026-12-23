@@ -1,0 +1,67 @@
+/* Scoped to actionable records. Keep native controls and grouped columns. */
+#main-content :is([data-at-actions],.at-jump,[data-at-toggle],[data-at-bar])[hidden] {display:none!important}
+#main-content [data-at-actions] {flex-wrap:wrap;min-width:0;max-width:100%;scroll-margin-block:6rem}
+#main-content [data-at-actions]:focus {outline:3px solid var(--bs-emphasis-color);outline-offset:3px}
+#main-content .at-jump {min-height:44px;margin-block:.6rem;white-space:normal}
+#main-content :is([data-at-bar],.ri-toolbar) {display:flex;flex-wrap:wrap;align-items:center;gap:.65rem}
+#main-content :is([data-at-bar],.ri-toolbar):has(input:checked,input:indeterminate) {padding:.65rem;border-radius:.5rem;background:var(--bs-primary-bg-subtle)}
+#main-content :is([data-at-actions],.ri-toolbar,[data-at-bar]) :is(button,label) {min-height:44px;white-space:normal;overflow-wrap:anywhere}
+#main-content :is([data-at-bar],.ri-toolbar) label {display:inline-flex;align-items:center;gap:.5rem}
+#main-content :is([data-at-bar],.ri-toolbar) label[hidden] {display:none!important}
+#main-content :is([data-at-toggle],[data-library-toggle],[data-more],[data-metadata-toggle],[data-job-attempt-toggle],[data-queue-expand]) {white-space:nowrap;min-height:44px}
+#main-content :is([data-at-row],[data-account],[data-library-row],[data-metadata-row],[data-job-attempt-row],[data-queue-row]) {cursor:pointer}
+#main-content tr:is([data-at-row],[data-account],[data-library-row],[data-metadata-row],[data-queue-row]):hover > :is(td,th) {--bs-table-bg-state:var(--bs-tertiary-bg)}
+#main-content tr:has(.review-choice:checked) > :is(td,th) {--bs-table-bg-state:var(--bs-primary-bg-subtle)}
+#main-content tr:has(button[aria-expanded=true]) > :first-child {box-shadow:inset .22rem 0 var(--bs-primary)}
+#main-content .at-reason {font-size:.83rem;color:var(--bs-secondary-color);white-space:normal;overflow-wrap:anywhere}
+@media(max-width:899px){
+  #main-content [data-at-actions] {gap:.45rem;width:100%}
+  #main-content [data-at-actions] > button {flex:1 1 auto}
+  #main-content .at-jump {width:100%}
+}
+@media(forced-colors:active){
+  #main-content tr:has(.review-choice:checked) {outline:2px solid Highlight;outline-offset:-2px}
+}
+
+#main-content .rm-cards [data-queue-row] .queue-expand[aria-expanded]::after {content:none}
+#main-content .ri .ri-buttons .ri-actions {flex-wrap:wrap}
+#main-content .ri .ri-choice .at-reason {display:block;font-size:.75rem}
+#main-content .ri .ri-selectable thead th:first-child {width:3.6rem}
+#main-content .ri .ri-extra[hidden],#main-content .ri [data-clear][hidden],#main-content #system-actions button[hidden] {display:none!important}
+#main-content #system-selection .rm-check {display:inline-flex;min-height:44px;min-width:44px;justify-content:center;align-items:center}
+
+#main-content tr[data-at-native] {cursor:pointer}
+#main-content [data-at-detail] > summary {padding-block:.5rem;min-height:44px;overflow-wrap:anywhere}
+#main-content [data-at-detail] code {overflow-wrap:anywhere;white-space:normal}
+#main-content .profile-center .profile-table .library-actions {flex-wrap:wrap}
+#main-content [data-library-context] :is(p,code) {overflow-wrap:anywhere}
+
+#main-content .db-line details[open] .at-open,#main-content .db-line details:not([open]) .at-close {display:none}
+#main-content .db-line summary {min-height:44px}
+#main-content .at-results :is(td,th) {overflow-wrap:anywhere}
+#main-content .at-results a {display:inline-block;padding-block:.4rem}
+#main-content [data-metadata-expanded][hidden],#main-content [data-job-attempt-extra][hidden] {display:none!important}
+
+#main-content :is(.at-pager,.job-detail-pager,.queue-page-links) {display:flex;align-items:center;flex-wrap:wrap;gap:.4rem;min-width:0;max-width:100%}
+#main-content .at-pager {margin-block:.75rem}
+#main-content :is(.at-pager,.job-detail-pager,.queue-page-links) > :is(button,a,[aria-current=page]) {white-space:nowrap;overflow-wrap:normal;flex:none;min-width:44px;min-height:44px;display:inline-flex;align-items:center;justify-content:center}
+#main-content .at-pager > a:not(.dashboard-button) {padding-inline:.4rem}
+#main-content .at-results :is(th,td) small {max-width:100%}
+@media(max-width:599px) {
+  #main-content :is(.at-pager,.job-detail-pager,.queue-page-links) {gap:.3rem}
+  #main-content .at-pager > .detail-help {flex-basis:100%;order:1}
+}
+
+#main-content .queue-quick-panel [data-at-discard][hidden] {display:none!important}
+#main-content .queue-quick-panel [data-at-dirty] {border-color:var(--bs-warning-text-emphasis)}
+#main-content .queue-quick-panel :is(button,a.dashboard-button) {min-height:44px}
+#main-content .queue-quick-panel .dashboard-actions {flex-wrap:wrap}
+#main-content .ri .ri-list td.ri-choice .at-reason {max-width:3.4rem}
+#main-content [data-at-actions] button[hidden] {display:none!important}
+
+#main-content .queue-check .rm-check {display:inline-flex;min-height:44px;min-width:44px;align-items:center;justify-content:center}
+#main-content .ri .ri-list .ri-choice label {display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px}
+#main-content .ri .ri-list .ri-choice {padding-inline:.15rem}
+#main-content .queue-toggle-cell .queue-expand {min-width:5.3rem}
+#main-content .queue-center-table th.queue-toggle-cell {white-space:nowrap}
+#main-content .at-results caption {caption-side:top}

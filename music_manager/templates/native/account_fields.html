@@ -1,0 +1,8 @@
+{% for field in form %}
+  <div class="account-field {% if field.errors %}invalid{% endif %}">
+    {{ field.label_tag }}
+    {{ field }}
+    {% if field.errors %}<div role="alert">{{ field.errors }}</div>{% endif %}
+    {% if field.help_text %}<div class="detail-help" id="{{ field.auto_id }}_helptext">{{ field.help_text|safe }}</div>{% endif %}
+  </div>
+{% endfor %}

@@ -16,6 +16,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.http import HttpResponseForbidden
 from django.shortcuts import redirect, render
+from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from . import cleanup, retention
@@ -128,7 +129,7 @@ def review(request):
     except (ValueError,TypeError,KeyError,IndexError,ValidationError) as exc:
         return render(request,'native/recovery_cleanup_confirm.html',{
             'section':'system','error':diagnostic(exc) or 'Selection expired or invalid. Return to System.'},status=409)
-    return redirect('system')
+    return redirect(reverse('system') + '?tab=cleanup#cleanup-batches')
 
 
 def latest():

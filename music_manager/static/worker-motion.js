@@ -7,17 +7,19 @@
   const valid = new Set(['system', 'on', 'off']);
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
   const supported = typeof Element.prototype.animate === 'function';
-  let preference = 'system';
+  let preference = 'on';
+  let explicitChoice = false;
   let animationFailed = false;
   try {
     const saved = window.localStorage.getItem(key);
-    if (valid.has(saved)) preference = saved;
+    if (valid.has(saved)) { preference = saved; explicitChoice = true; }
   } catch (_) {
     // Browser storage is optional; in-memory preference still works.
   }
   const active = new Map();
   const selector = '.worker-progress.is-playing';
-  const effective = () => supported && !animationFailed && (preference === 'on' || (preference === 'system' && !reduced.matches));
+  const pausedByPreference = () => document.documentElement.dataset.akMotion === 'reduce';
+  const effective = () => !pausedByPreference() && supported && !animationFailed && ((preference === 'on' && (explicitChoice || !reduced.matches)) || (preference === 'system' && !reduced.matches));
 
   function phaseFor(id) {
     let hash = 0;
@@ -80,8 +82,9 @@
   function updateControls() {
     const enabled = effective();
     let message = enabled ? (active.size ? 'Animated continuously · '+active.size+' active indicators' : 'Enabled for running jobs') : 'Animation off';
-    if (!supported || animationFailed) message = 'Animation unavailable in this browser';
-    else if (!enabled && preference === 'system' && reduced.matches) message = 'Reduced motion requested by your system';
+    if (pausedByPreference()) message = 'Motion reduced by Accessibility preferences';
+    else if (!supported || animationFailed) message = 'Animation unavailable in this browser';
+    else if (!enabled && (preference === 'system' || !explicitChoice) && reduced.matches) message = 'Reduced motion requested by your system';
     document.querySelectorAll('[data-worker-motion-control]').forEach(control => {
       control.hidden = false;
       const select = control.querySelector('[data-worker-motion-preference]');
@@ -91,7 +94,28 @@
     });
   }
 
+  const fills = new Map();
+  function updateFills() {
+    const seen = new Set();
+    document.documentElement.dataset.workerMotion=effective()?'on':'off';
+    for (const widget of document.querySelectorAll('[data-worker-job]')) {
+      const fill=widget.querySelector('.worker-fill'), progress=widget.querySelector('progress');
+      if (!fill || !progress) continue;
+      const key=widget.dataset.workerJob, value=progress.value;
+      seen.add(key);
+      const previous=fills.get(key);
+      if (effective() && previous && previous.node!==fill && previous.value!==value) {
+        fill.style.transition='none';fill.style.width=previous.value+'%';
+        // Establish the old displayed width before animating to the new checkpoint.
+        void fill.offsetWidth;fill.style.transition='';
+      }
+      fill.style.width=value+'%';
+      fills.set(key,{node:fill,value});
+    }
+    for (const key of fills.keys()) if (!seen.has(key)) fills.delete(key);
+  }
   function sync() {
+    updateFills();
     const enabled = effective() && !document.hidden;
     for (const [widget, animations] of active) {
       if (!enabled || !widget.isConnected || !widget.matches(selector)) stop(widget, animations);
@@ -112,17 +136,20 @@
     const field = event.target;
     if (!field.matches('[data-worker-motion-preference]') || !valid.has(field.value)) return;
     preference = field.value;
+    explicitChoice = true;
     animationFailed = false;
     try { window.localStorage.setItem(key, preference); } catch (_) {}
     sync();
   });
   window.addEventListener('storage', event => {
     if (event.key !== key && event.key !== null) return;
-    preference = valid.has(event.newValue) ? event.newValue : 'system';
+    explicitChoice = valid.has(event.newValue);
+    preference = explicitChoice ? event.newValue : 'on';
     sync();
   });
   if (typeof reduced.addEventListener === 'function') reduced.addEventListener('change', sync);
   else reduced.addListener(sync);
+  document.addEventListener('trackspindle:motion', sync);
   document.addEventListener('visibilitychange', sync);
   // Poll swaps replace the enclosing queue/worker/status/child-job panels.
   // Do not bind a second timer to those fragments or wait for a new percent.

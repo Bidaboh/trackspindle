@@ -5,8 +5,7 @@ TrackSpindle uses Semantic Versioning 2.0.0
 series 0.1.0 and first private candidate version 0.1.0-alpha.1. The root
 VERSION file is the authoritative product version for the committed source;
 it is copied into the application image and displayed in About. Source
-version assignment does not create a Git tag or published image. Public
-main remains an untagged development revision until release authorization.
+version assignment does not create a Git tag or published image. Alpha.1 is published. Alpha.2 remains a private candidate.
 
 ## Numbering
 
@@ -27,18 +26,18 @@ main remains an untagged development revision until release authorization.
 
 ## Git, GHCR and installation
 
-For a future authorized public release of version 0.1.0-alpha.1:
+For a future authorized public release of version 0.1.0-alpha.2:
 
 | Artifact | Example (not an existing release) |
 | --- | --- |
-| Git tag and GitHub release | v0.1.0-alpha.1, marked pre-release |
-| GHCR exact image version | ghcr.io/bidaboh/trackspindle:0.1.0-alpha.1 |
+| Git tag and GitHub release | 0.1.0-alpha.2, marked pre-release |
+| GHCR exact image version | ghcr.io/bidaboh/trackspindle:0.1.0-alpha.2 |
 | Platform | linux/amd64 |
-| OCI version and revision | 0.1.0-alpha.1 and exact source commit |
+| OCI version and revision | 0.1.0-alpha.2 and exact source commit |
 | Install/update identity | ghcr.io/bidaboh/trackspindle@sha256: followed by the actual published digest |
 
 Use the same approved version string in release notes and image metadata,
-with v prefixed only for the Git tag. Do not silently reassign published
+including the Git tag without a prefix. Do not silently reassign published
 version tags or rebuild and substitute different binary bytes. A private
 candidate has its own unique local tag, commit, platform, image ID and
 checksums; the version label is taken from the selected commit's VERSION file; an

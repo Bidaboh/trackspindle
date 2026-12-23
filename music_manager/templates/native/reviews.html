@@ -1,31 +1,120 @@
-{% extends 'base.html' %}{% block content %}
-<div class="detail-page"><h1>Reviews</h1>
-{% if notice %}<p role="status" class="alert alert-success">{{ notice }}</p>{% endif %}
-<p>Open a file to compare placements or listen to the source. Related edition reviews let you select a specific track for each file.</p>
-{% if sweeping %}<p class="alert alert-warning">Checking pending sources. Decisions are temporarily disabled.</p>{% endif %}
-<form method="get" class="review-bulk">
-<label>File path <input type="search" name="q" value="{{ query }}"></label>
-<label>State <select name="state"><option>{{ state }}</option><option>pending</option><option>approved</option><option>resolved</option><option>source_missing</option><option>dismissed</option><option>retrying</option></select></label>
-<label>Source or step <select name="kind"><option value="">All</option>
-<option value="identity" {% if kind == 'identity' %}selected{% endif %}>Raw identification</option>
-<option value="quality" {% if kind == 'quality' %}selected{% endif %}>Quality review</option>
-<option value="adopt" {% if kind == 'adopt' %}selected{% endif %}>Existing library</option></select></label>
-<button>Filter</button><a href="{% url 'reviews' %}">Reset</a></form>
-<section class="detail-panel">
-<form method="post" action="{% url 'review-bulk' %}" x-data="{chosen:[], total:{{ page|length }}}">
-{% csrf_token %}
-{% if bulk and page %}
-<div class="review-bulk">
-<label><input class="review-choice" type="checkbox" :checked="chosen.length===total" x-effect="$el.indeterminate=chosen.length>0 && chosen.length<total" @change="chosen=$event.target.checked ? Array.from($el.form.querySelectorAll('[name=review]'), item=>item.value) : []"> Select page</label>
-<span aria-live="polite" x-text="chosen.length+' selected'"></span>
-<button name="action" value="retry" :disabled="!chosen.length">Retry selected…</button>
-<button name="action" value="dismiss" :disabled="!chosen.length">Dismiss selected…</button>
-</div><p class="detail-help">Selection applies to this page only. You can check the list before confirming.</p>
-{% endif %}
-<div class="table-responsive"><table class="table review-list"><thead><tr>{% if bulk %}<th>Select</th>{% endif %}<th>File</th><th>Reason</th><th>State</th></tr></thead>
-<tbody>{% for review in page %}<tr>
-{% if bulk %}<td><input class="review-choice" type="checkbox" name="review" x-model="chosen" value="{{ review.pk }}" aria-label="Select {{ review.job.location.relative_path }}"></td>{% endif %}
-<td><a href="{% url 'review' review.pk %}">{{ review.job.location.relative_path }}</a><br><small>{{ review.job.location.role }}{% if review.job.kind == 'adopt' %} · Read-only adoption{% endif %}</small></td>
-<td>{{ review.reason }}</td><td class="text-nowrap">{% include 'native/status_badge.html' with state=review.state only %}</td></tr>
-{% empty %}<tr><td colspan="{% if bulk %}4{% else %}3{% endif %}">No matching reviews.</td></tr>{% endfor %}</tbody></table></div>
-</form>{% include 'native/pager.html' %}</section></div>{% endblock %}
+{% extends 'base.html' %}
+{% load static %}
+{% block page_title %}Reviews · {% endblock %}
+{% block content %}
+<script defer src="{% static 'review-inbox.js' %}?v=identity1"></script>
+<div class="detail-page ri">
+  <div class="section-head flex-wrap mb-3">
+    <div><h1 class="page-heading m-0">Reviews</h1><p class="detail-help page-purpose">Compare candidates and resolve tracks that need a decision.</p></div>
+    <a href="{% url 'reviews' %}" class="dashboard-button dashboard-button-small" title="All pending cases">Pending<span data-nav-count="reviews"></span></a>
+  </div>
+  {% if notice.action == 'retry' %}
+    {% include 'native/status_notice.html' with level="info" title="Analysis queued" body="Files submitted for analysis · "|add:notice.count detail="Processing and quality checks still apply." href="?state=retrying" link="View retrying reviews" dismiss=True only %}
+  {% elif notice.action == 'dismiss' %}
+    {% include 'native/status_notice.html' with level="success" title="Reviews dismissed" body="Reviews closed · "|add:notice.count detail="Their jobs were blocked. Files and history were kept." href="?state=dismissed" link="View dismissed reviews" dismiss=True only %}
+  {% elif notice %}{% include 'native/status_notice.html' with level="info" title="Review update" body=notice dismiss=True only %}{% endif %}
+  {% if sweeping %}{% include 'native/status_notice.html' with level="progress" title="Checking pending review sources" body="Decisions and previews are temporarily unavailable. Unavailable cases leave Pending and remain in history." href=request.get_full_path link="Reload inbox after the check" only %}
+  {% elif state == 'source_missing' %}{% include 'native/status_notice.html' with level="info" title="Source unavailable" body="These cases left Pending because their source could not be used. Inspect case history before assuming a file was deleted."  only %}{% endif %}
+  {% if request.user.is_staff and not sweeping %}
+  <form class="dashboard-actions flex-wrap" method="post" action="{% url 'reconsider' %}?inbox={{ inbox|urlencode }}">{% csrf_token %}
+    <a class="dashboard-button dashboard-button-small" href="{% url 'reconsider' %}">Reconsider Identification</a>
+    {% if previews.filtered %}<button class="dashboard-button dashboard-button-small" name="scope" value="filtered">Preview filtered identities</button>{% endif %}
+    {% if previews.changed %}<button class="dashboard-button dashboard-button-small" name="scope" value="changed">Preview identities with new evidence</button>{% endif %}
+    {% if previews.all %}<button class="dashboard-button dashboard-button-small" name="scope" value="all">Preview all pending identities</button>{% endif %}
+  </form>
+  <p class="detail-help mb-3">
+    {% if not previews.all %}No identity reviews are pending. For a quality review, choose Open review to inspect the audio checks.
+    {% else %}
+      {% if state == 'pending' and not previews.filtered %}No pending identity reviews match these filters. {% endif %}
+      Identity previews exclude quality reviews. The all-pending and new-evidence previews ignore inbox filters.
+      {% if not previews.changed %}No pending identities have new evidence.{% endif %}
+    {% endif %}
+  </p>
+  {% endif %}
+  <form method="get" class="detail-panel ri-filters">
+    {% if grouped %}<input type="hidden" name="group" value="folder">{% endif %}
+    <label>File path<input class="form-control" name="q" type="search" value="{{ query }}" placeholder="Search file or folder"></label>
+    <label>State<select class="form-select" name="state">{% for key,label in states %}<option value="{{ key }}"{% if key == state %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>Review type<select class="form-select" name="kind">{% for key,label in kinds %}<option value="{{ key }}"{% if key == kind %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>Sort by<select class="form-select" name="order"><option value="newest">Newest first</option><option value="oldest"{% if order == 'oldest' %} selected{% endif %}>Oldest first</option></select></label>
+    <label>Rows per page<select class="form-select" name="size">{% for n in sizes %}<option{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+    <div class="ri-actions"><button class="dashboard-button dashboard-button-primary">Apply filters</button><a class="dashboard-button" href="{% url 'reviews' %}">Reset to pending</a></div>
+  </form>
+  <section class="detail-panel">
+    <div class="section-head flex-wrap">
+      <h2 class="m-0">{{ state_label }} · {{ page|length }} on this page</h2>
+      <nav class="ri-actions" aria-label="Review layout">
+        <a href="{{ flat_url }}" class="dashboard-button dashboard-button-small{% if not grouped %} dashboard-button-primary{% endif %}"{% if not grouped %} aria-current="page"{% endif %}>Inbox</a>
+        <a href="{{ folder_url }}" class="dashboard-button dashboard-button-small{% if grouped %} dashboard-button-primary{% endif %}"{% if grouped %} aria-current="page"{% endif %}>By folder</a>
+      </nav>
+    </div>
+    {% if grouped %}<p class="detail-help">Original folders on this page, in order of first appearance. A folder can span pages and does not establish album identity. Collapsing keeps selections.</p>{% endif %}
+    {% if page %}
+    <form method="post" id="review-inbox" action="{% url 'review-bulk' %}?inbox={{ inbox|urlencode }}" data-limit="{{ limit }}">
+      {% csrf_token %}
+      {% if eligible %}
+        <div class="ri-toolbar">
+          <label hidden data-select-all><input type="checkbox" class="review-choice"> {% if eligible > limit %}Select up to {{ limit }} in page order{% else %}Select eligible on page{% endif %}</label>
+          <span aria-live="polite" data-count></span>
+          <div class="ri-actions" data-actions>
+            <button hidden type="button" class="dashboard-button dashboard-button-small" data-clear>Clear selection</button>
+            {% if previews.selectable %}<span data-selected-preview><button class="dashboard-button dashboard-button-small" type="submit" formaction="{% url 'reconsider' %}?inbox={{ inbox|urlencode }}" name="scope" value="selected">Reconsider selected identities…</button></span>{% endif %}
+            <button class="dashboard-button dashboard-button-small" type="submit" name="action" value="retry">Retry selected…</button>
+            <button class="dashboard-button dashboard-button-small" type="submit" name="action" value="dismiss">Dismiss selected…</button>
+          </div>
+        </div>
+        <p class="detail-help">Eligibility here covers retry and dismissal. Up to {{ limit }} on this page, including collapsed folders. Changing the view or page clears selection. Check the list before confirming.</p>
+      {% elif bulk %}<p class="detail-help">No cases on this page are eligible for bulk decisions. Open a case to inspect its current source and status.</p>{% endif %}
+      {% for group in groups %}
+        {% if grouped %}
+          <details open class="ri-group">
+            <summary>{{ group.role|capfirst }}{% if group.role %} / {% endif %}{{ group.folder }} <span>· {{ group.rows|length }} on page</span> <span data-selected></span></summary>
+        {% endif %}
+        <table class="table ri-list{% if eligible %} ri-selectable{% endif %}" aria-label="{{ state_label }} reviews{% if grouped %} in {{ group.folder }}{% endif %}">
+          <thead><tr>
+            {% if eligible %}<th scope="col"><span class="visually-hidden">Select</span></th>{% endif %}
+            <th scope="col">File / source</th><th scope="col">Reason / type</th><th scope="col">Opened</th><th scope="col" class="text-end">Actions</th>
+          </tr></thead>
+          {% for row in group.rows %}
+          <tbody id="case-{{ row.pk }}" tabindex="-1">
+            <tr data-at-row>
+              {% if eligible %}<td class="ri-choice">{% if row.eligible %}<label class="rm-check"><input type="checkbox" class="review-choice" name="review" value="{{ row.pk }}"{% if row.pk in previews.selectable %} data-identity{% endif %} aria-label="Select {{ row.filename }}"></label>{% else %}<span class="at-reason" title="Open the case to inspect its current source and status">View only</span>{% endif %}</td>{% endif %}
+              <th scope="row" class="ri-file">{{ row.filename }}<small>{% if not grouped %}{{ row.folder }} · {% endif %}{{ row.source }}</small></th>
+              <td class="ri-reason">{{ row.reason|default:"Review required"|truncatechars:110 }}<small>{{ row.category }} · {{ state_label }}{% if row.signal and state == 'pending' %} · {{ row.signal.stage }}{% if row.signal.status and row.signal.status != 'Watching' %} · <strong>{{ row.signal.status }}</strong>{% endif %}{% endif %}</small></td>
+              <td class="ri-age"><time datetime="{{ row.created_at|date:'c' }}" title="{{ row.created_at|date:'M j, Y H:i:s T' }}">{{ row.created_at|timesince }} ago</time></td>
+              <td class="ri-buttons">
+                <div class="ri-actions">
+                  <a class="dashboard-button dashboard-button-small dashboard-button-primary" href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}">{% if sweeping or state != 'pending' %}View case{% else %}Open review{% endif %}</a>
+                  <button hidden type="button" data-more aria-expanded="false" aria-controls="more-{{ row.pk }}" class="dashboard-button dashboard-button-small" aria-label="Details for {{ row.filename }}">Details ▾</button>
+                </div>
+              </td>
+            </tr>
+            <tr id="more-{{ row.pk }}" class="ri-extra"><td colspan="{% if eligible %}5{% else %}4{% endif %}">
+              <div class="ri-info">
+                <div><strong>Original path</strong><p>{{ row.job.location.role|capfirst }} · {{ row.job.location.relative_path|default:"Unavailable" }}</p></div>
+                <div><strong>Full reason</strong><p>{{ row.reason|default:"Review required" }}</p></div>
+                <div><strong>Recorded candidates</strong><p>{{ row.candidate_count }} · Opened {{ row.created_at|date:'M j, Y H:i:s T' }}</p></div>
+              </div>
+              <p class="detail-help">Source labels reflect catalog records. Availability is checked before applying decisions.</p>
+              <div class="dashboard-actions">
+                <a class="dashboard-button dashboard-button-small" href="{% url 'job' row.job_id %}">Processing details</a>
+                {% if row.held_location_id %}<a class="dashboard-button dashboard-button-small" href="{% url 'file-detail' row.held_location_id %}">Review hold</a>{% endif %}
+                {% if row.job.location_id and row.job.location.present and row.job.location.generation == row.job.generation and row.job.location.signature == row.job.signature %}<a class="dashboard-button dashboard-button-small" href="{% url 'file-detail' row.job.location_id %}">Original file</a>{% endif %}
+              </div>
+            </td></tr>
+          </tbody>
+          {% endfor %}
+        </table>
+        {% if grouped %}</details>{% endif %}
+      {% endfor %}
+    </form>
+    {% elif page.number > 1 %}
+      <p>This page changed while you were reviewing files. <a class="dashboard-button dashboard-button-small" href="{{ page.first_url }}">First page</a></p>
+    {% elif query or kind %}
+      <p>No reviews match these filters. <a class="dashboard-button dashboard-button-small" href="?state={{ state }}&amp;size={{ size }}{% if grouped %}&amp;group=folder{% endif %}">Clear search and type</a></p>
+    {% elif state == 'pending' %}<p>No pending reviews. New cases will appear here when processing needs your input.</p>
+    {% else %}<p>No cases in this state yet.</p>{% endif %}
+    {% include 'native/library_pager.html' %}
+  </section>
+</div>
+{% endblock %}

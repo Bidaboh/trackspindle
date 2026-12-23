@@ -1,5 +1,6 @@
 """Optional AcoustID recording evidence; credentials never stored in cache or events."""
 import hashlib
+from . import space
 import json
 import re
 import subprocess
@@ -64,10 +65,12 @@ def collect(config,path,duration_ms):
         duration=round(duration_ms/1000)
         key=hashlib.sha256(('acoustid:'+str(duration)+':'+fp).encode()).hexdigest()
         cached=cached_matches(key)
+        providers.cache_probe('acoustid', cached is not None)
         if cached is not None:return cached
         while (delay:=providers.reserve('acoustid',1))>0:
             connections.close_all()
-            time.sleep(min(5,delay))
+            with space.activity('Waiting for AcoustID pacing'):
+                time.sleep(min(5,delay))
             cached=cached_matches(key)
             if cached is not None:return cached
         connections.close_all()
@@ -103,10 +106,12 @@ def collect(config,path,duration_ms):
         ProviderCache.objects.update_or_create(pk=key,defaults={'provider':'acoustid','response':result,'expires_at':timezone.now()+timedelta(seconds=config['PROVIDER_CACHE_TTL_SECONDS'])})
         return {**result,'source':'live'}
     except providers.ProviderWait:
-        return {'status':'cooldown','matches':[]}
+        return {'status':'cooldown','matches':[],'transient':True}
     except (OSError,HTTPException,ValueError,KeyError,TypeError,AttributeError,OverflowError,subprocess.SubprocessError) as exc:
         if live:providers.observe('acoustid','unavailable' if isinstance(exc,(OSError,HTTPException)) else 'invalid response')
-        return {'status':'unavailable','error_type':type(exc).__name__,'matches':[]}
+        return {'status':'unavailable','error_type':type(exc).__name__,'matches':[],
+                'transient':bool((live and isinstance(exc,(OSError,HTTPException))) or
+                                 isinstance(exc,HTTPError) and exc.code in providers.TRANSIENT)}
 
 
 def evidence(data):

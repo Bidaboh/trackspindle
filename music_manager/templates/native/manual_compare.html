@@ -1,0 +1,8 @@
+<form method="post" target="_blank" rel="noopener" action="{% url 'review-decision' row.pk %}?inbox={{ inbox|urlencode }}">
+  {% csrf_token %}
+  <input type="hidden" name="local_track" value="{{ track.pk }}">
+  <input type="hidden" name="roster" value="{{ selected_draft.pk }}">
+  <input type="hidden" name="disc" value="{{ track.disc }}">
+  <input type="hidden" name="position" value="{{ track.position }}">
+  <button class="dashboard-button dashboard-button-small" name="action" value="local_search">Compare in Review Audio ↗<span class="visually-hidden"> Disc {{ track.disc }} track {{ track.position }}</span></button>
+</form>

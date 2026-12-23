@@ -1,0 +1,41 @@
+.accounts {overflow-wrap:anywhere}
+.accounts #directory,.accounts #create-account {scroll-margin-top:5rem}
+.account-between,.account-identity,.account-filters {display:flex;align-items:center;gap:.8rem;flex-wrap:wrap}
+.account-between {justify-content:space-between}
+.account-personal {border-inline-start:5px solid var(--bs-success)}
+.account-avatar,.account-access.enabled,.account-selected {color:var(--bs-success-text-emphasis);background:var(--bs-success-bg-subtle)}
+.account-avatar {display:grid;place-items:center;border-radius:50%;width:3rem;height:3rem;font-weight:700;font-size:1.2rem}
+.accounts small {font-size:.875rem;color:var(--bs-secondary-color)}
+.accounts summary {font-weight:600;cursor:pointer}
+.accounts .account-table details {margin:0}
+.account-table th,.account-table td {padding:.75rem}
+.account-table tr[data-account]:has(button[aria-expanded]) {cursor:pointer}
+.account-table tr[data-account]:hover>*,.account-table tr.account-selected>* {background:var(--bs-tertiary-bg)}
+.account-table [hidden] {display:none!important}
+.account-table .account-expanded td {padding:0}
+.account-info {background:var(--bs-tertiary-bg);padding:1rem;text-align:start}
+.account-info p,.account-guide p {margin:.5rem 0}
+.account-access {display:inline-block;background:var(--bs-tertiary-bg);color:var(--bs-secondary-color);border-radius:2rem;font-weight:600;font-size:.83rem;padding:.25rem .65rem}
+.accounts .account-filters {margin:1.2rem 0;align-items:end}
+.account-filters label:first-child {flex:1 1 13rem}
+.account-filters label,.account-form label {display:block;min-width:0;font-weight:600;font-size:.9rem}
+.account-filters :is(input,select),.account-form :is(input,select) {display:block;background:var(--bs-body-bg);color:var(--bs-body-color);border:1px solid var(--bs-border-color);border-radius:.5rem;padding:.48rem .7rem;min-height:2.35rem;width:100%;margin:.25rem 0 0;font-weight:400}
+.account-form {max-width:35rem}
+.account-create .account-form {margin-top:1rem;padding:1rem;background:var(--bs-tertiary-bg);border-radius:.75rem}
+.account-form .detail-help {margin-top:.4rem}
+.account-form .errorlist {color:var(--bs-danger-text-emphasis);padding-inline-start:1.2rem;margin:.45rem 0}
+.account-form .invalid input {border-color:var(--bs-danger)}
+.account-field {margin:1rem 0}
+.account-password {max-width:38rem;margin:0 auto}
+@media(max-width:720px) {
+ .account-filters label {flex:1 1 7rem}
+ .account-filters label:first-child {flex-basis:100%}
+ .account-table,.account-table :is(tbody,td,th,.account-expanded) {display:block}
+ .account-table thead {position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+ .account-table tr[data-account] {display:grid;grid-template-columns:minmax(0,1fr) auto;border-bottom:1px solid var(--line);align-items:center}
+ .account-table tr[data-account]>* {border:0;padding:.35rem .25rem}
+ .account-table td:nth-child(2) {grid-column:1;grid-row:2;font-size:.88rem;color:var(--bs-secondary-color)}
+ .account-table td:nth-child(3) {grid-column:2;grid-row:1;text-align:end}
+ .account-table td:last-child {text-align:end}
+ .account-table td:has(details[open]) {grid-column:1/-1}
+}

@@ -1,0 +1,31 @@
+<section class="manager-overview" data-live-key="manager-metrics" aria-label="Worker status">
+  {% include 'native/first_checklist.html' %}
+  <div class="manager-metrics">
+    <div class="detail-stat"><span>Configured {% if adaptive %}maximum{% else %}count{% endif %}</span><strong>{{ max_workers }}</strong><small>{{ sources.NUMBER_OF_WORKERS }} · {% if adaptive %}Adaptive{% else %}Manual{% endif %} ({{ sources.ADAPTIVE_WORKERS|lower }})</small></div>
+    <div class="detail-stat"><span>Current target</span><strong>{% if runtime %}{{ runtime.target }}{% else %}—{% endif %}</strong><small>Last supervisor target</small></div>
+    <div class="detail-stat"><span>Working slots</span><strong>{% if runtime %}{{ runtime.busy }}{% else %}—{% endif %}</strong><small>Jobs being processed</small></div>
+    <div class="detail-stat"><span>Online slots</span><strong>{% if runtime %}{{ online_slots|length }}{% else %}—{% endif %}</strong><small>Includes idle or draining slots</small></div>
+  </div>
+  <div class="manager-sample">
+    <span class="album-status album-status-{{ processing.tone }}">{{ processing.label }}</span>
+    <span class="detail-help">{% if runtime %}Supervisor sample: <time datetime="{{ runtime_sampled_at|date:'c' }}">{{ runtime_sampled_at|date:'M j, H:i:s T' }}</time>{% elif runtime_sampled_at %}Supervisor sample unavailable or stale · last received {{ runtime_sampled_at|date:'M j, H:i:s T' }}{% else %}Waiting for the first supervisor sample{% endif %}</span>
+  </div>
+  {% if adaptive %}
+    <div class="manager-sample">
+      <strong>{{ profile|capfirst }} · {{ sources.ADAPTIVE_WORKER_PROFILE }}</strong>
+      {% if runtime.adaptive and max_workers and not policy_pending %}
+        <span>{{ runtime.ready }}{% if runtime.ready == runtime.sample_limit %}+{% endif %} ready</span>
+        <span>{{ runtime.action }} · {{ runtime.reason }}</span>
+        {% if runtime.constraint %}<span>Constraint · {{ runtime.constraint }}</span>{% endif %}
+        {% if runtime.busy or runtime.ready %}
+          <span>Next check · <span data-worker-ms="{{ until_ms|stringformat:'d' }}">about 5 s</span></span>
+        {% endif %}
+      {% endif %}
+    </div>
+  {% endif %}
+  {% if control.setup_phase == 'ready' and control.paused %}
+    <p class="detail-help">New claims are paused. Current jobs can finish and discovery can continue.</p>
+  {% endif %}
+  {% if policy_pending %}<p class="dashboard-notice">Waiting for the supervisor to observe the current concurrency settings. The displayed target and slot counts are from its last sample.</p>{% endif %}
+  {% if draining_slots %}<p class="dashboard-notice">More slots are online or working than the current target. Slots retire between jobs; active jobs are not interrupted.</p>{% endif %}
+</section>

@@ -1,40 +1,70 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page"><h1>Database backups</h1>
-<p>Private PostgreSQL archives include accounts, settings, catalog, queue, cache and history, but not music or artwork. Save both the archive and signed manifest.</p>
-<section class="detail-panel">
-<h2>Backup schedule</h2>
-<p>Last completed export · {% if latest_success %}{{ latest_success.updated_at }} · {{ latest_success.details.backup.size|filesizeformat }}{% else %}None recorded{% endif %}</p>
-{% if latest_attempt %}<p>Latest attempt · {{ latest_attempt.created_at }} · {% if latest_attempt.details.scheduled %}scheduled{% else %}manual{% endif %} · {{ latest_attempt.state }}</p>{% endif %}
-{% if interval %}<p>Every {{ interval }} hour{{ interval|pluralize }} · {% if next_due %}Next eligible {{ next_due }}{% else %}Due when the database worker is available{% endif %}</p>
-<p class="small">Every attempt, including a failed or manual export, restarts the interval. Check stored files separately after a restore.</p>
-{% else %}<p>Scheduled exports are off. You can still create a backup manually.</p>{% endif %}
-</section>
-<p>{% if free != None %}Backup storage has {{ free|filesizeformat }} free with a configured reserve of {{ reserve|filesizeformat }}. {% endif %}History updates every five seconds. <a href="{% url 'database' %}">Reload indexed results and restore availability</a></p>
-{% if restore_blocker %}<p class="alert alert-warning">{{ restore_blocker }}. <a href="{% url 'system' %}">System</a></p>{% endif %}
-{% if error %}<p class="alert alert-warning">{{ error }}</p>{% endif %}
-<form method="post" action="{% url 'backup-now' %}">{% csrf_token %}<button>Queue backup now</button></form>
-{% for copy in safety_copies %}
-<section class="detail-panel">
-<h2>Pre-restore safety backup</h2>
-<p>Restore attempt · {{ copy.state }} · <code class="text-break">{{ copy.id }}</code></p>
-{% if copy.available %}
-<p>{{ copy.created }} · {{ copy.size|filesizeformat }}. The signed manifest and size match the record from the safety check. Each download rechecks the full archive hash. Keep both files together.</p>
-<p><a href="{% url 'backup-download' copy.id 'dump' %}?safety={{ copy.manifest_hash }}">Download safety archive</a> ·
-<a href="{% url 'backup-download' copy.id 'manifest' %}?safety={{ copy.manifest_hash }}">Download signed manifest</a></p>
-{% else %}
-<p class="alert alert-warning">The recorded pair could not be matched in the current backup directory. Check the previous directory, file permissions and signing key. Preserve both files.</p>
-{% endif %}
-</section>
-{% endfor %}
-<section class="detail-panel"><h2>Stored archives and restore</h2><p>Restore replaces the current database. Pause and drain workers first. A pre-restore backup is created; the normal web service is temporarily replaced by a read-only progress page. Older supported native archives are restored and migrated in a temporary PostgreSQL database first. Extra database and backup storage and CREATEDB privilege are required. The live database is replaced only after migration succeeds. After restart sign in using the restored accounts, watch the permanent inventory below and resume manually.</p>
-<div class="table-responsive"><table class="table"><thead><tr><th>Created (UTC)</th><th>Size / schema</th><th>Export</th><th>Restore</th></tr></thead><tbody>{% for entry in archives %}{% with b=entry.details %}<tr><td>{{ b.created_at }}<br><code>{{ b.id }}</code></td><td>{{ b.size|filesizeformat }}<br>{{ b.schema }}</td><td><a href="{% url 'backup-download' b.id 'dump' %}">Archive</a> · <a href="{% url 'backup-download' b.id 'manifest' %}">Manifest</a></td><td>{% if not b.restore_supported %}Unsupported schema{% else %}
-<form method="post" action="{% url 'backup-restore' b.id %}">{% csrf_token %}
-<button name="action" value="review">Review restore</button></form>
-{% if b.schema != current_schema %}<small>Isolated upgrade required</small>{% endif %}{% endif %}</td></tr>{% endwith %}{% empty %}<tr><td colspan="4">No signed backups found.</td></tr>{% endfor %}</tbody></table></div>
-{% include 'native/pager.html' with page=archives %}
-<p>Last directory scan {{ marker.refreshed_at|default:"pending" }}. Downloads and restores recheck the archive. Scan again after external changes, then reload this page.</p>
-<form method="post" action="{% url 'backup-rescan' %}">{% csrf_token %}<button>Rescan backup directory</button></form>
-{% if issues %}<h3 class="h5 mt-3">Files needing inspection</h3>
-<p>Preserve these files. Check the matching pair and operation history before retrying. The scan never deletes files.</p>
-<ul>{% for entry in issues %}<li><code>{{ entry.name }}</code> — {{ entry.details.problem }}</li>{% endfor %}</ul>
-{% include 'native/pager.html' with page=issues %}{% endif %}
-</section>{% include 'native/database_storage.html' %}<section class="detail-panel"><h2>Import a trusted backup</h2><p>Choose the archive and signed manifest exported by TrackSpindle. Only backups signed with this installation’s configured signing key and supported native schema (0007 or later) are accepted. Import stores the archive without restoring it. Only one backup operation can run at a time. Browser imports need room in the private backup directory for both the temporary upload and the stored copy, plus the configured reserve. The size check happens before the application spools the upload; use the server inbox option for large archives or when the browser request length is unavailable.</p>{% if upload_budget %}<p>Active browser import · {{ upload_budget.remaining|filesizeformat }} estimated writes remaining. Reload for the latest estimate.</p>{% endif %}<form method="post" enctype="multipart/form-data" action="{% url 'backup-import' %}">{% csrf_token %}<label>Archive <input type="file" name="archive" required></label> <label>Signed manifest <input type="file" name="manifest" required></label> <button>Import archive</button></form><details class="mt-3"><summary>Import a large archive from the server inbox</summary><p>Place the signed archive and manifest in the private incoming subdirectory of the configured backup directory, named by their backup identifier. Both files must be private (0600), and the inbox must be 0700. Import runs in the maintenance worker and makes an independent stored copy; it does not remove the incoming files. Follow its progress in the operation history.</p><form method="post" action="{% url 'backup-import-local' %}">{% csrf_token %}<label>Backup identifier <input name="identifier" required pattern="[0-9a-f]{32}"></label><button>Import local backup</button></form></details></section><section class="detail-panel"><h2>Database operation history</h2>{% include 'native/database_history.html' %}</section></div>{% endblock %}
+{% extends 'base.html' %}{% load static music_privacy %}
+{% block page_title %}Database · {% endblock %}
+{% block content %}
+<script defer src="{% static 'database.js' %}?v=at4"></script>
+<div class="detail-page db-page" id="database" data-revision="{{ revision }}">
+  <div class="section-head flex-wrap mb-3">
+    <div><h1 class="page-heading m-0">Database</h1><p class="detail-help page-purpose">Manage database backups, restores and scheduled exports.</p></div>
+    <div class="dashboard-actions">
+      <a class="dashboard-button" href="{% url 'settings' %}#setting-BACKUP_INTERVAL_HOURS">Backup schedule</a>
+      <form method="post" action="{% url 'backup-now' %}">{% csrf_token %}
+        <button class="dashboard-button dashboard-button-primary" data-exclusive {% if active %}disabled{% endif %}>Create backup</button>
+      </form>
+    </div>
+  </div>
+  <p class="detail-help">Private backups include accounts, settings, catalog, queue, cache and history. Back up music and artwork separately.</p>
+  <div id="db-summary">
+    <div class="db-cards">
+      <div><small>Last completed export</small>
+        {% if latest_success %}<strong>{{ latest_success.updated_at|date:"M j, H:i T" }}</strong><small>{% if latest_success.dump_size %}{{ latest_success.dump_size|filesizeformat }}{% else %}Size unavailable{% endif %} · {% if latest_success.details.scheduled %}Scheduled{% else %}Manual{% endif %}</small>
+        {% else %}<strong>None recorded</strong><small>Check stored archives separately.</small>{% endif %}
+      </div>
+      <div><small>Next eligible export</small>
+        <strong>{% if not interval %}Schedule off{% elif next_due %}{{ next_due|date:"M j, H:i T" }}{% else %}When available{% endif %}</strong>
+        <small>{% if interval %}Every {{ interval }} hour{{ interval|pluralize }}{% else %}Manual backups available{% endif %}</small>
+      </div>
+      <div><small>PostgreSQL size</small><strong>{% if database_bytes != None %}{{ database_bytes|filesizeformat }}{% else %}Unavailable{% endif %}</strong><small>Includes indexes</small></div>
+      <div><small>Backup space free</small><strong>{% if free != None %}{{ free|filesizeformat }}{% else %}Unavailable{% endif %}</strong><small>{{ reserve|filesizeformat }} reserved</small></div>
+    </div>
+    {% if latest_attempt %}<p class="detail-help mt-2 mb-1">Last attempt · {{ latest_attempt.created_at }} · {% if latest_attempt.details.scheduled %}Scheduled{% else %}Manual{% endif %} · {% include 'native/status_badge.html' with state=latest_attempt.state only %}</p>{% endif %}
+    <p class="detail-help">Each attempt, even a failed or manual export, restarts the interval. Check stored files separately after a restore.</p>
+    {% if latest_failure %}
+      <details class="mb-2" id="db-failure-{{ latest_failure.pk }}">
+        <summary class="{% if latest_attempt.pk == latest_failure.pk %}text-danger-emphasis fw-semibold{% endif %}">Latest unsuccessful export · {{ latest_failure.created_at }} · {{ latest_failure.state }}</summary>
+        <p>{{ latest_failure.details.error|safe_diagnostic|default:"Check operation history for details." }} <a href="?tab=history&amp;kind=backup&amp;state={{ latest_failure.state }}">View attempts</a></p>
+      </details>
+    {% endif %}
+    {% if exports %}
+      <details id="db-trend" class="mb-3">
+        <summary>Backup size trend · {{ exports|length }} recent successful export{{ exports|length|pluralize }}</summary>
+        <p class="detail-help mt-2">Up to 12 completed exports, oldest first. Bars compare compressed archive bytes with the largest measurement here. Database size and free space are measured separately.</p>
+        {% for sample in exports %}
+          <div class="db-sample">
+            <span>{{ sample.updated_at|date:"M j, Y · H:i T" }}</span>
+            {% if sample.dump_size %}<meter min="0" max="{{ largest }}" value="{{ sample.dump_size }}" aria-label="Export {{ sample.pk }} in bytes"></meter>
+              <strong title="{{ sample.dump_size }} bytes">{{ sample.dump_size|filesizeformat }}</strong>
+            {% else %}<span>Size unavailable</span>{% endif %}
+          </div>
+        {% endfor %}
+      </details>
+    {% endif %}
+    {% if error %}{% include 'native/status_notice.html' with level="warning" title="Database action needs attention" body=error|safe_diagnostic href="?tab=history" link="Inspect operation history" only %}{% endif %}
+  </div>
+  {% include 'native/database_live.html' %}
+  <div data-sf-connection></div>
+  <p class="detail-help" id="db-refresh" aria-live="off">Snapshot · <a href="{{ request.get_full_path }}">Refresh now</a></p>
+  <div id="db-index-notice">
+    {% if safety_copies and tab != 'storage' %}<p><a href="?tab=storage#safety-copies">Inspect pre-restore safety copies</a></p>{% endif %}
+    {% if upload_budget and active.kind == "backup_import" %}<p>Browser import · {{ upload_budget.remaining|filesizeformat }} estimated writes remaining at last refresh.</p>{% endif %}
+    {% if not marker %}{% include 'native/status_notice.html' with level="info" title="Directory index not yet available" body="Stored files may still exist." href="?tab=archives" link="Check scan status" watch="index" only %}
+    {% elif has_issues %}{% include 'native/status_notice.html' with level="warning" title="Backup files need inspection" body="Check the affected entries before relying on these backups." href="?tab=archives#db-issues" link="Inspect files" watch="archives" only %}{% endif %}
+  </div>
+  <nav class="dashboard-actions mb-3" aria-label="Database sections">
+    {% for key,title in tabs.items %}<a class="dashboard-button{% if key == tab %} dashboard-button-primary{% endif %}" {% if key == tab %}aria-current="page"{% endif %} href="?tab={{ key }}">{{ title }}</a>{% endfor %}
+  </nav>
+  {% if tab == 'archives' %}{% include 'native/database_archives.html' %}
+  {% elif tab == 'import' %}{% include 'native/database_import.html' %}
+  {% elif tab == 'storage' %}<div id="db-storage">{% include 'native/database_storage.html' %}{% include 'native/database_safety.html' %}</div>
+  {% else %}<section class="detail-panel"><h2>Operation history</h2>{% include 'native/database_history.html' %}</section>{% endif %}
+</div>
+{% endblock %}

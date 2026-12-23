@@ -1,0 +1,47 @@
+<section class="detail-panel">
+  <h2>MusicBrainz import speed</h2>
+  <p>Minimum spacing between reservations is {{ mb.primary }} s on the primary{% if mb.backup %} and {{ mb.backup }} s on the backup{% endif %}.
+    All workers share one schedule. MusicBrainz cooldowns scheduled across all work total {{ mb.cooldown }} since tracking began, including any time still remaining.</p>
+  {% if mb.since %}
+    <p>Since {{ mb.since|date:'M j, Y H:i T' }}, {{ mb.passes }} raw track passes made {{ mb.requests }} request attempts.
+      <strong>{{ mb.average }} requests per track pass</strong> includes local matches with no request. Retries and second passes count separately.</p>
+    <div class="table-responsive"><table class="table se-table" aria-label="MusicBrainz import measurements">
+      <thead><tr><th scope="col">Measure</th><th scope="col">Total</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Lookups served from cache</th><td>{{ mb.hits }}</td></tr>
+        <tr><th scope="row">Lookups shared with another worker</th><td>{{ mb.joined }}</td></tr>
+        <tr><th scope="row">Worker time waiting for request slots</th><td>{{ mb.pacing }}</td></tr>
+        <tr><th scope="row">Worker time waiting for shared results</th><td>{{ mb.joining }}</td></tr>
+        <tr><th scope="row">Estimated pacing time saved by cache</th><td>{{ mb.savings }}</td></tr>
+      </tbody>
+    </table></div>
+    <p><strong>Estimated pacing time for 1,000 similar track passes</strong> {{ mb.estimate }}.
+      This uses the observed request mix and spacing. Cache savings assume one request at today's primary rate per hit.
+      Worker waits can overlap. Neither estimate predicts completion time or includes network delays, cooldowns or audio work.</p>
+  {% else %}
+    <p>Request averages and cache savings appear after raw tracks reach identification.</p>
+  {% endif %}
+  <a href="{% url 'settings' %}#setting-MUSICBRAINZ_SELF_HOSTED_URL">MusicBrainz settings</a>
+</section>
+<section class="detail-panel">
+  <h2>Provider outcomes</h2>
+  <p class="detail-help">Live observations by provider since tracking began. A cooldown can accompany a rate limit or service delay. Missing providers have no observations yet.</p>
+  {% if responses %}
+    <div class="table-responsive"><table class="table se-table" aria-label="Observed provider outcomes">
+      <thead><tr><th scope="col">Provider</th><th scope="col">OK</th><th scope="col">No result</th><th scope="col">Other errors</th><th scope="col">Rate limited</th><th scope="col">Service delay</th><th scope="col">Cooldowns</th></tr></thead>
+      <tbody>{% for name,since,values in responses %}
+        <tr><th scope="row">{{ name }}<small class="d-block fw-normal">Since {{ since|date:'M j, Y H:i T' }}</small></th>
+          {% for value in values %}<td>{{ value }}</td>{% endfor %}</tr>
+      {% endfor %}</tbody>
+    </table></div>
+  {% else %}<p>No outcomes recorded yet.</p>{% endif %}
+  <details><summary>Cache hits and misses</summary>
+    <p>Share of measured initial lookups served from cache. Includes MusicBrainz, AcoustID, Cover Art Archive indexes and Credits.fm where observed. Excludes forced index refreshes, polling rechecks and Discogs comparisons. A miss may not lead to a request.</p>
+    <div class="table-responsive"><table class="table se-table" aria-label="Measured cache lookups">
+      <thead><tr><th scope="col">Provider</th><th scope="col">Since</th><th scope="col">Hits</th><th scope="col">Misses</th><th scope="col">Hit rate</th></tr></thead>
+      <tbody>{% for name,since,hits,misses,rate in lookups %}
+        <tr><th scope="row">{{ name }}</th><td>{{ since|date:'M j, Y H:i T' }}</td><td>{{ hits }}</td><td>{{ misses }}</td><td>{{ rate }}</td></tr>
+      {% empty %}<tr><td colspan="5">No eligible lookups observed yet.</td></tr>{% endfor %}</tbody>
+    </table></div>
+  </details>
+</section>

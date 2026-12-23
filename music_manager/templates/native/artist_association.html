@@ -1,0 +1,3 @@
+{% if artist.has_albums %}<span class="artist-label">Album artist</span>{% endif %}
+{% if artist.has_recordings %}<span class="artist-label">Recording artist</span>{% endif %}
+{% if not artist.has_albums and not artist.has_recordings %}<span class="artist-secondary">No direct associations recorded</span>{% endif %}

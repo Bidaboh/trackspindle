@@ -84,7 +84,7 @@ def fetch(code, timeout, key):
     client = HTTPSConnection('api.credits.fm', timeout=timeout)
     try:
         client.request('GET', '/v1/isrc/' + code + '?contribute=false', headers={
-            **({'x-api-key': key} if key else {}), 'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)'})
+            **({'x-api-key': key} if key else {}), 'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/music-manager)'})
         with client.getresponse() as response:
             status = response.status
             if status != 200:
@@ -108,9 +108,13 @@ def preview(code):
     cached = ProviderCache.objects.filter(pk=key, provider=PROVIDER, expires_at__gt=timezone.now()).first()
     if cached:
         try:
-            return {'data': project(cached.response, code), 'cached': True, 'expires': cached.expires_at}
+            data = project(cached.response, code)
         except ValueError:
             pass
+        else:
+            providers.cache_probe(PROVIDER, True)
+            return {'data': data, 'cached': True, 'expires': cached.expires_at}
+    providers.cache_probe(PROVIDER, False)
     if MaintenanceEvent.objects.filter(kind='restore', state__in=['queued', 'running']).exists():
         return {'error': 'Wait for database restore to finish.'}
     config = effective()

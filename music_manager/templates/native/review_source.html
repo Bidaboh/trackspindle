@@ -1,0 +1,62 @@
+<section class="detail-panel">
+  <div class="section-head flex-wrap">
+    <h2 class="m-0" id="rd-source-title">Source audio</h2>
+    {% if review.held_location %}<a class="dashboard-button dashboard-button-small" data-way-related="Review hold" href="{% url 'file-detail' review.held_location.pk %}">View review hold</a>{% endif %}
+  </div>
+  {% if can_listen %}
+    <p data-er-preview role="status" class="detail-help"></p><audio aria-label="Original review audio" id="inspection-source" class="review-audio" controls preload="metadata" src="{% url 'review-audio' review.pk %}"></audio>
+<p class="small text-body-secondary">Preview volume and mute are remembered in this browser.</p>
+<details><summary>Audio does not play? Compatible preview</summary><p>First 90 seconds converted temporarily for listening only. Original audio remains unchanged.</p><audio aria-label="Compatible review excerpt" class="review-audio" controls preload="none" src="{% url 'review-audio' review.pk %}?compatible=1"></audio></details>
+  {% else %}<p class="detail-help mt-2">Preview unavailable for this case in its current state.</p>{% endif %}
+  {% if association_notice %}<p>{{ association_notice }}</p>{% endif %}
+  {% if decisions %}
+  <details class="my-2"><summary>Recent decisions</summary>
+  {% for entry in decisions %}<p>{{ entry.created_at }} · {{ entry.decision__action }}
+    {% if user.is_staff and entry.actor_id and entry.decision__action == 'approve' and review.state == 'resolved' %}
+      · <a href="{% url 'association-edit' entry.pk %}">Manage suggestion from this approval</a>
+    {% endif %}</p>{% endfor %}
+  </details>
+  {% endif %}
+  {% include 'native/identification_evidence.html' with source_job=review.job %}
+  <dl class="rd-facts">
+    <dt>Title</dt><dd>{{ prefill.title|default:"—" }}</dd>
+    <dt>Artist</dt><dd>{{ prefill.artist|default:"—" }}</dd>
+    <dt>Album</dt><dd>{{ prefill.album|default:"—" }}</dd>
+    <dt>Album artist</dt><dd>{{ prefill.albumartist|default:"—" }}</dd>
+    <dt>Disc / track</dt><dd>{{ prefill.discnumber|default:"—" }} / {{ prefill.tracknumber|default:"—" }}</dd>
+    <dt>Release date</dt><dd>{{ prefill.date|default:"—" }}</dd>
+    <dt>Format</dt><dd>{{ analysis.technical.format_family|default:"Unknown"|upper }}{% if analysis.technical.sample_rate %} · {{ analysis.technical.sample_rate }} Hz{% endif %}{% if analysis.technical.channels %} · {{ analysis.technical.channels }} channel{{ analysis.technical.channels|pluralize }}{% endif %}</dd>
+  </dl>
+  <div class="rd-verdict">
+    <strong>FLACCheck · {% if analysis.scanner_error %}Scan failed{% elif analysis.scanner.transcode_verdict %}{{ analysis.scanner.transcode_verdict }}{% elif lossless.verdict %}{{ lossless.verdict }}{% elif lossless.scan_status == 'NOT_APPLICABLE' %}Not applicable{% else %}No verdict{% endif %}</strong>
+    <p>{% if analysis.scanner_error %}This scan cannot establish lossless eligibility.
+      {% elif lossless.scan_status == 'NOT_APPLICABLE' %}No lossless screening applies to this format.
+      {% elif not lossless.scan_validated %}No validated screening result is available.
+      {% elif lossless.verdict == 'INCONCLUSIVE' %}Passed screening. Genuine origin remains unconfirmed.
+      {% elif lossless.verdict == 'GENUINE' and lossless.verified_genuine %}Verified genuine verdict. Placement and technical checks still apply.
+      {% elif lossless.verdict == 'SUSPICIOUS' or lossless.verdict == 'TRANSCODED' %}Ineligible for lossless retention.
+      {% else %}Check the full analysis before deciding.{% endif %}</p>
+    <span>Lossless album eligibility for this analysis · <strong>{% if analysis.scanner_error %}No{% elif lossless.album_eligible == True %}Yes{% elif lossless.album_eligible == False %}No{% else %}Unknown{% endif %}</strong></span>
+  </div>
+  <details><summary>Source paths and original tags</summary>
+    <p>Review · <code class="text-break" data-copy-id="review">{{ review.pk }}</code></p>
+    <p>{{ review.job.location.role|capfirst }} · {{ review.job.location.relative_path|default:"Path unavailable" }}</p>
+    {% if review.held_location %}<p>Recorded hold in pre-share · {{ review.held_location.relative_path }}</p>{% endif %}
+    <p>Only populated, recognized fields that pass the privacy filter are shown. Hidden or missing values do not establish a match.</p><div class="table-responsive"><table class="table"><thead><tr><th>Field</th><th>Embedded value</th></tr></thead><tbody>{% for key,values in original_tags %}<tr><td>{{ key }}</td><td class="text-break">{{ values|join:"; " }}</td></tr>{% empty %}<tr><td colspan="2">No readable tags.</td></tr>{% endfor %}</tbody></table></div>
+
+  </details>
+  <details><summary>Quality and fingerprint evidence</summary>
+    <p>{{ analysis.quality.status|default:"Status unavailable" }} · {{ analysis.quality.quality.label|default:"Unclassified" }}</p>
+    {% include 'native/flaccheck_evidence.html' with analysis=review.job.result.analysis only %}
+<p>Exact lossless PCM fingerprint {% if review.job.result.analysis.canonical_pcm %}recorded{% else %}unavailable{% endif %} · Acoustic fingerprint {% if review.job.result.analysis.fingerprint %}recorded{% else %}unavailable{% endif %}</p>{% if pcm_reason %}<p>Exact lossless PCM matching: {{ pcm_reason }}</p>{% endif %}
+{% if local %}<details><summary>Local matches and filename hints</summary><dl class="row">
+{% for label,value in local.items %}<dt class="col-sm-4">{{ label }}</dt><dd class="col-sm-8 text-break">{{ value }}</dd>{% endfor %}
+</dl></details>{% endif %}
+{% include 'native/acoustic_summary.html' with evidence=acoustic only %}
+  </details>
+</section>
+{% if can_listen %}
+  {% url 'inspect-review' review.pk as inspection_url %}
+  {% include 'native/audio_inspection.html' with player='inspection-source' %}
+{% endif %}
+<button type="button" class="dashboard-button dashboard-button-primary" data-go="decision" data-guided-only hidden>Continue to {% if quality_case %}quality decision{% else %}placements{% endif %}</button>

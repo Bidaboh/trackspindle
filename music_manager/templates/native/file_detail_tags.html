@@ -1,0 +1,32 @@
+<section class="detail-panel">
+  <div class="file-section-head"><h2>Embedded text &amp; catalog comparison</h2>{% if read_ok %}<span class="detail-help">Read at {{ inspected_at }}</span>{% endif %}</div>
+  {% if not read_ok %}<p>No current embedded tags could be safely read. See Overview for source status and reconciliation.</p>{% else %}
+  {% if source_state == 'changed' %}<p class="alert alert-warning">Showing safely read actual tags only. The recorded observation changed; expected values and comparison statuses are withheld.</p>{% elif location.role == 'hold' %}<p>Protected hold: read-only actual tags. Identity and playback decisions belong in the linked review.</p>{% endif %}
+  {% if location.role == 'raw' %}<p>Raw input tags are intentionally unchanged. Differences from the catalog can be normal; check pre-share or Jellyfin for applied metadata.</p>{% endif %}
+  {% if location.role == 'share' %}<p>Share output comparison uses this file's existing inherited text. It cannot establish inherited values missing from the source master. The lossless marker describes recorded source screening; MP3 is NOT_APPLICABLE.</p>{% endif %}
+  {% if share_marker_unknown %}<p class="text-warning">No matching recorded lossless source evidence is available; LOSSLESS_CHECK cannot be compared to an authoritative expected marker.</p>{% endif %}
+  {% if comparison %}<p>{% if policy_comparison %}Supported normalized text compared with current desired output policy.{% else %}Supported normalized text compared with canonical catalog values; not an output application check.{% endif %} {{ matches }} matching · {{ differences }} different or missing.</p>{% endif %}
+  {% if text_matches_policy != None %}<p>Supported portable text inventory {% if text_matches_policy %}matches{% else %}differs from{% endif %} the desired policy. Not an artwork or audio-integrity certification.</p>{% endif %}
+  {% if policy_error %}<p class="alert alert-warning">{{ policy_error }}</p>{% endif %}{% if comparison_error %}<p class="alert alert-warning">{{ comparison_error }}</p>{% endif %}
+  <div class="file-field-filters" aria-label="Show fields by comparison" role="group" data-file-filters hidden>
+    <button type="button" class="dashboard-button dashboard-button-small" data-file-filter="All" aria-pressed="true">All {{ rows|length }}</button>
+    {% if comparison %}<button type="button" class="dashboard-button dashboard-button-small" data-file-filter="Attention" aria-pressed="false">Needs attention {{ differences }}</button>{% endif %}
+    {% for status,count in field_filters %}<button type="button" class="dashboard-button dashboard-button-small" data-file-filter="{{ status }}" aria-pressed="false">{{ status }} {{ count }}</button>{% endfor %}
+  </div>
+  <p class="detail-help" data-file-filter-result role="status" hidden></p>
+  <div class="table-responsive"><table class="table file-inspection-table"><thead><tr><th scope="col">Field</th><th scope="col">Current embedded value</th>{% if comparison %}<th scope="col">{% if policy_comparison %}Expected output value{% else %}Canonical catalog value{% endif %}</th>{% endif %}<th scope="col" class="text-nowrap">Comparison</th></tr></thead><tbody>
+    {% for row in rows %}<tr data-file-field="{{ row.status|default:'Uncompared' }}"><th scope="row">{{ row.label }}{% if row.category %}<div class="small fw-normal text-body-secondary">{{ row.category }}</div>{% endif %}{% if row.reason %}<div class="small fw-normal text-body-secondary">{{ row.reason }}</div>{% endif %}</th>
+      <td class="file-value">{% for value in row.values %}<div>{{ value }}</div>{% empty %}—{% endfor %}</td>
+      {% if comparison %}<td class="file-value">{% if row.compared %}{% for value in row.expected %}<div>{{ value }}</div>{% empty %}Not set{% endfor %}{% else %}—{% endif %}</td>{% endif %}
+      <td class="text-nowrap">{% if row.status == 'Matches' %}<span class="album-status album-status-good">Matches</span>{% elif row.status == 'Different' or row.status == 'Missing' %}<span class="album-status album-status-warning">{{ row.status }}</span>{% elif row.status %}<span class="album-status album-status-neutral">{{ row.status }}</span>{% else %}<span class="text-body-secondary">Uncompared</span>{% endif %}</td></tr>
+    {% empty %}<tr><td colspan="{% if comparison %}4{% else %}3{% endif %}">No supported populated embedded tags.</td></tr>{% endfor %}
+  </tbody></table></div>
+  {% endif %}
+  {% if read_ok %}{% include 'native/container_findings.html' with layout=ancillary only %}{% endif %}
+  <details><summary>Desired policy &amp; container privacy coverage</summary>
+    {% if policy_categories %}<p>Saved or default categories: {{ policy_categories|join:', ' }}. Inheritance: {{ policy_inheritance }}. Existing files are not automatically rewritten. Artwork and measurement policies apply on normal processing or explicit application.</p>{% else %}<p>No applicable output policy identified; this is not a policy application check.</p>{% endif %}
+    {% if read_ok %}{% if ancillary %}<p>Container metadata: {{ ancillary.coverage }}. {{ ancillary.removable }} recognized item(s) {% if ancillary.blocked %}found. No changes can be applied{% else %}would be cleaned on a staged copy during managed application{% endif %}. {% if ancillary.blocked %}<strong>Application blocked:</strong> {{ ancillary.blocked|join:"; " }}.{% endif %}</p>{% endif %}
+    {% if unknown_count != None %}<p>Custom, unrecognized or unsupported embedded text/binary entries: {{ unknown_count }}. Values are not shown to avoid exposing private metadata.</p>{% endif %}{% endif %}
+    <p class="detail-help">Only supported safe portable tag values are shown. Ancillary privacy checks remain incomplete.</p>
+  </details>
+</section>

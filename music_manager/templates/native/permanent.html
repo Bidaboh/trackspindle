@@ -1,40 +1,35 @@
-{% extends 'base.html' %}{% load music_privacy %}{% block content %}
-<div class="detail-page">
-<p><a href="{% url 'catalog' %}">Audio catalog</a> · <a href="{% url 'dashboard' %}">Dashboard</a></p>
-<h1>Permanent library</h1>
-<p>Unresolved files have no confirmed track placement. Needs attention excludes queued and running adoption jobs. Missing lists paths a scan recorded as missing in the current directories. All unavailable also includes excluded paths and retired versions. Previous directories lists catalog records outside the currently configured roots. Open a recorded change to compare possible corresponding permanent paths.</p>
+{% extends 'base.html' %}{% load static music_privacy %}{% block content %}
+<div class="detail-page library-center">
+<header class="detail-heading library-heading"><div><p><a href="{% url 'catalog' %}">Audio Catalog</a> · <a href="{% url 'dashboard' %}">Dashboard</a></p><h1>Permanent library reconciliation</h1><p>Resolve unplaced audio, inspect recorded changes and check individual permanent paths.</p></div><a class="dashboard-button" href="{{ request.get_full_path }}">Refresh results and actions</a></header>
+{% include 'native/library_operations.html' %}
 <section class="detail-panel">
-<form class="d-flex flex-wrap gap-2 align-items-end" method="get">
-<label>Show <select name="view">{% for key,title in filters.items %}<option value="{{ key }}"{% if key == mode %} selected{% endif %}>{{ title }}</option>{% endfor %}</select></label>
-<label>Directory <select name="role"><option value="">All</option>{% for r in roles %}<option value="{{ r }}"{% if r == role %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
-<label>Path <input name="q" value="{{ query }}"></label>
-<button>Filter</button> <a href="{% url 'permanent' %}">Reset</a>
+<h2>Browse findings</h2>
+<nav class="library-tabs" aria-label="Permanent library views">{% for tab in tabs %}<a href="{{ tab.url }}"{% if mode == tab.key %} aria-current="page" class="is-selected"{% endif %}>{{ tab.title }}</a>{% endfor %}</nav>
+<p class="detail-help">{% if mode == 'unresolved' %}Current paths with no confirmed track placement, including adoption in progress.{% elif mode == 'attention' %}Unresolved current paths excluding queued or running adoption jobs.{% elif mode == 'missing' %}Paths a scan recorded as missing in the current directories.{% elif mode == 'absent' %}All unavailable current paths, including excluded and retired observations.{% elif mode == 'all' %}All permanent records in current configured directories, whether analyzed or not.{% elif mode == 'previous' %}Records of paths outside the currently configured roots. These are not current sources.{% else %}Recorded changes across current and previous directories.{% endif %}</p>
+<form class="library-filters" method="get"><input type="hidden" name="view" value="{{ mode }}">{% if focus %}<input type="hidden" name="location" value="{{ focus }}">{% endif %}
+<label>Directory role<select name="role"><option value="">All</option>{% for r in roles %}<option value="{{ r }}"{% if r == role %} selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
+<label class="library-search">Search path<input name="q" value="{{ query }}"></label>
+<label>Rows per page<select name="size">{% for n in sizes %}<option value="{{ n }}"{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+<button class="dashboard-button dashboard-button-primary">Apply filters</button><a href="{% url 'permanent' %}?view={{ mode }}">Reset</a>
 </form>
-{% if focus %}<p>Showing one location. Apply filters to search across locations.</p>{% endif %}
+{% if focus %}<p class="library-scope"><strong>One location selected.</strong> <a href="{{ clear_focus_url }}">Show all matching locations</a></p>{% endif %}
 {% if mode == 'history' %}
 <p>These are recorded changes, including previous directories. A changed observation can reflect a timestamp change alone. Previous assignments are historical evidence.</p>
-<div class="table-responsive"><table class="table"><thead><tr><th>Observed</th><th>Path</th><th>Change</th><th>Previous observation</th></tr></thead><tbody>
+<div class="table-responsive"><table class="table library-table"><thead><tr><th>Observed</th><th>Path</th><th>Change</th><th>Previous observation</th></tr></thead><tbody>
 {% for entry in page %}
-<tr><td>{{ entry.created_at }}</td><td class="text-break">{{ entry.location.role }} · <a href="{% url 'file-detail' entry.location_id %}">{{ entry.location.relative_path }}</a></td>
+<tr data-at-native data-way-row="change-{{ entry.pk }}"><td>{{ entry.created_at }}</td><td class="library-path">{{ entry.location.role }} · <a href="{% url 'file-detail' entry.location_id %}">{{ entry.location.relative_path }}</a></td>
 <td>{{ entry.label }}<br><a href="{% url 'permanent-matches' entry.pk %}">Possible corresponding paths</a></td><td>Generation {{ entry.generation }} · {% if entry.was_managed %}Manager owned{% else %}No ownership recorded{% endif %}
 {% if entry.previous_track %}<br><a href="{% url 'catalog' %}?track={{ entry.previous_track }}">Previous track locations</a>{% endif %}
-<details><summary>Recorded identifiers</summary><div class="text-break">Directory {{ entry.location.root }}<br>Track {{ entry.previous_track|default:"Unknown" }}<br>Asset {{ entry.previous_asset|default:"Unknown" }}<br>Observation signature {{ entry.signature }}<br>Portable observation signature {{ entry.portable_signature|default:"Not recorded" }}</div></details></td></tr>
+<details data-at-detail><summary>Recorded identifiers</summary><div class="library-path">Directory {{ entry.location.root }}<br>Track {{ entry.previous_track|default:"Unknown" }}<br>Asset {{ entry.previous_asset|default:"Unknown" }}<br>Observation signature {{ entry.signature }}<br>Portable observation signature {{ entry.portable_signature|default:"Not recorded" }}</div></details></td></tr>
 {% empty %}<tr><td colspan="4">No recorded changes match these filters.</td></tr>{% endfor %}
 </tbody></table></div>
 {% else %}
 {% if user.is_staff %}
-<p>A file check reads this path and compares its SHA-256 hash when a prior digest exists. It updates the catalog without writing music. A changed or returning file loses manager ownership and needs fresh adoption. Unchanged jobs retain their decisions.</p>
-{% if blocked %}<p class="alert alert-warning">{{ blocked }}</p>{% endif %}
-{% if last_check %}
-<div id="source-check"{% if last_check.state == 'queued' or last_check.state == 'running' %} hx-get="{{ request.get_full_path }}" hx-trigger="every 5s" hx-select="#source-check" hx-target="#source-check" hx-swap="outerHTML"{% endif %}>
-<p class="text-break">Latest file check · {{ last_check.details.role }}/{{ last_check.details.path }} · <strong>{{ last_check.state }}</strong> · {{ last_check.updated_at }}</p>
-<p>{{ last_check.details.message|safe_diagnostic }}{% if last_check.state == 'interrupted' %} Inspection stopped. Refresh this page and request a new check if needed.{% endif %}
-<a href="{{ request.get_full_path }}">Refresh results and actions</a></p></div>
+<p class="detail-help">A file check reads the path and compares its SHA-256 when a prior digest exists. It updates the catalog without writing music. Changed or returning files lose manager ownership and need fresh adoption; unchanged jobs retain their decisions.</p>
 {% endif %}
-{% endif %}
-<div class="table-responsive"><table class="table"><thead><tr><th>Permanent path</th><th>Status</th><th>Next step</th></tr></thead>
-<tbody>{% for loc in page %}<tr>
-<td class="text-break"><span class="text-nowrap">{{ loc.role }}</span><br><a href="{% url 'file-detail' loc.pk %}">{{ loc.relative_path }}</a><br>{% if loc.previous_root %}<span class="small">{{ loc.root }}</span><br>{% endif %}
+<div class="table-responsive"><table class="table library-table"><thead><tr><th>Permanent path</th><th>Status</th><th>Next step</th></tr></thead>
+<tbody>{% for loc in page %}<tr data-way-row="loc-{{ loc.pk }}">
+<td class="library-path"><span class="text-nowrap">{{ loc.role }}</span><br><a href="{% url 'file-detail' loc.pk %}">{{ loc.relative_path }}</a><br>{% if loc.previous_root %}<span class="small">{{ loc.root }}</span><br>{% endif %}
 <a href="{% url 'permanent' %}?view=history&amp;location={{ loc.pk }}">Change history</a></td>
 <td>{% if loc.previous_root %}Previous directory<br>{{ loc.availability }}{% elif not loc.present %}{{ loc.availability }}{% elif loc.track_id %}<a href="{% url 'album' loc.track.edition_id %}">{{ loc.track.title }}</a>{% elif loc.adoption %}{{ loc.adoption.state }}{% else %}No placement or adoption job{% endif %}
 {% if loc.present and not loc.previous_root %}<br>{% if loc.managed %}Manager owned{% else %}Unmanaged{% endif %}{% endif %}
@@ -47,10 +42,11 @@
 {% elif loc.adoption.step == 'adoption_deferred' %}Deferred. Retry when ready.
 {% elif not loc.track_id and not loc.adoption %}Check for an empty or incomplete file.{% endif %}
 {% if loc.adoption %}<div><a href="{% url 'job' loc.adoption.pk %}">Adoption details</a></div>{% endif %}
+{% if loc.preview_available %}{% include 'native/playback_button.html' with source=loc title=loc.relative_path quick_play=True %}{% endif %}
 {% if user.is_staff and not blocked and not loc.previous_root %}<form method="post" action="{% url 'check-permanent' loc.pk %}">{% csrf_token %}
-<input type="hidden" name="generation" value="{{ loc.generation }}"><input type="hidden" name="present" value="{{ loc.present|yesno:'1,0' }}"><button class="text-nowrap">Check this file</button></form>{% endif %}</td>
-</tr>{% empty %}<tr><td colspan="3">No current paths match these filters.</td></tr>{% endfor %}
+<input type="hidden" name="generation" value="{{ loc.generation }}"><input type="hidden" name="present" value="{{ loc.present|yesno:'1,0' }}"><button class="dashboard-button dashboard-button-small text-nowrap">Check this file</button></form>{% endif %}</td>
+</tr>{% empty %}<tr><td colspan="3">No recorded paths match these filters.</td></tr>{% endfor %}
 </tbody></table></div>
 {% endif %}
-{% include 'native/pager.html' %}
-</section></div>{% endblock %}
+{% include 'native/library_pager.html' %}
+</section></div><script defer src="{% static 'library-catalog.js' %}?v=at3"></script>{% endblock %}

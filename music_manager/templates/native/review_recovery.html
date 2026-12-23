@@ -1,0 +1,13 @@
+{% extends 'base.html' %}
+{% block page_title %}Review unavailable · {% endblock %}
+{% block content %}
+<h1>{{ title }}</h1>
+<div class="er-card alert alert-warning" role="alert" tabindex="-1">
+  <p>{{ reason }}</p><p>This request did not record a review decision.</p>
+</div>
+<div class="dashboard-actions">
+  {% if reopen %}<a class="dashboard-button dashboard-button-primary" href="{{ reopen }}">Reopen Review Audio</a>{% endif %}
+  <a class="dashboard-button" href="{{ inbox_url }}">Back to Reviews</a>
+  {% if provider and user.is_staff %}<a class="dashboard-button" href="{% url 'system' %}?tab=providers#provider-health">Provider health and timing</a>{% endif %}
+</div>
+{% endblock %}

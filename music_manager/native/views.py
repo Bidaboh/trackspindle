@@ -8,16 +8,17 @@ from . import acoustid
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import connection, transaction
-from django.http import JsonResponse, HttpResponseForbidden, HttpResponse
+from django.http import Http404, JsonResponse, HttpResponseForbidden, HttpResponse
 from django.shortcuts import render, redirect, get_object_or_404
 from django.utils import timezone
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_POST, require_safe
 from django.urls import reverse
-from .configuration import DEFAULTS, EDITABLE, PATH_SETTINGS, effective, source, validate
+from .configuration import DEFAULTS, EDITABLE, effective, validate
 from .models import AudioAsset, Control, Event, Job, Location, Setting, Worker
 from .queue import LEASE_SECONDS, current_jobs, explain_waits, show_activity
 from .pagination import page as keyset_page
-from . import live_status
+from . import live_status, recovery
+from .confirmations import problem as confirmation_problem
 
 def display_timezone(get_response):
     def middleware(request):
@@ -56,121 +57,438 @@ def dashboard(request):
     ).only('name','heartbeat','state','job__state','job__step','job__progress','job__attempts',
            *('job__'+field for field in JOB_LABELS)).order_by('name')
     config=effective()
+    from . import operations, worker_runtime, processing_display
+    workers = list(workers)
+    for worker in workers:worker.display_name=worker_runtime.display_name(worker.name)
     show_activity(worker.job for worker in workers)
+    ops, runtime, _ = operations.readings()
+    estimate = operations.summary(config,control,ops,runtime)
     active=control.paused and Job.objects.filter(state='running').exists()
+    adoption_pending = processing_display.initial_adoption_pending(control)
+    processing = processing_display.processing_status(
+        control, runtime.get('target'), running=active, adoption_pending=adoption_pending)
     from .models import Statistics
     readings=Statistics.objects.in_bulk(['library'] if control.adoption_scanned else ['library','permanent_inventory'])
     snapshot=readings.get('library')
     from .models import MaintenanceEvent
     scan=MaintenanceEvent.objects.filter(kind='permanent_reconcile').order_by('-pk').first()
+    # Job cards use the completed, paced library snapshot. A missing or older
+    # snapshot without job counts is not the same as a zero-job library.
+    job_rows = snapshot.data.get('jobs') if snapshot else None
+    jobs_available = isinstance(job_rows, list)
+    counts = {row['state']: row['count'] for row in job_rows} if jobs_available else {}
+    primary_states = (
+        ('running', 'Running', 'good'), ('queued', 'Queued', 'neutral'),
+        ('review', 'Review', 'warning'), ('blocked', 'Blocked', 'warning'),
+        ('failed', 'Failed', 'danger'), ('succeeded', 'Succeeded', 'good'),
+    )
+    primary_keys = {state for state, _, _ in primary_states}
+    job_cards = [{'state': state, 'label': label, 'tone': tone, 'count': counts.get(state, 0)}
+                 for state, label, tone in primary_states]
+    other_states = [{'state': state, 'count': count} for state, count in sorted(counts.items())
+                    if state not in primary_keys and state != 'cancelled']
+    snapshot_delayed = jobs_available and (
+        timezone.now() - snapshot.refreshed_at > timedelta(seconds=config['STATISTICS_REFRESH_SECONDS']))
+    assigned_workers = [worker for worker in workers if worker.job_id]
+    unassigned_workers = [worker for worker in workers if not worker.job_id]
     context = {'control': control, 'workers': workers,
-        'adoption_pending': control.adoption_scanned and not control.adoption_error and current_jobs().filter(kind='adopt',blocking_adoption=True,state__in=['queued','running','failed']).exists(),
-        'section': 'dashboard','inventory':readings.get('permanent_inventory'),'online_scan':scan,'writes':config['MEDIA_WRITE_ENABLED'],'worker_target':config['NUMBER_OF_WORKERS'],'active_jobs':active,'automatic_publication':config['AUTOMATIC_ALBUM_COMPLETION'],'stats':snapshot.data if snapshot else {},'stats_time':snapshot.refreshed_at if snapshot else None}
+        'assigned_workers': assigned_workers, 'unassigned_workers': unassigned_workers,
+        'recurring': recovery.recurring(snapshot.data) if snapshot else None,
+        'dashboard_jobs_available': jobs_available, 'dashboard_jobs_delayed': snapshot_delayed,
+        'dashboard_job_states': job_cards, 'dashboard_other_states': other_states,
+        'dashboard_job_total': sum(counts.values()), 'dashboard_cancelled': counts.get('cancelled', 0),
+        'adoption_pending': adoption_pending, 'processing': processing,
+        'section': 'dashboard','estimate':estimate,'runtime':runtime,'inventory':readings.get('permanent_inventory'),'online_scan':scan,'writes':config['MEDIA_WRITE_ENABLED'],'worker_target':runtime.get('target',config['NUMBER_OF_WORKERS']) if control.setup_phase == 'ready' else 0,'worker_ceiling':config['NUMBER_OF_WORKERS'],'adaptive_workers':config['ADAPTIVE_WORKERS'],'active_jobs':active,'automatic_publication':config['AUTOMATIC_ALBUM_COMPLETION'],'stats':snapshot.data if snapshot else {},'stats_time':snapshot.refreshed_at if snapshot else None}
     if live_status.requested(request):
         return live_status.response(request, [(name, f'native/live_dashboard_{name}.html', context, None)
-            for name in ('processing','inventory','workers','overview')])
+            for name in ('processing','estimate','overview','workers','inventory')])
+    if request.user.is_staff:
+        context['processing_receipt'] = request.session.pop('processing_receipt', '')
     return render(request, 'native/dashboard.html', context)
 
 @login_required
+@require_safe
+@never_cache
 def jobs(request):
-    qs = Job.objects.select_related('location','edition','enrichment_artist','enrichment_track').only(
-        'id','kind','state','step','progress','priority','created_at','finished_at','available_at',
-        'attempts','blocking_adoption','error',*JOB_LABELS)
-    state = request.GET.get('state','')
-    if state:
-        qs = qs.filter(state=state)
-    kind=request.GET.get('kind','')
-    if kind in ('raw','adopt','publish','metadata_update','enrich','enrich_artist'):
-        qs=qs.filter(kind=kind)
-    query=request.GET.get('q','').strip()
-    if query:
-        from django.db.models import Q
-        import uuid
-        predicate=Q(location__relative_path__icontains=query)|Q(edition__title__icontains=query)|Q(enrichment_artist__name__icontains=query)
-        try:predicate|=Q(pk=uuid.UUID(query))
-        except ValueError:pass
-        qs=qs.filter(predicate)
-    sort=request.GET.get('sort','finished')
-    if sort not in ('finished','recent','priority'):sort='finished'
-    order={'finished':('-finished_at','-created_at','pk'),'recent':('-created_at','pk'),'priority':('-priority','created_at','pk')}[sort]
-    page=keyset_page(qs,request,order,nullable=('finished_at',))
-    explain_waits(page)
-    bulk=request.user.is_staff and request.GET.get('bulk')=='1'
-    retryable=set(current_jobs().filter(pk__in=[j.pk for j in page],state__in=RETRY_STATES).values_list('pk',flat=True)) if bulk else set()
+    from django.http import QueryDict
+    from . import queue_browse as browse, operations
+    from .configuration import JOB_TYPES
+    from .logfiles import known_failure, flac_damage_likely
+    from .job_outcomes import describe
     from urllib.parse import urlencode
-    filters={'q':query,'kind':kind,'state':state,'sort':sort}
-    bulk_url='?'+urlencode({**filters,**({} if bulk else {'bulk':'1'})})
-    context = {'page': page,'query':query,'sort':sort,
-        'bulk':bulk,'bulk_url':bulk_url,'retryable':retryable,'retryable_count':len(retryable),
-        'notice':'' if live_status.requested(request) else request.session.pop('queue_notice',''),
-        'state': state,'kind':kind,'display_zone':timezone.get_current_timezone_name(), 'states': ['queued','running','review','blocked','succeeded','failed','superseded','cancelled'], 'section': 'queue'}
-    if live_status.requested(request) and not bulk:
-        fragments=[('job-'+str(job.pk),'native/live_job_row.html',{**context,'job':job},None) for job in page]
-        if not fragments:fragments=[('empty',None,'<tr data-live-key="empty"><td colspan="7">No jobs</td></tr>',None)]
-        fragments.append(('pager','native/pager.html',{**context,'filter_key':'state','filter_value':state},'<div data-live-key="pager">{}</div>'))
-        return live_status.response(request,fragments)
+    scope = browse.filters(request.GET)
+    queue_return = browse.url_params(scope,request.GET)
+    qs = browse.matching(scope, Job.objects.select_related(
+        'location','edition','enrichment_artist','enrichment_track').only(
+        'id','kind','state','step','progress','priority','created_at','finished_at','available_at',
+        'updated_at','attempts','blocking_adoption','error',*JOB_LABELS))
+    order = browse.ORDERS[scope['sort']]
+    running = list(qs.filter(state='running').order_by(*order)) if not scope['state'] else []
+    history = qs.exclude(state='running') if not scope['state'] else qs
+    params = QueryDict(browse.url_params(scope, request.GET))
+    page = keyset_page(history, request, order, size=scope['size'], nullable=('finished_at',),
+                       numbered=True, query_params=params)
+    jobs = [*running,*page]
+    explain_waits(jobs)
+    live = live_status.requested(request)
+    retryable = set(current_jobs().filter(pk__in=[j.pk for j in page], state__in=browse.RETRY_STATES)
+                    .values_list('pk',flat=True)) if request.user.is_staff else set()
+    for job in jobs:
+        job.kind_label = JOB_TYPES.get(job.kind, job.kind.replace('_',' ').capitalize())
+        job.priority_label = {-10:'Low', 0:'Normal', 5:'High', 10:'Urgent'}.get(job.priority, str(job.priority))
+        # Use allowlisted or fixed explanations only; no free-form provider
+        # or command text in the frequently refreshed queue.
+        outcome=describe(job.state,job.step,job.error,kind=job.kind)
+        job.protected_outcome = bool(outcome and job.step in recovery.PROTECTED)
+        if outcome:
+            job.queue_reason=outcome.title
+        elif job.state in ('failed','blocked','review','cancelled'):
+            if flac_damage_likely(job.error):
+                job.queue_reason = 'Decoder reported structural FLAC errors'
+            elif job.state == 'review':
+                job.queue_reason = 'Review decision required'
+            elif job.state == 'cancelled':
+                job.queue_reason = 'Cancelled; media and history preserved'
+            elif job.error:
+                reason = known_failure(job.error)
+                job.queue_reason = reason.splitlines()[0][:180] if reason else 'Open details for the recorded reason'
+            else:
+                job.queue_reason = 'Open details for the recorded reason'
+    stats = browse.count_sample(request, scope, history, len(running), live)
+    nearby = [{'number':number,'url':url} for number,url in page.nearby
+              if number == page.number or stats['pages'] is None or number <= stats['pages']
+              or number == page.number+1 and page.next_url]
+    filters = [{'value': state, 'label': state.capitalize() if state else 'All states',
+                'selected': state == scope['state'], 'url': '?'+urlencode({**scope,'state':state})}
+               for state in ('',*browse.STATES)]
+    context = {'page':page, 'running':running, 'query':scope['q'], **scope,
+        'recovery_groups': recovery.visible_groups(jobs), 'state_filters':filters, 'job_types':JOB_TYPES, 'sizes':browse.SIZES,
+        'retryable':retryable, 'sample':stats, 'nearby':nearby, 'numbered_queue':True,
+        'clear_url':'?'+urlencode({**scope,'q':'','state':'','kind':''}),
+        'recount_url':'?'+browse.url_params(scope, request.GET)+'&recount=1',
+        'cursor':request.GET.get('cursor',''), 'queue_return':queue_return, 'section':'queue',
+        'notice':'' if live else request.session.pop('queue_notice','')}
+    if live:
+        fragments = [('job-'+str(job.pk), 'native/live_job_row.html', {**context,'job':job}, None) for job in jobs]
+        if not fragments:
+            fragments = [('empty','native/queue_empty.html',context,None)]
+        fragments.append(('pager','native/queue_pager.html',context,None))
+        return live_status.response(request, fragments)
+    context['estimate'] = operations.summary(effective())
     return render(request,'native/jobs.html',context)
 
+
 @login_required
+@require_safe
+@never_cache
+def job_quick(request, pk):
+    from urllib.parse import urlencode
+    from uuid import UUID
+    from .models import FileOperation, Review, MaintenanceEvent, Track
+    from .playback_views import job_preview_offer, current_job_source
+    from .logfiles import flac_damage_likely, audio_tool_failure, diagnostic
+    from .configuration import JOB_TYPES
+    from .queue_browse import return_query
+    from .job_outcomes import describe
+    job = get_object_or_404(Job.objects.select_related('location','edition','enrichment_track','enrichment_artist'), pk=pk)
+    locked = MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists()
+    staff = request.user.is_staff and not locked
+    active_review = Review.objects.filter(job=job,state__in=['pending','preparing','approved','retrying'])
+    review = active_review.order_by('-created_at','pk').first() or Review.objects.filter(job=job).order_by('-created_at','pk').first()
+    analysis = job.result.get('analysis')
+    analysis = analysis if isinstance(analysis,dict) else {}
+    quality = analysis.get('quality') if isinstance(analysis.get('quality'),dict) else {}
+    precision = quality.get('pcm_precision') if isinstance(quality.get('pcm_precision'),dict) else {}
+    errors = [job.error, analysis.get('scanner_error'), analysis.get('pcm_reason'),
+              analysis.get('fingerprint_error'), precision.get('error')]
+    # Suppress the shortcut for recognized malformed/decoder structural evidence;
+    # successful playback or full-file integrity cannot be inferred here.
+    malformed = any(flac_damage_likely(error) or (
+        isinstance(error,str) and any(phrase in (audio_tool_failure(error) or '') for phrase in
+             ('Invalid data found when processing input','invalid frame header','invalid sync code','invalid CRC','CRC mismatch')))
+        for error in errors)
+    offer = job_preview_offer(job) if not malformed else None
+    audio_url = reverse('job-audio', args=[job.pk]) if offer else ''
+    if not audio_url and not malformed and job.kind=='metadata_update' and current_job_source(job) and job.location.asset_id:
+        audio_url = reverse('catalog-audio', args=[job.location_id])+'?'+urlencode(
+            {'generation':job.location.generation,'asset':str(job.location.asset_id)})
+    track = job.enrichment_track_id or job.result.get('track_id')
+    if not track and current_job_source(job):
+        track = job.location.track_id
+    try:
+        track = UUID(str(track))
+        if not Track.objects.filter(pk=track).exists():track=None
+    except (ValueError, TypeError):
+        track = None
+    outcome = describe(job.state,job.step,job.error,kind=job.kind,metadata_error=job.result.get('metadata_error'))
+    conflict = FileOperation.objects.filter(job=job,state='conflict').exists()
+    if job.state == 'queued':
+        explain_waits([job])
+    pending = FileOperation.objects.filter(job=job, state='pending').exists()
+    guide = recovery.guidance(job, outcome, conflict=conflict, pending=pending, malformed=malformed)
+    return render(request, 'native/queue_quick.html', {'job':job,'review':review,'track':track,
+        'audio_url':audio_url,'malformed':malformed,'error':diagnostic(job.error),
+        'outcome':outcome, 'recovery':guide,
+        'kind_label':JOB_TYPES.get(job.kind,job.kind),'staff':staff,
+        'queue_return':return_query(request.GET.get('queue_return','')),
+        'can_retry':staff and job.state in RETRY_STATES and current_jobs().filter(pk=pk).exists(),
+        'can_cancel':staff and job.state in ('queued','failed','blocked') and not active_review.exists()
+                     and not (pending or conflict),
+        'can_priority':staff and job.state=='queued',
+        'can_defer':staff and job.kind=='adopt' and job.state=='failed'})
+
+
+def _job_detail_flags(job, errors, track_id, *, staff, metadata_error=None):
+    """Cheap display hints only. Each POST and audio endpoint revalidates."""
+    from uuid import UUID
+    from .models import FileOperation, Review, MaintenanceEvent, Track
+    from .configuration import JOB_TYPES
+    from .logfiles import audio_tool_failure, flac_damage_likely
+    from .playback_views import job_preview_offer, current_job_source
+    from .job_outcomes import describe
+    from urllib.parse import urlencode
+    errors = [job.error, *errors]
+    flac_damage = any(flac_damage_likely(value) for value in errors)
+    malformed = flac_damage or any(isinstance(value, str) and any(
+        phrase in (audio_tool_failure(value) or '') for phrase in
+        ('Invalid data found when processing input', 'invalid frame header',
+         'invalid sync code', 'invalid CRC', 'CRC mismatch')) for value in errors)
+    active = Review.objects.filter(job=job, state__in=['pending','preparing','approved','retrying']
+        ).order_by('-created_at','pk').values_list('pk','state').first()
+    historical = active or Review.objects.filter(job=job).order_by('-created_at','pk').values_list('pk','state').first()
+    active_review = active[0] if active else None
+    review, review_state = historical if historical else (None,'')
+    # Pending decisions are distinct from accepted/preparing/retrying reviews
+    # that continue to protect the source and gate cancellation.
+    review_decision_required = bool(active and active[1]=='pending' and job.state=='review')
+    review_state_label = {'pending':'Quality review required' if job.step=='quality_review' and review_decision_required else 'Pending review','preparing':'Review preparation',
+        'approved':'Review approved','retrying':'Review analysis retry recorded',
+        'resolved':'Review resolved','dismissed':'Review dismissed','source_missing':'Review source missing'}.get(review_state,'')
+    outcome = describe(job.state,job.step,job.error,kind=job.kind,metadata_error=metadata_error)
+    pending = FileOperation.objects.filter(job=job, state='pending').exists()
+    conflict = FileOperation.objects.filter(job=job, state='conflict').exists()
+    restore = staff and MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists()
+    allowed = staff and not restore
+    retry_state = job.state in RETRY_STATES
+    current = current_jobs().filter(pk=job.pk).exists() if allowed and retry_state else False
+    cancel_state = job.state in ('queued','failed','blocked')
+    from .models import Edition
+    edition_info = None
+    track = job.enrichment_track_id or track_id
+    try:
+        track = UUID(str(track))
+        edition_info = Track.objects.filter(pk=track).values_list('edition_id','edition__date').first()
+        if not edition_info:track = None
+    except (ValueError,TypeError):
+        track = None
+    if not edition_info and job.edition_id:
+        edition_info = Edition.objects.filter(pk=job.edition_id).values_list('pk','date').first()
+    offer = job_preview_offer(job)
+    audio_url = reverse('job-audio',args=[job.pk]) if offer and not malformed else ''
+    if not audio_url and not malformed and job.kind=='metadata_update' and current_job_source(job) and job.location.asset_id:
+        audio_url = reverse('catalog-audio',args=[job.location_id])+'?'+urlencode(
+            {'generation':job.location.generation,'asset':str(job.location.asset_id)})
+    guide = recovery.guidance(job, outcome, conflict=conflict, pending=pending, malformed=malformed)
+    return {
+        'unknown_release_date':bool(edition_info and not edition_info[1]),
+        'correct_date_edition':edition_info[0] if edition_info and allowed and not (pending or conflict) else None,
+        'recovery':guide, 'diagnostic_summary':recovery.summary(job,guide,staff=staff),
+        'flac_damage':flac_damage, 'malformed':malformed, 'job_preview':offer, 'audio_url':audio_url,
+        'track':track, 'review':review, 'active_review':active_review,
+        'review_state':review_state, 'review_state_label':review_state_label,
+        'review_decision_required':review_decision_required, 'outcome':outcome,
+        'has_pending':pending, 'has_conflict':conflict, 'restore_active':restore,
+        'kind_label':JOB_TYPES.get(job.kind,job.kind.replace('_',' ').capitalize()),
+        'priority_label':{-10:'Low',0:'Normal',5:'High',10:'Urgent'}.get(job.priority,str(job.priority)),
+        'can_retry':allowed and retry_state and current,
+        'retry_unavailable':allowed and retry_state and not current,
+        'can_cancel':allowed and cancel_state and not (active_review or pending or conflict),
+        'cancel_blocked':allowed and cancel_state and bool(active_review or pending or conflict),
+        'can_priority':allowed and job.state=='queued',
+        'can_defer':allowed and job.kind=='adopt' and job.state=='failed',
+    }
+
+
+@login_required
+@require_safe
+@never_cache
 def job_detail(request, pk):
+    from .models import FileOperation, Attempt
+    from .logfiles import diagnostic, flac_damage_likely
+    from .job_outcomes import describe
+    from .queue_browse import return_query
+    queue_return = return_query(request.GET.get('queue_return',''))
+    back_url = reverse('queue') + ('?' + queue_return if queue_return else '')
+    context = {'section':'queue', 'queue_return':queue_return, 'back_url':back_url}
+    if live_status.requested(request):
+        # Only status, warning evidence and action eligibility are polled.
+        # JSON path expressions retrieve individual fields, not analysis,
+        # provider payloads, histories or profile/retention result objects.
+        from django.db.models import F
+        job = get_object_or_404(Job.objects.select_related('location').only(
+            'id','state','kind','step','progress','priority','attempts','available_at',
+            'finished_at','updated_at','blocking_adoption','error','generation','signature',
+            'enrichment_track','edition','location__present','location__generation','location__signature',
+            'location__role','location__relative_path','location__asset'
+        ).annotate(detail_scanner=F('result__analysis__scanner_error'),
+            detail_pcm=F('result__analysis__pcm_reason'),
+            detail_fingerprint=F('result__analysis__fingerprint_error'),
+            detail_precision=F('result__analysis__quality__pcm_precision__error'),
+            detail_track=F('result__track_id'), detail_metadata_error=F('result__metadata_error')), pk=pk)
+        explain_waits([job])
+        context.update(_job_detail_flags(job, (job.detail_scanner,job.detail_pcm,
+            job.detail_fingerprint,job.detail_precision), job.detail_track, staff=request.user.is_staff, metadata_error=job.detail_metadata_error))
+        context.update(job=job, safe_error=diagnostic(job.error),
+                       metadata_error=diagnostic(job.detail_metadata_error))
+        return live_status.response(request, [(key, f'native/job_detail_{name}.html', context, None)
+            for key,name in (('detail-status','status'),('detail-actions','actions'),('detail-warnings','warnings'))])
+
     job = get_object_or_404(Job.objects.select_related('location','edition','enrichment_artist','enrichment_track'), pk=pk)
     explain_waits([job])
-    from .models import FileOperation,Attempt
-    events=Event.objects.filter(job=job).order_by('-created_at','pk')
-    intents=FileOperation.objects.filter(job=job,state__in=['pending','conflict']).order_by('created_at','pk')
-    # Display a safe projection of original text/error evidence; do not
-    # change the stored result or historical attempts.
+    # Preserve the existing privacy-safe projection; no stored evidence is modified.
     from . import output_metadata
-    from .logfiles import diagnostic
-    result=dict(job.result)
-    if isinstance(result.get('analysis'),dict):
-        analysis=dict(result['analysis'])
+    result = dict(job.result)
+    analysis = result.get('analysis')
+    errors = ()
+    if isinstance(analysis,dict):
+        analysis = dict(analysis)
+        from .metadata_fields import safe_display
+        context['path_claims'] = [dict(hint,value=safe_display(hint['value']) or 'Withheld')
+                                  for hint in analysis.get('filename',{}).get('claims',[])]
+        quality = analysis.get('quality')
+        precision = quality.get('pcm_precision') if isinstance(quality,dict) else {}
+        precision = precision if isinstance(precision,dict) else {}
+        errors = (analysis.get('scanner_error'),analysis.get('pcm_reason'),
+                  analysis.get('fingerprint_error'),precision.get('error'))
         raw=analysis.get('tags') or {}
+        raw=raw if isinstance(raw,dict) else {}
         analysis['tags']={k:(v if output_metadata.safe_values(k,v) else ['Withheld'])
                           for k,v in raw.items() if k in ('title','artist','album') and isinstance(v,list)}
+        from . import pcm
+        analysis['pcm_reason']=pcm.display_reason(analysis)
         for key in ('scanner_error','pcm_reason','fingerprint_error'):
             if analysis.get(key):analysis[key]=diagnostic(analysis[key])
         analysis['acoustic_summary']=acoustid.evidence(analysis.get('acoustid'))
         result['analysis']=analysis
-    if result.get('metadata_error'):result['metadata_error']=diagnostic(result['metadata_error'])
+    raw_metadata_error=result.get('metadata_error')
+    if raw_metadata_error:result['metadata_error']=diagnostic(raw_metadata_error)
     profile_errors=result.get('profile_errors',{})
     if not isinstance(profile_errors,dict):profile_errors={}
     checks=result.get('profile_checks') or {}
     profile_rows=[{'name':name,'check':checks.get(name),'outcome':outcome,'error':diagnostic(profile_errors.get(name))}
                   for name,outcome in (result.get('profiles') or {}).items()]
+    context['published_profiles'] = sum(row['outcome'] == 'published' for row in profile_rows)
+    context['other_profiles'] = len(profile_rows) - context['published_profiles']
+    context['profile_warning'] = any(row['error'] for row in profile_rows if row['outcome'] == 'published')
+    context.update(_job_detail_flags(job,errors,result.get('track_id'),staff=request.user.is_staff,metadata_error=raw_metadata_error))
     job.result=result
     job.error=diagnostic(job.error)
+    events=Event.objects.filter(job=job).only('id','created_at','kind','message')
+    intents=FileOperation.objects.filter(job=job,state__in=['pending','conflict']).only('id','created_at','state','destination')
     event_page=keyset_page(events,request,('-created_at','pk'))
     attempt_page=keyset_page(Attempt.objects.filter(job=job),request,('-number','pk'),param='attempt_cursor')
-    for event in event_page:event.message=diagnostic(event.message)
-    for attempt in attempt_page:attempt.error=diagnostic(attempt.error)
-    return render(request,'native/job.html',{'job':job,'profile_rows':profile_rows,'page':event_page,'intents':keyset_page(intents,request,('created_at','pk'),param='intent_cursor'),'attempts':attempt_page,'section':'queue'})
+    for event in event_page:
+        # Only translate an exact stored event code for that event's own
+        # outcome; never infer a historical attempt from the current step.
+        event.recorded_outcome = describe(event.kind,event.message)
+        event.message=diagnostic(event.message)
+    for attempt in attempt_page:
+        attempt.flac_damage=flac_damage_likely(attempt.error)
+        attempt.error=diagnostic(attempt.error)
+    audio_section = job.kind in ('raw','adopt') or bool(result.get('analysis'))
+    result_section = job.kind in ('publish','metadata_update','enrich','enrich_artist') or any(
+        result.get(key) for key in ('metadata_status','metadata_role_results','relocation',
+                                    'retention_outcomes','artwork'))
+    guide=context['recovery']
+    prefer_results=(not audio_section or (guide and guide.target=='container') or
+                    (job.state=='succeeded' and result.get('retention_outcomes')))
+    default_tab = 'job-results' if result_section and prefer_results else 'job-audio-evidence' if audio_section else 'job-source'
+    context.update(job=job, source_name=Path(job.location.relative_path).name if job.location_id else '',
+        safe_error=job.error, metadata_error=result.get('metadata_error'),
+        profile_rows=profile_rows, page=event_page, attempts=attempt_page,
+        intents=keyset_page(intents,request,('created_at','pk'),param='intent_cursor'),
+        audio_section=audio_section, result_section=result_section, default_tab=default_tab)
+    # A deliberate snapshot read shares the authenticated, paginated detail
+    # projection. Only a page navigation consumes one-use action receipts.
+    if request.headers.get('X-TrackSpindle-Evidence') == '1':
+        return render(request, 'native/job_snapshot.html', {**context, 'evidence_only': True})
+    receipt = request.session.get('job_receipt')
+    if isinstance(receipt, dict) and receipt.get('pk') == str(pk):
+        context['job_receipt'] = request.session.pop('job_receipt')
+    if request.session.get('retry_receipt') == str(pk):
+        context['retry_receipt'] = request.session.pop('retry_receipt')
+    return render(request,'native/job.html',context)
 
 @login_required
+@require_safe
+@never_cache
 def catalog(request):
-    from django.db.models import Exists,OuterRef
-    config=effective()
-    from django.db.models import Q
-    durable=Location.objects.filter(asset_id=OuterRef('asset_id'),track_id=OuterRef('track_id'),present=True).filter(Q(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'])|Q(role='jellyfin',root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']))
+    import uuid
+    from django.db.models import Exists, OuterRef, Q
+    from .configuration import ROLES
+    from .library_browse import library_page, page_size
     from .models import MetadataCopy
-    normalized=MetadataCopy.objects.filter(source_id=OuterRef('asset_id'),track_id=OuterRef('track_id')).filter(Exists(Location.objects.filter(asset_id=OuterRef('output_id'),track_id=OuterRef('track_id'),present=True).filter(Q(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'])|Q(role='jellyfin',root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']))))
-    qs = Location.objects.filter(asset__isnull=False).select_related('asset','track__edition','track__recording').annotate(has_permanent=Exists(durable),has_normalized=Exists(normalized)).order_by('role','pk')
-    track=request.GET.get('track','')
+    from .permanent import absence_label, latest_changes
+    from .playback_views import catalog_preview_offers
+    config = effective()
+    roles = {'raw': 'Raw', 'hold': 'Review hold', 'pre-share': 'Pre-share',
+             'share': 'Share', 'jellyfin': 'Jellyfin'}
+    role = request.GET.get('role', '')
+    present = request.GET.get('present', '')
+    directory = request.GET.get('directory', '')
+    ownership = request.GET.get('ownership', '')
+    if (role and role not in roles) or present not in ('', 'yes', 'no') or directory not in ('', 'current', 'previous') or ownership not in ('', 'managed', 'unmanaged'):
+        return HttpResponse('Unknown audio catalog filter', status=400)
+    roots = {**{r: config[key] for r, key in ROLES.items()}, 'hold': config['PRE_SHARE_DIRECTORY_PATH']}
+    current = Q()
+    for r, root in roots.items():
+        current |= Q(role=r, root=root)
+    durable = Location.objects.filter(asset_id=OuterRef('asset_id'), track_id=OuterRef('track_id'), present=True).filter(
+        Q(role='pre-share', root=config['PRE_SHARE_DIRECTORY_PATH']) | Q(role='jellyfin', root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']))
+    normalized = MetadataCopy.objects.filter(source_id=OuterRef('asset_id'), track_id=OuterRef('track_id')).filter(
+        Exists(Location.objects.filter(asset_id=OuterRef('output_id'), track_id=OuterRef('track_id'), present=True).filter(
+            Q(role='pre-share', root=config['PRE_SHARE_DIRECTORY_PATH']) | Q(role='jellyfin', root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']))))
+    qs = Location.objects.filter(asset__isnull=False).select_related('asset', 'track__edition', 'track__recording').only(
+        'id', 'role', 'root', 'relative_path', 'asset_id', 'track_id', 'present', 'managed', 'generation', 'signature',
+        'asset__technical', 'track__title', 'track__recording__title', 'track__edition__title', 'track__edition__album_artist_credit'
+    ).annotate(has_permanent=Exists(durable), has_normalized=Exists(normalized))
+    track = request.GET.get('track', '')
     if track:
-        import uuid
-        try:qs=qs.filter(track_id=uuid.UUID(track))
-        except ValueError:return HttpResponse('Invalid track identifier',status=400)
-    role = request.GET.get('role','')
+        try:
+            track = str(uuid.UUID(track))
+        except ValueError:
+            return HttpResponse('Invalid track identifier', status=400)
+        qs = qs.filter(track_id=track)
     if role:
         qs = qs.filter(role=role)
-    from django.db.models import Q
-    query=request.GET.get('q','').strip()
-    present=request.GET.get('present','')
+    query = request.GET.get('q', '').strip()
     if query:
-        qs=qs.filter(Q(relative_path__icontains=query)|Q(track__title__icontains=query)|Q(track__edition__title__icontains=query)|Q(track__edition__album_artist_credit__icontains=query))
-    if present in ('yes','no'):
-        qs=qs.filter(present=present=='yes')
-    return render(request,'native/catalog.html',{'page':keyset_page(qs,request,('role','pk')),'role':role,'query':query,'present':present,'track_filter':track,'section':'catalog','writes':config['MEDIA_WRITE_ENABLED']})
+        qs = qs.filter(Q(relative_path__icontains=query) | Q(track__title__icontains=query) |
+                       Q(track__edition__title__icontains=query) | Q(track__edition__album_artist_credit__icontains=query))
+    if present:
+        qs = qs.filter(present=present == 'yes')
+    if directory:
+        qs = qs.filter(current) if directory == 'current' else qs.exclude(current)
+    if ownership:
+        qs = qs.filter(managed=ownership == 'managed')
+    filters = {'track': track, 'role': role, 'q': query, 'present': present,
+               'directory': directory, 'ownership': ownership, 'size': page_size(request.GET)}
+    context = library_page(request, qs, ('role', 'pk'), filters)
+    changes = latest_changes([loc.pk for loc in context['page'] if loc.role in ('pre-share', 'share', 'jellyfin')])
+    preview_offers = catalog_preview_offers(context['page'], config)
+    for loc in context['page']:
+        loc.role_label = roles.get(loc.role, loc.role)
+        loc.current_root = loc.root == roots.get(loc.role)
+        loc.availability = absence_label(loc, changes.get(loc.pk)) if loc.role in ('pre-share', 'share', 'jellyfin') else (
+            'Recorded present' if loc.present else 'Recorded unavailable')
+        loc.preview_available = loc.pk in preview_offers
+        loc.metadata_available = bool(request.user.is_staff and config['MEDIA_WRITE_ENABLED'] and loc.preview_available
+                                      and loc.role in ('pre-share', 'jellyfin') and loc.managed and loc.track_id)
+    from urllib.parse import urlencode
+    context.update(role=role, roles=roles, query=query, present=present, directory=directory, ownership=ownership,
+                   track_filter=track, clear_track_url=reverse('catalog') + '?' + urlencode({**filters, 'track': ''}),
+                   section='catalog', writes=config['MEDIA_WRITE_ENABLED'])
+    return render(request, 'native/catalog.html', context)
 
 @login_required
 def about(request):
@@ -179,7 +497,28 @@ def about(request):
         version = (Path(__file__).resolve().parents[2] / 'VERSION').read_text(encoding='ascii').strip()
     except (OSError, UnicodeError):
         version = ''
-    return render(request, 'native/about.html', {'section': 'about', 'product_version': version})
+    from .version_history import history, RELEASES
+    from django.db.migrations.recorder import MigrationRecorder
+    from datetime import datetime
+    import re
+    revision = built_at = ''
+    try:
+        ref, timestamp = (Path(__file__).resolve().parents[2] / 'build-info.txt').read_text(encoding='ascii').splitlines()
+        if re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', ref):
+            revision = ref
+        if timestamp:
+            built_at = datetime.strptime(timestamp, '%Y-%m-%dT%H:%M:%SZ').strftime('%Y-%m-%d %H:%M UTC')
+    except (OSError, ValueError):
+        pass
+    schema = MigrationRecorder(connection).migration_qs.filter(app='native').order_by('-name').values_list('name', flat=True).first()
+    published = next((item for item in RELEASES if item['key'] == version), None)
+    return render(request, 'native/about.html', {
+        'source_revision':revision, 'built_at':built_at, 'schema_name':schema,
+        'channel':published['stage'] if published else ('Alpha candidate' if '-alpha.' in version else 'Development'),
+        'installed_release':published,
+        'section': 'about', 'product_version': version,
+        **history(request.GET.get('version'), version),
+    })
 
 
 @login_required
@@ -187,8 +526,25 @@ def about(request):
 @sensitive_post_parameters('credential', 'user_key')
 def settings_page(request):
     from . import metadata_policy
+    from .settings_sections import organize
     error = ''
-    if request.method == 'POST':
+    preview = None
+    target = ''
+    if request.method == 'POST' and request.POST.get('name') == 'preview_exclusions':
+        if not request.user.is_staff:
+            return HttpResponseForbidden()
+        from .discovery import excluded, exclusion_patterns
+        sample = request.POST.get('sample', '')
+        patterns = request.POST.get('patterns', '')
+        target = 'setting-DISCOVERY_EXCLUDE_GLOBS'
+        if not sample.strip() or '/' in sample or len(sample) > 255 or len(patterns) > 8192:
+            preview = dict(message='Enter one name up to 255 characters and patterns up to 8192 characters.')
+        else:
+            rules = exclusion_patterns(patterns)
+            matches = [p for p in rules if excluded(sample, [p])] if not sample.startswith('.') else []
+            preview = dict(sample=sample, patterns=patterns, matches=matches,
+                           hidden=sample.startswith('.'), excluded=excluded(sample, rules))
+    elif request.method == 'POST':
         if not request.user.is_staff:
             return HttpResponseForbidden()
         name = request.POST.get('name')
@@ -197,91 +553,63 @@ def settings_page(request):
             if provider not in provider_keys.LABELS:
                 return HttpResponseForbidden()
             action = request.POST.get('action')
+            category = ''
             try:
                 provider_keys.update(provider, action, request.POST.get('credential', ''), request.POST.get('user_key', ''))
                 message = 'Authorization confirmed. Credential saved.' if action == 'save' else 'Saved credential cleared.'
                 ok = True
             except ValidationError as exc:
+                category = getattr(exc, 'code', '')
                 message = exc.messages[0] + ' No changes saved.'
                 ok = False
-            request.session['credential_notice'] = {'provider': provider, 'ok': ok, 'message': message}
+            request.session['credential_notice'] = {'provider': provider, 'ok': ok, 'message': message, 'category': category}
             return redirect(reverse('settings') + '#credential-' + provider)
-        elif name == 'METADATA_OUTPUT_POLICY':
-            output = request.POST.get('output')
+        from django.core import signing
+        from . import settings_page as editor
+        from .models import MaintenanceEvent
+        output = request.POST.get('output', '') if name == editor.OUTPUT else ''
+        if name == editor.OUTPUT:
             if output not in metadata_policy.OUTPUTS:
                 return HttpResponseForbidden()
-            try:
-                with transaction.atomic():
-                    from .models import MaintenanceEvent
-                    Control.objects.select_for_update().get(pk=1)
-                    if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
-                        raise ValidationError('Restore is queued or running')
-                    key = metadata_policy.SETTING_PREFIX + output
-                    if request.POST.get('action') == 'clear':
-                        Setting.objects.filter(pk=key).delete()
-                    else:
-                        value = metadata_policy.parse_form(request.POST)
-                        Setting.objects.update_or_create(pk=key, defaults={'value':value})
-                    Event.objects.create(kind='metadata_policy',message='Desired metadata policy saved; no files queued',
-                        data={'output':output,'actor':request.user.pk})
-                return redirect(reverse('settings')+'#policy-'+output)
-            except (ValidationError, ValueError, TypeError) as exc:
-                error = '; '.join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
         elif name not in EDITABLE:
             return HttpResponseForbidden()
-        else:
-            # Existing settings validation and path-change transaction follow.
-            try:
-                with transaction.atomic():
-                    from .models import MaintenanceEvent, FileOperation, Review
-                    control=Control.objects.select_for_update().get(pk=1)
-                    if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
-                        raise ValidationError('Restore is queued or running')
-                    if name in PATH_SETTINGS:
-                        if not control.paused or Job.objects.filter(state='running').exists():
-                            raise ValidationError('Pause and drain processing before changing a path')
-                        if MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists() or FileOperation.objects.filter(state__in=['pending','conflict']).exists():
-                            raise ValidationError('Finish pending maintenance and file operations before changing a path')
-                        from .metadata_requests import active
-                        if active().exists():raise ValidationError('Finish or stop active metadata requests before changing paths')
-                        if name=='PRE_SHARE_DIRECTORY_PATH' and Review.objects.filter(state__in=['pending','preparing','approved','retrying'],held_location__isnull=False).exists():
-                            raise ValidationError('Resolve active review holds before changing the pre-share root')
-                        import hashlib
-                        lock=int.from_bytes(hashlib.sha256(b'native-discovery-settings').digest()[:8],'big',signed=True)
-                        with connection.cursor() as cursor:
-                            cursor.execute('SELECT pg_try_advisory_xact_lock(%s)',[lock])
-                            if not cursor.fetchone()[0]:
-                                raise ValidationError('A discovery scan is active; retry after the scan finishes')
-                    if request.POST.get('action') == 'clear':
-                        Setting.objects.filter(pk=name).delete()
-                    else:
-                        Setting.objects.update_or_create(pk=name, defaults={'value':validate(name,request.POST.get('value',''))})
-                    values=effective()
-                    if name in PATH_SETTINGS:
-                        from pathlib import Path
-                        path=Path(values[name])
-                        if not path.is_dir() or path.resolve(strict=True)!=path:
-                            raise ValidationError('Choose an existing canonical directory')
-                        if name!='BACKUP_DIRECTORY_PATH':
-                            control.adoption_scanned=False;control.adoption_error=''
-                            control.save(update_fields=['adoption_scanned','adoption_error','updated_at'])
-                        Event.objects.create(kind='path_setting',message='Path changed without moving files',data={'setting':name,'actor':request.user.pk})
-                return redirect(reverse('settings')+'#setting-'+name)
-            except ValidationError as exc:
-                error = '; '.join(exc.messages)
+        try:
+            with transaction.atomic():
+                control = Control.objects.select_for_update().get(pk=1)
+                if MaintenanceEvent.objects.filter(kind='restore', state__in=['queued','running']).exists():
+                    raise ValidationError('Restore is queued or running')
+                return editor.review_change(request, control, name, output)
+        except signing.BadSignature:
+            error = 'The review expired or is invalid. Review the setting again.'
+        except ValidationError as exc:
+            error = ' '.join(exc.messages)
+        except (ValueError, TypeError):
+            error = 'Check the selected values and artwork targets.'
+        target = 'policy-' + output if output else 'setting-' + name
+    from .settings_page import describe
     values = effective()
-    from .configuration import HELP, settings_groups
-    from .naming import KEYS as NAMING_KEYS
-    import os
-    saved=set(Setting.objects.values_list('name',flat=True))
-    rows=[{'name':k,'value':str(value).lower() if isinstance(value,bool) else value,'source':'Saved override' if k in saved else 'Environment' if k in os.environ else 'Default','editable':k in EDITABLE,'help':HELP.get(k,''),'boolean':isinstance(value,bool)} for k,value in values.items() if k not in NAMING_KEYS.values()]
-    for row in rows:
-        if row['name']=='LOCAL_AUDIO_ANALYSIS':
-            row['choices']=[{'key':k,'label':label,'selected':k==row['value']} for k,label in metadata_policy.ANALYSIS_MODES.items()]
-    return render(request,'native/settings.html',{'groups':list(settings_groups(rows)),'error':error,'section':'settings',
-        'notice':request.session.pop('credential_notice', None) if request.user.is_staff else None,
-        'credentials':list(provider_keys.rows()) if request.user.is_staff else [],
-        'metadata_policies':metadata_policy.settings_rows()})
+    groups, roles = describe(values, request.user.is_staff)
+    credentials = list(provider_keys.rows()) if request.user.is_staff else []
+    outputs = metadata_policy.settings_rows()
+    if error and not output:
+        for _, _, rows in groups:
+            for row in rows:
+                if row['name'] != name:
+                    continue
+                row['problem'] = error
+                if not request.POST.get('ticket') and request.POST.get('action') == 'save':
+                    value = request.POST.get('value', '')
+                    digits = value.removeprefix('-')
+                    if value in row['choices'] or (row['numeric'] and len(digits) <= 12
+                                                    and digits.isascii() and digits.isdecimal()):
+                        row['proposal'] = value
+    return render(request, 'native/settings.html', {
+        'groups': groups, 'roles': roles, 'error': error, 'target': target, 'section': 'settings',
+        'receipt': request.session.pop('settings_notice', None) if request.user.is_staff else None,
+        'notice': request.session.pop('credential_notice', None) if request.user.is_staff else None,
+        'credentials': credentials, 'preview': preview, 'metadata_policies': outputs,
+        **organize(groups, roles, outputs, credentials, values)})
+
 
 @login_required
 @require_POST
@@ -293,6 +621,8 @@ def pause(request):
         from .models import MaintenanceEvent
         if MaintenanceEvent.objects.filter(kind__in=['restore','source_check','hold_cleanup','recovery_cleanup','catalog_merge','operation_recovery'],state__in=['queued','running']).exists():
             return HttpResponseForbidden('Maintenance is queued or in progress')
+        if row.setup_phase != 'ready':
+            return redirect('first-start' if row.setup_phase == 'hold' else 'first-setup')
         if request.POST.get('action')=='resume':
             from . import backups
             if backups.reconciliation_pending(backups.latest_restore()):
@@ -300,10 +630,10 @@ def pause(request):
         row.paused = request.POST.get('action') != 'resume'
         row.save(update_fields=['paused','updated_at'])
         Event.objects.create(kind='control',message='Paused' if row.paused else 'Resumed',data={'actor':request.user.pk})
+    request.session['processing_receipt'] = 'pause' if row.paused else 'resume'
     return redirect('dashboard')
 
 RETRY_STATES=('failed','blocked','cancelled')
-BULK_RETRY_SALT='native.queue.bulk-retry'
 
 
 def retry_locked(job,actor,batch=None):
@@ -342,6 +672,21 @@ def retry_locked(job,actor,batch=None):
     Event.objects.create(job=job,kind='retry',message='Manual retry',data=data)
 
 
+def job_action_redirect(request, pk, title, body, level='success'):
+    receipt = {'pk': str(pk), 'title': title, 'body': body, 'level': level}
+    # Queue quick actions return only to an internal Queue URL reconstructed
+    # from validated filter parameters and the signed cursor.
+    if 'queue_return' in request.POST:
+        from django.http import QueryDict
+        from .queue_browse import filters, url_params
+        query = QueryDict(request.POST.get('queue_return','').lstrip('?'))
+        request.session['queue_notice'] = receipt
+        return redirect(reverse('queue')+'?'+url_params(filters(query),query))
+    from .queue_browse import detail_return_url
+    request.session['job_receipt'] = receipt
+    return redirect(detail_return_url(pk,request.POST.get('detail_return','')))
+
+
 @login_required
 @require_POST
 def retry(request, pk):
@@ -352,71 +697,25 @@ def retry(request, pk):
             Control.objects.select_for_update().get(pk=1)
             job=get_object_or_404(current_jobs().select_for_update(of=('self',)),pk=pk,state__in=RETRY_STATES)
             retry_locked(job,request.user.pk)
-    except ValueError as exc:
-        return HttpResponse(str(exc),status=409)
-    except IntegrityError:
-        return HttpResponse('A concurrent or competing job prevents retry. Resolve the conflict and refresh the queue.',status=409)
-    return redirect('job',pk=pk)
-
-
-def retry_version(job):
-    return [str(job.pk),job.state,job.updated_at.isoformat()]
-
-
-def bulk_return(request):
-    from urllib.parse import urlencode
-    params={k:request.POST.get(k,'') for k in ('q','kind','state','sort')}
-    return reverse('queue')+'?'+urlencode({**params,'bulk':'1'})
-
-
-@login_required
-@require_POST
-def bulk_retry(request):
-    """Confirm a bounded page selection, then queue all or none."""
-    if not request.user.is_staff:return HttpResponseForbidden()
-    import uuid
-    from django.core import signing
-    from django.db import IntegrityError
-    salt=BULK_RETRY_SALT+'-'+str(request.user.pk)
-    token=request.POST.get('selection','')
-    back=bulk_return(request)
-    try:
-        if token:
-            selection=signing.loads(token,salt=salt,max_age=900)
-            expected=selection['versions']
-            ids=[uuid.UUID(v[0]) for v in expected]
-            back=selection['back']
-        else:
-            ids=[uuid.UUID(v) for v in request.POST.getlist('job')]
-        if not 1<=len(ids)<=50 or len(set(ids))!=len(ids):
-            raise ValueError('Select distinct retryable jobs on one page.')
-    except (ValueError,TypeError,KeyError,IndexError,signing.BadSignature):
-        return render(request,'native/queue_retry.html',{'error':'Selection expired or invalid. Return to the queue and select jobs again.','back':back,'section':'queue'},status=409)
-    rows=current_jobs().filter(pk__in=ids,state__in=RETRY_STATES).order_by('pk')
-    error=''
-    try:
-        if not token:
-            selected=list(rows.select_related('location','edition','enrichment_track','enrichment_artist'))
-            if len(selected)!=len(ids):
-                raise ValueError('A selected job is no longer current or retryable.')
-            token=signing.dumps({'versions':[retry_version(j) for j in selected],'back':back},salt=salt,compress=True)
-            return render(request,'native/queue_retry.html',{'rows':selected,'selection':token,'back':back,'section':'queue'})
-        with transaction.atomic():
-            Control.objects.select_for_update().get(pk=1)
-            locked=list(rows.select_for_update(of=('self',)))
-            if [retry_version(j) for j in locked]!=expected:
-                raise ValueError('A selected job changed. Select the jobs again.')
-            batch=uuid.uuid4().hex
-            for job in locked:
-                try:retry_locked(job,request.user.pk,batch)
-                except ValueError as exc:
-                    raise ValueError(f'Job {job.pk}: {exc}') from None
-    except ValueError as exc:error=str(exc)
-    except IntegrityError:error='A concurrent or competing job prevents retry. Refresh the queue and resolve the conflict.'
-    if error:
-        return render(request,'native/queue_retry.html',{'error':error,'back':back,'section':'queue'},status=409)
-    request.session['queue_notice']=f'Queued {len(ids)} jobs for retry. Existing checkpoints and attempt history were kept.'
-    return redirect(back)
+    except (ValueError, IntegrityError, Http404) as exc:
+        # Missing records retain normal 404 handling. Only staff get a link
+        # to an existing job. Never replay the POST or echo exception arguments.
+        if isinstance(exc, Http404) and not Job.objects.filter(pk=pk).exists():
+            raise
+        from .queue_browse import detail_return_url, return_query
+        params = return_query(request.POST.get('queue_return') or request.POST.get('detail_return',''))
+        reason = 'A competing job or file operation prevented this retry.'
+        if isinstance(exc, Http404):
+            reason = 'This job or source observation is no longer eligible for retry.'
+        elif isinstance(exc, ValueError) and str(exc) == 'Restore queued or running':
+            reason = 'A database restore is queued or running.'
+        elif isinstance(exc, ValueError) and str(exc).startswith('Another intent owns'):
+            reason = 'Another file operation owns this destination. Inspect System recovery first.'
+        return render(request, 'native/retry_changed.html', {
+            'section':'queue', 'reason':reason, 'detail':detail_return_url(pk, params),
+            'listing':reverse('queue') + ('?' + params if params else '')}, status=409)
+    return job_action_redirect(request, pk, 'Retry queued',
+        'Processing was not resumed. The job may leave the current filters. Check its status for the outcome.', 'info')
 
 
 @login_required
@@ -429,11 +728,13 @@ def defer_adoption(request,pk):
         return HttpResponseForbidden('Confirm the action to confirm unresolved adoption')
     with transaction.atomic():
         Control.objects.select_for_update().get(pk=1)
-        job=get_object_or_404(Job.objects.select_for_update(of=('self',)),pk=pk,kind='adopt',state='failed')
+        job=get_object_or_404(Job.objects.select_for_update(of=('self',)),pk=pk)
+        if job.kind != 'adopt' or job.state != 'failed':
+            return confirmation_problem(request, 'This job is no longer a failed adoption. Check its current state.')
         job.state='blocked';job.step='adoption_deferred'
         job.save(update_fields=['state','step','updated_at'])
         Event.objects.create(job=job,kind='adoption_deferred',message='Administrator deferred unresolved permanent audio; file unchanged',data={'actor':request.user.pk})
-    return redirect('job',pk=pk)
+    return job_action_redirect(request, pk, 'Adoption deferred', 'The file was left unchanged and its identity remains unresolved.', 'info')
 
 @login_required
 @require_POST
@@ -445,7 +746,8 @@ def update_metadata(request,pk):
     try:
         job=metadata_update.enqueue(pk,effective(),request.user.pk,restart=request.POST.get('restart')=='1')
     except (ValueError,Location.DoesNotExist) as exc:
-        return HttpResponse(str(exc) or 'Location is not eligible for managed metadata updates',status=409)
+        from .logfiles import diagnostic
+        return confirmation_problem(request, diagnostic(str(exc)) or 'Location is no longer eligible for managed metadata updates.')
     return redirect('job',pk=job.pk)
 
 @login_required
@@ -458,18 +760,20 @@ def cancel_job(request,pk):
     with transaction.atomic():
         Control.objects.select_for_update().get(pk=1)
         if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
-            return HttpResponse('Restore queued or running',status=409)
-        job=get_object_or_404(Job.objects.select_for_update(),pk=pk,state__in=['queued','failed','blocked'])
+            return confirmation_problem(request, 'Restore queued or running')
+        job=get_object_or_404(Job.objects.select_for_update(),pk=pk)
+        if job.state not in ('queued','failed','blocked'):
+            return confirmation_problem(request, 'The job changed and can no longer be cancelled.')
         if FileOperation.objects.filter(job=job,state__in=['pending','conflict']).exists():
-            return HttpResponse('Resolve pending/conflicting file intents in System before cancelling',status=409)
+            return confirmation_problem(request, 'Resolve pending/conflicting file intents in System before cancelling')
         if Review.objects.filter(job=job,state__in=['pending','preparing','approved','retrying']).exists():
-            return HttpResponse('Resolve the active review before cancelling this job',status=409)
+            return confirmation_problem(request, 'Resolve the active review before cancelling this job')
         job.state='cancelled';job.finished_at=timezone.now();job.error='Cancelled by administrator; all media and history preserved'
         job.save(update_fields=['state','finished_at','error','updated_at'])
         from .queue import record_request_outcome
         record_request_outcome(job,'cancelled',job.finished_at)
         Event.objects.create(job=job,kind='job_cancelled',message=job.error,data={'actor':request.user.pk})
-    return redirect('job',pk=pk)
+    return job_action_redirect(request, pk, 'Job cancelled', 'Media, staged files and history were kept.')
 
 @login_required
 @require_POST
@@ -487,4 +791,6 @@ def set_priority(request,pk):
         before=job.priority
         job.priority=priority;job.save(update_fields=['priority','updated_at'])
         Event.objects.create(job=job,kind='priority_changed',message='Queue priority changed',data={'actor':request.user.pk,'previous':before,'priority':priority})
-    return redirect('job',pk=pk)
+    return job_action_redirect(request, pk, 'Priority saved' if priority != before else 'Priority unchanged',
+                               'The scheduler still checks worker availability and eligibility.',
+                               'success' if priority != before else 'info')

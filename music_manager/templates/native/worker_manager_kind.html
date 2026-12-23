@@ -1,0 +1,5 @@
+<div class="manager-kind-facts" data-live-key="manager-kind-{{ row.kind }}">
+  {% if row.paused %}<span class="album-status album-status-warning">Paused</span>{% else %}<span class="album-status album-status-good">Allowed</span>{% endif %}
+  <span class="manager-kind-count"><a href="{% url 'queue' %}?kind={{ row.kind|urlencode }}&amp;state=queued">{% if row.counts_available %}{{ row.queued }}{% else %}—{% endif %} queued</a></span>
+  <span class="manager-kind-count"><a href="{% url 'queue' %}?kind={{ row.kind|urlencode }}&amp;state=running">{% if row.counts_available %}{{ row.running }}{% else %}—{% endif %} running</a></span>
+</div>

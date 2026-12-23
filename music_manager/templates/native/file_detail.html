@@ -1,58 +1,56 @@
-{% extends 'base.html' %}{% load static %}{% block content %}<script defer src="{% static 'audio-inspection.js' %}"></script><div class="detail-page">
-<p class="detail-breadcrumb"><a href="{% url 'catalog' %}">Audio catalog</a></p><div class="detail-heading"><h1>Current file metadata</h1>
-<p class="text-break">{{ location.role }} · {{ location.root }}/{{ location.relative_path }}</p>
-<p>{% if location.track %}<a href="{% url 'album' location.track.edition_id %}">{{ location.track.edition.album_artist_credit }} — {{ location.track.edition.title }}</a> · {{ location.track.title }} · <a href="{% url 'catalog' %}?track={{ location.track_id }}">All audio locations for this track</a>{% else %}Unresolved catalog placement · <a href="{% url 'catalog' %}">Audio catalog</a>{% endif %}</p></div>
-{% if user.is_staff and location.track and location.role != 'hold' %}<p class="detail-action-bar"><a class="btn btn-primary" href="{% url 'metadata-request-scope' 'track' location.track_id %}">Enrich or apply track metadata</a> · <a href="{% url 'metadata-facts' 'track' location.track_id %}">Catalog metadata evidence</a></p>{% endif %}
-<p><a href="{% url 'file-detail' location.pk %}">Refresh embedded tags</a>. This reads only the selected file's embedded metadata; no files or catalog records are modified.</p>
-{% if location.role == 'pre-share' or location.role == 'share' or location.role == 'jellyfin' %}
-<p><a href="{% url 'permanent' %}?view=all&amp;location={{ location.pk }}">Permanent source status and file check</a> · <a href="{% url 'permanent' %}?view=history&amp;location={{ location.pk }}">Change history</a></p>
-{% endif %}
-{% if location.role == 'hold' %}
-<section class="detail-panel">
-<h2>Protected review source</h2>
-<p>This location is a hidden review copy in pre-share. It does not count as a retained album track or authorize raw cleanup. Its metadata is available here read-only. Open a pending review to listen, compare or approve the identity under the existing source checks.</p>
-{% for item in hold_reviews %}
-<p><a href="{% url 'review' item.pk %}">{{ item.job.location.relative_path|default:"Linked review" }}</a> · {% include 'native/status_badge.html' with state=item.state only %} · {{ item.created_at }}</p>
-{% empty %}<p>No associated review is currently recorded for this hold. The catalog entry and file are preserved.</p>{% endfor %}
-{% if hold_reviews.has_previous %}<a href="?review_page={{ hold_reviews.previous_page_number }}">Previous reviews</a>{% endif %}
-{% if hold_reviews.has_next %}<a href="?review_page={{ hold_reviews.next_page_number }}">More reviews</a>{% endif %}
-<p class="small"><a href="{% url 'reviews' %}">All reviews</a>. A resolved or dismissed review is historical and does not by itself imply the held file can be removed.</p>
-</section>
-{% endif %}
-{% if error %}<p class="alert alert-warning">{{ error }}</p>{% endif %}
-{% if location.role != 'hold' and location.present and observation_matches %}{% if location.role != "raw" %}{% include "native/playback_button.html" with source=location title=location.relative_path %}{% endif %}{% url 'inspect-file' location.pk as inspection_url %}{% include 'native/audio_inspection.html' %}{% endif %}
-{% if read_ok %}
-<section class="detail-panel"><h2>File and evidence summary</h2><p>Read from disk at {{ inspected_at }} · Tag format: {{ family }}</p>
-{% if not observation_matches %}<p class="alert alert-warning">The file's size, modification time or other recorded observation differs from the catalog. Tags below are from the current path, but the catalog comparison may refer to previous audio. Reconcile before relying on its identity.</p>{% endif %}
-{% if location.role == 'raw' %}<p>Raw input tags are intentionally unchanged. Differences from the catalog can be normal; view the pre-share or Jellyfin copies to check applied metadata.</p>{% endif %}
-{% if location.role == 'share' %}<p>Share output compares current catalog and profile text policy using this file's existing inherited text; it cannot establish missing inherited values from the source master. The quality marker reflects the recorded source screening for a lossless derivative; MP3 is NOT_APPLICABLE. No new scan is performed here.</p>{% endif %}
-{% if lossless_evidence %}<p>Cataloged lossless evidence: {% if lossless_evidence.verified_genuine %}Verified genuine{% elif lossless_evidence.album_eligible and lossless_evidence.verdict == 'INCONCLUSIVE' %}Accepted inconclusive — genuine origin not established{% elif lossless_evidence.scan_status == 'FAILED' %}Scan failed{% elif lossless_evidence.verdict %}{{ lossless_evidence.verdict }} (not established as eligible){% else %}Not established / not applicable{% endif %}. Lossless album eligibility: {{ lossless_evidence.album_eligible|yesno:"Yes,No" }}.</p>{% endif %}
-{% if source_lossless %}<p>Recorded publication source screening: {% if source_lossless.verified_genuine %}GENUINE{% elif source_lossless.verdict == 'INCONCLUSIVE' %}Accepted INCONCLUSIVE — genuine origin not established{% else %}{{ source_lossless.verdict|default:"Not established" }}{% endif %}. This is source evidence, not a scan of the derivative.</p>{% endif %}
-{% if share_marker_unknown %}<p class="text-warning">No matching recorded lossless source evidence is available; LOSSLESS_CHECK cannot be compared to an authoritative expected marker.</p>{% endif %}
-{% if read_only_format %}<p class="alert alert-warning">Read-only legacy tag inspection; full portable text writing or verification is unsupported for this file.</p>{% endif %}
-{% if ancillary %}<p>Container metadata: {{ ancillary.coverage }}. {{ ancillary.removable }} recognized item(s) {% if ancillary.blocked %}found. No changes can be applied{% else %}would be cleaned on a staged copy during managed application{% endif %}. {% if ancillary.blocked %}<strong>Application blocked:</strong> {{ ancillary.blocked|join:"; " }}.{% endif %}</p>{% endif %}
-{% if unknown_count != None %}<p>Custom, unrecognized or unsupported embedded text/binary entries: {{ unknown_count }}. Values are not shown to avoid exposing private metadata.</p>{% endif %}
-{% if text_matches_policy != None %}<p>Supported portable text inventory {% if text_matches_policy %}matches{% else %}differs from{% endif %} the desired policy. This is not an artwork or audio-integrity certification.</p>{% endif %}
-{% if comparison_error %}<p class="alert alert-warning">{{ comparison_error }}</p>{% endif %}
-{% if comparison %}<div class="detail-metrics"><div class="detail-stat"><span>Matching fields</span><strong>{{ matches }}</strong></div><div class="detail-stat"><span>Different or missing fields</span><strong>{{ differences }}</strong></div></div><p class="detail-help">Compares supported normalized values, not audio samples or full-file hashes.</p>{% else %}<p>No confirmed catalog metadata comparison is available.</p>{% endif %}
-</section><section class="detail-panel" x-data="{fieldStatus: 'All'}"><h2>Embedded text and catalog comparison</h2>
-{% if comparison %}<div class="d-flex flex-wrap gap-2 mb-3" role="group" aria-label="Show fields by comparison">
-<button type="button" class="btn btn-sm btn-outline-secondary" :class="{active:fieldStatus==='All'}" :aria-pressed="fieldStatus==='All'" @click="fieldStatus='All'">All {{ rows|length }}</button>
-{% for status,count in field_filters %}<button type="button" class="btn btn-sm btn-outline-secondary" :class="{active:fieldStatus==='{{ status }}'}" :aria-pressed="fieldStatus==='{{ status }}'" @click="fieldStatus='{{ status }}'">{{ status }} {{ count }}</button>{% endfor %}
-</div>{% endif %}<div class="table-responsive"><table class="table"><thead><tr><th scope="col">Field</th><th scope="col">Current embedded value</th>{% if comparison %}<th scope="col">Catalog expected value</th><th scope="col" class="text-nowrap">Comparison</th>{% endif %}</tr></thead><tbody>
-{% for row in rows %}<tr x-show="fieldStatus==='All' || fieldStatus==='{{ row.status|default:'Uncompared' }}'"><th scope="row">{{ row.label }}{% if row.category %}<div class="small fw-normal">{{ row.category }}</div>{% endif %}{% if row.reason %}<div class="small fw-normal text-body-secondary">{{ row.reason }}</div>{% endif %}</th><td class="text-break">{% for value in row.values %}<div style="white-space:pre-wrap">{{ value }}</div>{% empty %}—{% endfor %}</td>{% if comparison %}<td class="text-break">{% if row.compared %}{% for value in row.expected %}<div style="white-space:pre-wrap">{{ value }}</div>{% empty %}Not set{% endfor %}{% else %}—{% endif %}</td><td class="text-nowrap">{% if row.status == 'Matches' %}<span class="album-status text-nowrap album-status-good">Matches</span>{% elif row.status %}<span class="album-status text-nowrap album-status-warning">{{ row.status }}</span>{% else %}—{% endif %}</td>{% endif %}</tr>{% empty %}<tr><td colspan="{% if comparison %}4{% else %}2{% endif %}">No supported populated embedded tags.</td></tr>{% endfor %}
-</tbody></table></div>
-{% if policy_categories %}<h2 class="h5 mt-4">Desired output policy</h2><p>Saved or default categories: {{ policy_categories|join:', ' }}. Inheritance: {{ policy_inheritance }}. The table compares supported text values to this policy. Existing files are not automatically rewritten. Artwork and measurement policies apply on normal processing or explicit application; this page does not download or measure anything.</p>{% endif %}
-</section><section class="detail-panel"><h2>Embedded artwork</h2>
-<p class="small">Cleanup shows the image before output selection. The original file stays unchanged. Static TIFF, PGM, PPM and supported AVIF images use PNG for embedding. AVIF decoding uses 8-bit color.</p>
-{% if artwork_rows %}<div class="table-responsive"><table class="table"><thead><tr><th>Type</th><th>Dimensions (pixels)</th><th scope="col">Size</th><th>Input format</th><th>After cleanup</th><th>Inspection</th></tr></thead><tbody>{% for image in artwork_rows %}<tr><td>{{ image.type }}</td><td>{% if image.width %}{{ image.width }} × {{ image.height }}{% else %}—{% endif %}</td><td>{% if image.bytes != None %}<details class="d-inline-block"><summary class="text-nowrap" title="{{ image.bytes|stringformat:'d' }} bytes">{{ image.bytes|filesizeformat }}</summary><span class="text-nowrap">{{ image.bytes|stringformat:'d' }} bytes</span></details>{% else %}—{% endif %}</td><td>{{ image.mime }}</td><td>{% if image.cleaned %}{{ image.cleaned.mime }} · {{ image.cleaned.width }} × {{ image.cleaned.height }} px · {{ image.cleaned.bytes|filesizeformat }}{% else %}—{% endif %}</td><td>{{ image.status }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p>No readable embedded pictures.</p>{% endif %}
-{% if cover_status %}<p>Local folder cover · {{ cover_status }}{% if user.is_staff and location.track_id %} · <a href="{% url 'artwork-review' location.track.edition_id %}">Review folder cover</a>{% endif %}</p>{% endif %}
-{% if artwork_report.legacy_images %}<p>{{ artwork_report.legacy_images }} legacy picture(s) will use native picture storage on the next managed write. Untyped images stay under Other artwork.</p>{% endif %}
-{% if artwork_report %}<p>Comparison with current local candidates only: {% if artwork_matches %}matches{% else %}differs{% endif %}. No remote candidates were retrieved.</p><ul>{% for kind,entry in artwork_report.types.items %}<li>{{ kind }}: {{ entry.status }}{% for image in entry.images %} · {{ image.width }} × {{ image.height }} px, {% if image.bytes != None %}<details class="d-inline-block"><summary class="text-nowrap" title="{{ image.bytes|stringformat:'d' }} bytes">{{ image.bytes|filesizeformat }}</summary><span class="text-nowrap">{{ image.bytes|stringformat:'d' }} bytes</span></details>{% else %}—{% endif %}{% endfor %}</li>{% endfor %}</ul>{% if artwork_report.unsafe_images_removed %}<p class="text-warning">{{ artwork_report.unsafe_images_removed }} unsafe image(s) would be withheld on application.</p>{% endif %}{% endif %}
-</section>{% if measurement_report %}{% include 'native/measurement_evidence.html' with report=measurement_report sections=measurement_sections only %}{% endif %}
-<section class="detail-panel"><h2>Selected structured catalog facts</h2><p>These supplementary facts are stored separately from the actual tags and the original job evidence. Provider facts require redistribution review before embedding; no optional metadata is required for retention.</p>
-{% if fact_error %}<p class="alert alert-warning">{{ fact_error }}</p>{% endif %}
-{% if fact_rows %}<div class="table-responsive"><table class="table"><thead><tr><th>Field / entity</th><th>Catalog values</th><th>Provenance</th><th>Output status</th></tr></thead><tbody>{% for fact in fact_rows %}<tr><th scope="row">{{ fact.field }}<div class="small fw-normal">{% if user.is_staff %}<a href="{% url 'metadata-facts' fact.scope fact.subject_pk %}">{{ fact.scope }}</a>{% else %}{{ fact.scope }}{% endif %} · {{ fact.category }}</div></th><td class="text-break">{% for value in fact.values %}<div style="white-space:pre-wrap">{{ value }}</div>{% endfor %}</td><td>{{ fact.source }}{% if fact.source_entity %}<div class="small text-break">{{ fact.source_entity }}</div>{% endif %}{% if fact.manual %} · Manual{% endif %}{% if fact.precision %} · {{ fact.precision }}{% endif %}{% if fact.confidence != None %} · Confidence {{ fact.confidence }}{% endif %}</td><td>{{ fact.status }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p>No selected supplementary facts recorded for this placement yet. Use Enrich catalog metadata to request supplementary facts for the accepted placement.</p>{% endif %}
-</section><p class="small text-body-secondary">Only supported portable tag fields are shown. Other custom and binary tag contents are not listed. Ancillary container privacy checks remain incomplete. A match is not a new lossless or audio-integrity verification.</p>
-{% endif %}
-</div>{% endblock %}
+{% extends 'base.html' %}{% load static %}{% block page_title %}File Details · {% endblock %}
+{% block content %}
+<script defer src="{% static 'audio-inspection.js' %}?v=2"></script>
+<script defer src="{% static 'file-inspection.js' %}"></script>
+<div class="detail-page file-inspection-center" data-file-inspection>
+  <header class="file-inspection-heading">
+    <div><h1>{% if location.track_id and location.track.title %}{{ location.track.title }}{% else %}{{ file_name }}{% endif %}</h1>
+      {% if location.track_id %}<p><a data-way-related="Album Details" href="{% url 'album' location.track.edition_id %}">{{ location.track.edition.album_artist_credit }} — {{ location.track.edition.title }}</a> · Disc {{ location.track.disc }} · Track {{ location.track.position }}</p>{% else %}<p>No confirmed catalog placement</p>{% endif %}
+      <p class="detail-help file-path">{% if location.role == 'hold' %}Review hold{% else %}{{ location.role }}{% endif %} · {{ location.root }}/{{ location.relative_path }}</p>
+    </div>
+    <div class="dashboard-actions file-heading-actions">
+      {% if preview_available %}{% include 'native/playback_button.html' with source=location title=location.relative_path quick_play=True %}{% endif %}
+      <a class="dashboard-button" data-file-refresh href="{{ request.get_full_path }}">↻ Refresh embedded tags</a>
+      {% if location.track_id %}<a class="dashboard-button" data-way-related="All track locations" href="{% url 'catalog' %}?track={{ location.track_id }}">All track locations</a>{% endif %}
+    </div>
+  </header>
+  {% if error %}<div class="alert alert-warning er-card" role="status"><strong>Current source unavailable for inspection</strong>
+    <p>{{ error }}</p><p>Recorded tags and locations may differ from the current file.</p>
+    {% if location.role == 'hold' %}<a href="{% url 'reviews' %}">Check Reviews</a>
+    {% elif location.role == 'raw' %}<a href="{% url 'queue' %}">Check processing history</a>
+    {% else %}<a href="{% url 'permanent' %}?view=history&amp;location={{ location.pk }}">Inspect recorded location changes</a>{% endif %}</div>{% endif %}
+  {% if source_state == 'changed' %}<div class="alert alert-warning" role="status"><strong>File changed since the recorded observation.</strong> The embedded tags below were read from the current path, but the recorded identity, quality and technical evidence may describe earlier audio. Current comparison, playback and plots are withheld. Reconcile before relying on the association.</div>{% endif %}
+  {% if location.role == 'hold' %}<div class="alert alert-info"><strong>Protected review source.</strong> Read-only tag inspection; open the <a href="#file-overview" data-file-jump="overview">linked reviews</a> to listen, compare or decide identity. A hold does not authorize raw cleanup or count toward album retention.</div>{% endif %}
+  {% if read_only_format and read_ok %}<p class="alert alert-warning">Read-only legacy tag inspection: full portable text writing or verification is unsupported for this format.</p>{% endif %}
+  <section class="detail-panel file-source-summary" aria-labelledby="file-source-heading">
+    <div class="file-section-head"><h2 id="file-source-heading">File &amp; source status</h2>
+      {% if location.role == 'hold' %}<span class="album-status album-status-warning">Protected hold{% if read_ok %} · tags read{% endif %}</span>
+      {% elif source_state == 'current' %}<span class="album-status album-status-good">Tags read · observation matches</span>
+      {% elif source_state == 'changed' %}<span class="album-status album-status-warning">Observation changed</span>
+      {% elif source_state == 'previous' %}<span class="album-status album-status-warning">Previous directory</span>
+      {% elif source_state == 'unavailable' %}<span class="album-status album-status-danger">Recorded unavailable</span>
+      {% else %}<span class="album-status album-status-warning">Current read unsuccessful</span>{% endif %}
+    </div>
+    <p class="detail-help">{% if read_ok %}Embedded tags read from disk at {{ inspected_at }} · Tag format: {{ family }}.{% else %}No successful current embedded-tag read.{% endif %} Technical and quality information below is recorded catalog evidence, not a new audio scan or byte verification.</p>
+    <div class="detail-metrics file-summary-metrics">
+      <div class="detail-stat"><span>Recorded format / codec</span><strong class="detail-stat-text">{{ technical.format_family|default:"Unknown"|upper }}{% if technical.codec %} · {{ technical.codec }}{% endif %}</strong><span>{% if location.asset_id %}{{ location.asset.size|filesizeformat }}{% else %}No asset recorded{% endif %}</span></div>
+      <div class="detail-stat"><span>Recorded resolution</span><strong class="detail-stat-text">{% if technical.sample_rate %}{{ technical.sample_rate }} Hz{% else %}Unknown sample rate{% endif %}{% if technical.declared_bit_depth %} · {{ technical.declared_bit_depth }}-bit{% endif %}</strong><span>{% if technical.channels %}{{ technical.channels }} channels{% else %}Channels unknown{% endif %}{% if technical.effective_bit_depth %} · Effective depth {{ technical.effective_bit_depth }}{% endif %}</span></div>
+      <div class="detail-stat"><span>Recorded quality{% if source_state != 'current' %} · prior snapshot{% endif %}</span><strong class="detail-stat-text">{% include 'native/file_detail_quality_label.html' %}</strong><span>{% if location.role == 'share' %}Publication derivative{% elif lossless_evidence.album_eligible %}Recorded lossless eligibility{% else %}Not established as lossless eligible{% endif %}</span></div>
+      <div class="detail-stat"><span>{% if policy_comparison %}Text policy comparison{% else %}Catalog text comparison{% endif %}</span><strong class="detail-stat-text">{% if compared_count %}{{ differences }} different or missing{% elif comparison %}No comparable fields{% else %}Not available{% endif %}</strong><span>{% if comparison %}{{ matches }} matching · supported normalized fields{% elif source_state == 'changed' %}Source changed{% elif location.role == 'hold' %}Protected source{% else %}No authoritative current comparison{% endif %}</span></div>
+    </div>
+  </section>
+  <nav class="file-inspection-tabs" aria-label="File inspection sections" data-file-tabs>
+    <a id="file-tab-overview" href="#file-overview" data-file-tab="overview">Overview</a>
+    <a id="file-tab-tags" href="#file-tags" data-file-tab="tags">Embedded text{% if comparison %} <span class="file-tab-count">{{ differences }}</span>{% endif %}</a>
+    <a id="file-tab-artwork" href="#file-artwork" data-file-tab="artwork">Artwork</a>
+    <a id="file-tab-audio" data-way-related="Audio inspection" href="#file-audio" data-file-tab="audio">Audio inspection</a>
+    <a id="file-tab-evidence" href="#file-evidence" data-file-tab="evidence">Catalog evidence</a>
+  </nav>
+  <div id="file-overview" data-file-panel="overview">{% include 'native/file_detail_overview.html' %}</div>
+  <div id="file-tags" data-file-panel="tags">{% include 'native/file_detail_tags.html' %}</div>
+  <div id="file-artwork" data-file-panel="artwork">{% include 'native/file_detail_artwork.html' %}</div>
+  <div id="file-audio" data-file-panel="audio">{% include 'native/file_detail_audio.html' %}</div>
+  <div id="file-evidence" data-file-panel="evidence">{% include 'native/file_detail_evidence.html' %}</div>
+  <p class="detail-help">This page reads the selected file and recorded evidence. It does not modify files, start processing, download provider artwork, or certify audio integrity. Excerpt decoding runs only when requested.</p>
+</div>
+{% endblock %}

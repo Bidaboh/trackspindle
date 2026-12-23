@@ -1,33 +1,8 @@
 """Local audio evidence and conservative internal release placement candidates."""
-from pathlib import Path
-import re
+from .path_hints import filename
 from django.db.models import Q
 from . import matching as m
-from .models import Location, ExternalIdentity, Track
-
-def filename(path):
-    path=Path(path)
-    title=path.stem
-    result={'filename':path.name,'parent':path.parent.name,'title_hint':title}
-    flat=re.fullmatch(r'(.+?) - \((\d{4})\) (.+?) - (?:(\d+)[.-])?(\d+) - (.+)',title)
-    if flat:
-        result.update(artist_hint=flat[1],year_hint=flat[2],album_hint=flat[3],disc_hint=flat[4] or '',track_hint=flat[5],title_hint=flat[6])
-        return result
-    prefix=re.fullmatch(r'(?:(\d+)[.-])?(\d+)\s*[-.]\s*(.+)',title)
-    if prefix:
-        result.update(title_hint=prefix[3],track_hint=prefix[2],disc_hint=prefix[1] or '')
-    parent=path.parent
-    disc=re.fullmatch(r'(?:cd|disc|disk)\s*[- ]?(\d+)',parent.name,re.I)
-    if disc:
-        result['disc_hint']=result.get('disc_hint') or disc[1]
-        parent=parent.parent
-    after=re.fullmatch(r'(.+) \((\d{4})\)',parent.name)
-    before=re.fullmatch(r'\((\d{4})\) (.+)',parent.name)
-    if after:
-        result.update(album_hint=after[1],year_hint=after[2],albumartist_hint=parent.parent.name)
-    elif before:
-        result.update(album_hint=before[2],year_hint=before[1],albumartist_hint=parent.parent.name)
-    return result
+from .models import MetadataCopy, Location, ExternalIdentity, Track
 
 def track_artist(track):
     if 'artist' in track.manual_fields and 'track_artist_credit' in track.provenance:
@@ -53,6 +28,7 @@ def candidate(track,data,method,similarity=None):
     mapping={}
     for kind,pk,external in ExternalIdentity.objects.filter(provider='musicbrainz',entity_id__in=entities).values_list('kind','entity_id','external_id'):
         mapping.setdefault((kind,pk),set()).add(external.casefold())
+    releases=sorted(mapping.get(('edition',track.edition_id),set()))
     link = track.recording.provenance.get("local_link")
     if track.edition.local_state and link:
         mapping.setdefault(("recording", track.recording_id), set()).add(link["recording"])
@@ -66,7 +42,8 @@ def candidate(track,data,method,similarity=None):
     known=track.recording.duration_ms
     recordings=mapping.get(('recording',track.recording_id),set())
     return {'local_track_id':str(track.pk),'method':method,
-            'edition_uuid':str(track.edition_id), 'local_state':track.edition.local_state,
+            'catalog_tracks':sorted(mapping.get(('track',track.pk),set())),
+            'catalog_releases':releases,'edition_uuid':str(track.edition_id), 'local_state':track.edition.local_state,
             'recording_uuid':str(track.recording_id),
             'evidence_recording_id':next(iter(recordings)) if len(recordings)==1 else None,'text':text,'disc':track.disc,'position':track.position,
             'exact_bytes':method=='exact_bytes','conflicts':conflicts,'mismatches':conflicts,
@@ -82,13 +59,26 @@ def matches(asset,data,location_id,acoustic_matches=()):
     rows=Location.objects.filter(exact|pcm|Q(asset_id__in=acoustic_ids),role__in=['pre-share','jellyfin','share'],
         present=True,track__isnull=False).exclude(pk=location_id)
     options={}
+    # Conservative source independence. Never count a managed output as
+    # another witness or count the same decoded audio twice.
+    derivatives=set(str(pk) for pk in MetadataCopy.objects.filter(output_id__in=acoustic_ids)
+                    .values_list('output_id',flat=True))
+    families={}
     for row in rows.select_related('asset','track__edition','track__recording__artist').iterator(chunk_size=500):
         method='exact_bytes' if row.asset_id==asset.pk else 'exact_pcm' if asset.pcm_sha256 and row.asset.pcm_sha256==asset.pcm_sha256 else 'acoustic'
+        if (method=='acoustic' and str(row.asset_id) not in derivatives and not row.managed
+                and not row.asset.quality.get('publication_derivative') and row.asset.pcm_sha256):
+            families.setdefault(str(row.track.recording_id),set()).add(row.asset.pcm_sha256)
         priority={'exact_bytes':3,'exact_pcm':2,'acoustic':1}
         current=options.get(row.track_id)
-        if current and priority[current['method']]>=priority[method]:
+        if current and (priority[current['method']]>priority[method] or
+                priority[current['method']]==priority[method] and (method!='acoustic' or
+                    current['similarity']>=acoustic_ids[str(row.asset_id)])):
             continue
         options[row.track_id]=candidate(row.track,data,method,acoustic_ids.get(str(row.asset_id)))
+    for item in options.values():
+        if item['method']=='acoustic':
+            item['distinct_audio']=len(families.get(item['recording_uuid'],()))
     return sorted(options.values(),key=lambda v:(-v['score'],v['local_track_id']))
 
 def choose(options,data):

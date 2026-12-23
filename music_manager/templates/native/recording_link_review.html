@@ -1,0 +1,32 @@
+{% extends 'base.html' %}
+{% block content %}
+<section id="action-confirmation" class="detail-page detail-panel confirmation-panel p-3 text-break">
+  <h1 id="confirmation-title" class="h4">{{ label }}?</h1>
+  <a data-dismiss-confirm class="dashboard-button mb-3" href="{{ back }}">Back to comparison</a>
+  <h2 class="h5">{{ record.title }} · {{ state.artist|default:"Unknown artist" }}</h2>
+  <p>{{ track.edition.title }} · Disc {{ track.disc }} / Track {{ track.position }}<br>Local recording · <code>{{ record.pk }}</code></p>
+  <p>Current · {% if state.current %}{{ current_item.evidence.title }} <code>{{ state.current.recording }}</code>{% else %}None{% endif %}</p>
+  <p>Selected evidence #{{ item.pk }} · {{ item.evidence.title }} · {{ item.evidence.artist|default:"Unknown artist" }}<br><code>{{ item.external_id }}</code></p>
+  {% if same_id and action == 'replace' %}<p>The MusicBrainz ID stays the same. The selected lookup will replace the active evidence reference.</p>{% endif %}
+  {% if action == 'dismiss' %}
+    <p>Record a rejection. The current association, all {{ state.count }} placements and saved evidence remain unchanged.</p>
+  {% else %}
+    <p><strong>After confirmation</strong> · {% if action == 'unlink' %}No local association{% else %}<code>{{ item.external_id }}</code>{% endif %}</p>
+    <p>Future recording tags may change across <strong>{{ state.count }} placement{{ state.count|pluralize }}</strong>. Internal identities, credits, release positions, preferred copies and existing files stay intact. Updating existing managed copies is a separate action.</p>
+  {% endif %}
+  {% if state.duplicates %}<p class="alert alert-warning">{{ state.duplicates }} other catalog recording{{ state.duplicates|pluralize }} use this ID. All {{ state.other_count }} of their placements remain separate.</p>{% endif %}
+  <p>History is retained. Confirmation expires in 15 minutes.</p>
+  <form data-cf-final data-cf-status="{{ back }}" method="post" action="{{ back }}">{% csrf_token %}
+    <input type="hidden" name="ticket" value="{{ ticket }}">
+    <label class="d-block mb-3"><input type="checkbox" name="confirm" value="yes" required>
+      {% if action == 'unlink' %}Remove this association for all {{ state.count }} placements.
+      {% elif action == 'dismiss' %}Reject this evidence and keep the current identity.
+      {% else %}This is the same recording for all {{ state.count }} placements.{% if action == 'replace' %} Replace the previous association.{% endif %}{% endif %}
+    </label>
+    {% if action == 'link' or action == 'replace' %}{% if state.duplicates %}
+      <label class="d-block mb-3"><input type="checkbox" name="separate" value="yes" required> Keep other recordings and their audio separate even though the MusicBrainz ID matches.</label>
+    {% endif %}{% endif %}
+    <button class="dashboard-button dashboard-button-primary">{{ label }}</button>
+  </form>
+</section>
+{% endblock %}

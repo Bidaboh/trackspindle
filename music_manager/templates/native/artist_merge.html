@@ -1,0 +1,27 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="detail-page artist-workflow">
+  <p class="detail-breadcrumb"><a href="{{ identity_url }}">Back to artist identity</a></p>
+  <div class="artist-heading"><div><h1>Merge artist identities</h1><p class="detail-help">This is an explicit, directional administrative decision. The destination is retained; no automatic matching or bulk merging.</p></div></div>
+  {% if destination %}
+  <section class="detail-panel">
+    <h2>Review the merge direction</h2>
+    <div class="artist-merge-grid">{% include 'native/artist_merge_card.html' with artist=source role_label='Source — consolidate into destination' evidence_url=source_evidence_url %}<span class="artist-merge-arrow" aria-hidden="true">→</span>{% include 'native/artist_merge_card.html' with artist=destination role_label='Destination — retain as canonical' evidence_url=destination_evidence_url %}</div>
+    <div class="artist-notice"><h3>Before you continue</h3><ul><li>Source aliases, provider mappings and canonical references follow the destination; history and edition display credits are retained.</li><li>Affected editions are marked for publication review; this does not move media or edit tags.</li><li>Pause and drain processing. Resolve blocking maintenance, pending/conflicting file operations and active metadata requests. Conflicting manual values block the merge.</li><li>Exact identity and readiness are checked again by the existing guarded merge transaction.</li></ul></div>
+    <form method="post" data-cf-page action="{% url 'catalog-merge' 'artist' source.pk %}">{% csrf_token %}<input type="hidden" name="target" value="{{ destination.pk }}"><input type="hidden" name="back" value="{{ back }}"><div class="artist-actions"><a class="dashboard-button" href="{{ selection_url }}">Change destination</a><button type="submit" class="dashboard-button dashboard-button-primary">Review final confirmation</button><a class="dashboard-button" href="{{ identity_url }}">Cancel</a></div></form>
+  </section>
+  {% else %}
+  <section class="detail-panel">
+    <h2>Source identity</h2><div class="artist-name"><strong>{{ source.name|default:"Unnamed artist" }}</strong> <code>{{ source.pk }}</code></div><div class="artist-labels">{% include 'native/artist_summary.html' with artist=source %}{% include 'native/artist_association.html' with artist=source %}</div>
+  </section>
+  <section class="detail-panel">
+    <h2>Find the canonical destination</h2><p class="detail-help">Search by name, alias prefix or exact internal UUID. Review recorded evidence and choose the intended destination. The source and previously consolidated identities are excluded.</p>
+    <form method="get" class="artist-filters"><input type="hidden" name="back" value="{{ back }}">{% include 'native/artist_filters.html' with merge_search=True %}<a class="dashboard-button" href="{% url 'artist-merge' source.pk %}?back={{ back|urlencode }}">Clear filters</a></form>
+    {% if filters.q %}
+    <div class="table-responsive"><table class="table artist-table"><thead><tr><th scope="col">Candidate identity</th><th scope="col">Recorded mappings</th><th scope="col">Associations</th><th scope="col">Action</th></tr></thead><tbody>{% for artist in page %}<tr><td class="artist-name"><strong>{{ artist.name|default:"Unnamed artist" }}</strong>{% include 'native/artist_alias_preview.html' %}<code>{{ artist.pk }}</code></td><td>{% include 'native/artist_summary.html' %}</td><td>{% include 'native/artist_association.html' %}</td><td><a class="dashboard-button dashboard-button-small" href="{{ artist.select_url }}">Choose destination</a></td></tr>{% empty %}<tr><td colspan="4">No matching active destination artists.</td></tr>{% endfor %}</tbody></table></div>{% include 'native/library_pager.html' %}
+    {% else %}<p class="detail-help">Enter a search to see possible destinations. No destination is selected.</p>{% endif %}
+    <a class="dashboard-button" href="{{ identity_url }}">Cancel</a>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

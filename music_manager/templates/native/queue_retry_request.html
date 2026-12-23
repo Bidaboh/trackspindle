@@ -1,0 +1,37 @@
+{% extends 'base.html' %}{% block content %}
+<div class="detail-page queue-center">
+  <div class="dashboard-heading"><h1>Bulk retry request</h1><div class="dashboard-actions"><a class="dashboard-button dashboard-button-small" data-way-native data-way-detail href="{{ batch.back }}">Back to Queue</a><a class="dashboard-button dashboard-button-small" href="{% url 'queue-retry-history' %}">Retry history</a></div></div>
+  <div data-sf-connection></div>
+  <section class="detail-panel" id="retry-progress" data-request-id="{{ batch.pk }}" {% if active %}data-retry-active{% endif %}>
+    <div class="dashboard-panel-heading"><h2>{{ batch.state|capfirst }}</h2><span class="detail-help">Requested {{ batch.created_at|date:'M j, H:i:s T' }}</span></div>
+    <div class="queue-summary-grid"><div class="detail-stat"><span>Prepared selection</span><strong>{{ batch.selected_count }}</strong><small>Initial matches: {{ batch.expected_count }}</small></div><div class="detail-stat"><span>Queued for retry</span><strong>{{ batch.queued_count }}</strong></div><div class="detail-stat"><span>Skipped</span><strong>{{ batch.skipped_count }}</strong></div><div class="detail-stat"><span>Unsuccessful</span><strong>{{ batch.failed_count }}</strong></div></div>
+    {% if batch.message %}{% include 'native/status_notice.html' with level="info" title="Request update" body=batch.message watch="retry-message" only %}{% endif %}
+    {% if batch.skipped_count or batch.failed_count %}
+      {% with failed=batch.failed_count|yesno:"?outcome=failed," skipped=batch.skipped_count|yesno:"?outcome=skipped," %}
+        {% include 'native/status_notice.html' with level="warning" title=retry_title body=retry_summary detail="Already admitted retries are not rolled back. Inspect the exceptions before taking more action." href=failed link="View unsuccessful retries" extra_href=skipped extra_link="View skipped jobs" watch="retry-issues" only %}
+      {% endwith %}
+    {% elif batch.state == 'completed' and batch.queued_count %}
+      {% include 'native/status_notice.html' with level="info" title="Retries queued" body="The retry request finished. Check each job for its processing result." watch="retry-complete" only %}
+    {% endif %}
+    {% if batch.state == 'preparing' %}
+      <p class="mt-3">Preparing the filtered selection in the background. No jobs are queued by preparation. The final count may change; newly created or updated jobs are excluded by the selection cutoff.</p>
+    {% elif batch.state == 'ready' %}
+      {% include 'native/confirmation_effect.html' with effect="Retry the prepared selection. Cancelled jobs can become active again. Each job must still be current and eligible." protection="Checkpoints, file operations, priorities and history are kept. This request does not resume paused processing." only %}
+      <p>Use Refresh results to inspect the prepared jobs before confirming.</p>
+      {% if batch.expected_count != batch.selected_count %}{% include 'native/status_notice.html' with level="warning" title="Selection count changed" body="Inspect the prepared jobs before confirming. Only the prepared selection will be considered." watch="selection" only %}{% endif %}
+      {% if batch.selected_count <= 50 %}<p>All jobs must pass or none will be queued.</p>{% else %}<p>Retries will be applied in bounded transactions. Changed or conflicting jobs are skipped and unsuccessful jobs reported; already queued jobs will not be rolled back. Processing stays paused if already paused.</p>{% endif %}
+      <form data-cf-final data-cf-status="{% url 'queue-retry-request' batch.pk %}" method="post" action="{% url 'queue-retry-action' batch.pk %}">{% csrf_token %}<button class="dashboard-button dashboard-button-primary" name="action" value="confirm">Retry {{ batch.selected_count }} job{{ batch.selected_count|pluralize }}</button></form>
+    {% elif batch.state == 'queued' or batch.state == 'running' %}
+      <p class="mt-3">Applying the confirmed selection in the background. Queued means a retry was admitted, not that its subsequent processing succeeded. This request does not resume paused processing.</p>
+    {% else %}<p class="mt-3">Queued, skipped and unsuccessful outcomes are retained. Pending entries in a stopped or interrupted request were not retried by it. This request does not change already queued work.</p>{% endif %}
+    {% if stoppable %}<p>Stopping leaves previously queued jobs in place.</p><form data-cf-final data-cf-status="{% url 'queue-retry-request' batch.pk %}" method="post" action="{% url 'queue-retry-action' batch.pk %}">{% csrf_token %}<button class="dashboard-button" name="action" value="stop">Stop unprocessed retries</button></form>{% endif %}
+  </section>
+  <section class="detail-panel">
+    <div class="dashboard-panel-heading"><h2>Prepared jobs and outcomes</h2><a class="dashboard-button dashboard-button-small" href="{{ request.get_full_path }}">Refresh results</a></div>
+    <p class="detail-help">This list reflects the last full page load. Progress above refreshes while active. Refresh results to see the latest recorded outcomes.</p><form method="get" class="dashboard-actions mb-3"><label>Outcome <select name="outcome"><option value="">All</option><option value="pending" {% if outcome == 'pending' %}selected{% endif %}>Pending</option><option value="queued" {% if outcome == 'queued' %}selected{% endif %}>Queued</option><option value="skipped" {% if outcome == 'skipped' %}selected{% endif %}>Skipped</option><option value="failed" {% if outcome == 'failed' %}selected{% endif %}>Unsuccessful</option></select></label><button class="dashboard-button dashboard-button-small">Apply filters</button></form>
+    <div class="table-responsive"><table class="table at-results"><thead><tr><th scope="col">Job</th><th scope="col">Selected state</th><th scope="col">Retry outcome</th><th scope="col">Explanation</th></tr></thead><tbody>
+      {% for item in page %}<tr data-way-row="item-{{ item.pk }}"><td><a href="{% url 'job' item.job_id %}">{% if item.job.enrichment_track %}{{ item.job.enrichment_track.title }}{% elif item.job.kind == 'metadata_update' and item.job.location %}{{ item.job.location.relative_path }}{% elif item.job.edition %}{{ item.job.edition.title }}{% elif item.job.enrichment_artist %}{{ item.job.enrichment_artist.name }}{% else %}{{ item.job.location.relative_path }}{% endif %}</a><small class="detail-help d-block">{{ item.job_id }}</small></td><td>{% include 'native/status_badge.html' with state=item.expected_state only %}</td><td>{{ item.outcome|capfirst }}</td><td>{{ item.message|default:'Not applied yet' }}</td></tr>{% empty %}<tr><td colspan="4">No matching prepared items yet.</td></tr>{% endfor %}
+    </tbody></table></div>{% include 'native/pager.html' %}
+  </section>
+</div>
+{% endblock %}

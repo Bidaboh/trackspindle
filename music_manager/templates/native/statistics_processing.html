@@ -1,0 +1,37 @@
+{% if outcomes %}
+  <div class="se-metrics">
+    {% for label,value,hint in outcomes %}<div class="detail-stat"><span>{{ label }}</span><strong>{{ value }}</strong><span>{{ hint }}</span></div>{% endfor %}
+  </div>
+  <details class="detail-panel"><summary>How rates and waiting times are calculated</summary>
+    <p>Success compares jobs currently succeeded or failed. Resolution compares approved and dismissed cases against those two groups plus pending cases. Other states are excluded. A dash means no eligible observations.</p>
+    <p>Pending age runs from case creation to snapshot completion. First decisions include retries and may precede resolution. Times under an hour use minutes:seconds.</p>
+  </details>
+  <section class="detail-panel">
+    <h2>Finished attempts · 14 UTC dates</h2>
+    <p class="detail-help">Includes retries, interruptions and waits with a finish time. Last day partial · counted {{ activity_time|date:'M j, Y H:i:s T' }}.</p>
+    <div class="table-responsive" tabindex="0" role="region" aria-label="Finished attempts by UTC date">
+      <ol class="se-days">
+        {% for day in activity %}<li>
+          <strong>{{ day.count }}</strong>
+          <span class="se-column" aria-hidden="true"><i style="height:{{ day.height }}"></i></span>
+          <time datetime="{{ day.day|date:'Y-m-d' }}">{{ day.day|date:'M j' }}</time>
+        </li>{% endfor %}
+      </ol>
+    </div>
+    <details><summary>Attempt durations and outcomes by job type</summary>
+      <p>All recorded finishes. Mean elapsed time includes all outcomes with valid timing. Success and failure columns show only those outcomes.</p>
+      <div class="table-responsive"><table class="table se-table" aria-label="Historical attempts by job type">
+        <thead><tr><th scope="col">Job type</th><th scope="col">Timed</th><th scope="col">Mean duration</th><th scope="col">Succeeded</th><th scope="col">Failed</th></tr></thead>
+        <tbody>{% for kind,n,mean,ok,failed in durations %}
+          <tr><th scope="row">{{ kind }}</th><td>{{ n }}</td><td>{{ mean }}</td><td>{{ ok }}</td><td>{{ failed }}</td></tr>
+        {% empty %}<tr><td colspan="5">No finished attempts yet.</td></tr>{% endfor %}</tbody>
+      </table></div>
+    </details>
+  </section>
+  <div class="se-grid">
+    {% for chart in reasons %}<section class="detail-panel">
+      <h2>{{ chart.title }} · {{ chart.total }}</h2><p class="detail-help">{{ chart.description }}</p>
+      {% include 'native/statistics_bars.html' %}
+    </section>{% endfor %}
+  </div>
+{% else %}<p>Attempt and waiting-time statistics will appear with the next complete snapshot.</p>{% endif %}

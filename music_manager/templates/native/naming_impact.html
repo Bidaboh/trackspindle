@@ -1,0 +1,6 @@
+<div class="dn-impact">
+{% if role == 'share' %}<strong>Existing Share albums</strong>
+<p>Profile folders stay fixed. Existing filenames stay as recorded in unchanged directories. Moving an eligible published album to a different directory requires separate approval on its album page.</p>
+{% else %}<strong>Partially retained albums can split across folders</strong>
+<p>New tracks may use a different directory. Managed upgrades retain the recorded folder and basename, with a possible extension change.{% if role == 'jellyfin' %} Existing cover locations are preserved.{% endif %}</p>{% endif %}
+<small>Adopted music, pending operations and existing artwork keep their recorded locations.</small></div>

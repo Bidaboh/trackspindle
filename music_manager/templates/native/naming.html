@@ -1,16 +1,77 @@
-{% extends 'base.html' %}{% block content %}<div class="detail-page"><p><a href="{% url 'settings' %}">Settings</a> / Naming</p>
-<h1>{{ label }} organization</h1><div class="detail-action-bar">{% for key,name in roles %}<a class="btn {% if key == role %}btn-primary{% else %}btn-outline-secondary{% endif %}" href="{% url 'naming-settings' key %}">{{ name }}</a>{% endfor %}</div>
-<p class="alert alert-warning">Changing naming affects new outputs only. Existing files, cover records, pending intents and adopted paths do not automatically move. Pause and drain processing and finish active maintenance and metadata requests before saving. Changing a layout midway through an album can create separate directories; review existing paths first.</p>
-{% if role == 'share' %}<p>Each fixed quality profile remains outside the editable album folder. Existing managed album directories require separate explicit relocation approval on the album page. Existing filenames in an unchanged directory stay intact.</p>{% endif %}
-{% if error %}<p class="alert alert-danger" role="alert">{{ error }}</p>{% endif %}
-<section class="detail-panel"><h2>Current policy</h2><p>{{ current.preset|capfirst }} · {{ origin }}</p>
-{% if user.is_staff %}<form method="post">{% csrf_token %}<input type="hidden" name="expected" value="{{ expected }}">
-<label class="d-block mb-2">Layout <select name="preset" class="form-select"><option value="legacy" {% if rule.preset == 'legacy' %}selected{% endif %}>Legacy layout</option><option value="custom" {% if rule.preset == 'custom' %}selected{% endif %}>Custom layout</option></select></label>
-<label class="d-block mb-2">Relative album folder <input class="form-control" name="folder" value="{{ custom_folder }}"></label>
-<label class="d-block mb-2">Filename without extension <input class="form-control" name="filename" value="{{ custom_filename }}"></label>
-<details class="context-help"><summary>Available tokens and constraints</summary>
-{% verbatim %}<p>Folder tokens: <code>{album_artist}</code>, <code>{album}</code>, <code>{year}</code>, <code>{edition_id}</code>. One to five folder components; album artist and album are required. Filename also supports <code>{disc}</code>, <code>{track}</code> (two-digit minimum), <code>{title}</code>, <code>{track_artist}</code>. Include disc and track. Unknown year/track artist receive explicit unknown labels. A local edition always adds its UUID suffix. Actual audio extension is appended automatically. No expressions, formatting directives, hidden paths or arbitrary extensions.</p>{% endverbatim %}
-</details><p>Legacy layout ignores custom fields and retains existing date, disc numbering and local-edition rules.</p><button name="action" value="preview" class="btn btn-primary">Preview layout</button> <button name="action" value="preview_clear">Preview clearing override</button></form>{% endif %}</section>
-<section class="detail-panel"><h2>{% if ticket %}Review proposed paths{% else %}Current path examples{% endif %}</h2><p>Illustrative catalog values, not actual file checks. The installer still refuses conflicting, missing or unsafe destinations.</p>
-<table class="table"><thead><tr><th>Example</th><th>Role-relative path</th></tr></thead><tbody>{% for row in example_rows %}<tr><th scope="row">{{ row.label }}</th><td class="text-break">{% if row.error %}<span class="text-danger">{{ row.error }}</span>{% else %}<code>{{ row.path }}</code>{% endif %}</td></tr>{% endfor %}</tbody></table>
-{% if ticket %}<form method="post">{% csrf_token %}<input type="hidden" name="ticket" value="{{ ticket }}"><button name="action" value="save" class="btn btn-primary">{% if clearing %}Confirm clear override{% else %}Confirm save naming policy{% endif %}</button> <a href="{% url 'naming-settings' role %}">Cancel</a></form>{% endif %}</section></div>{% endblock %}
+{% extends 'base.html' %}{% load static %}{% block page_title %}Directory &amp; File Naming · {% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{% static 'naming.css' %}">
+<div class="detail-page dn" data-naming>
+<a data-way-native data-way-anchor="naming" href="{% url 'settings' %}#naming">Directory naming settings</a>
+<div class="detail-heading"><h1>Directory &amp; File Naming</h1>
+<p>Choose a layout for new outputs. Saving never moves existing music.</p></div>
+<div class="dn-roles" role="navigation" aria-label="Destination">
+{% for card in cards %}<a href="{% url 'naming-settings' card.role %}?profile={{ profile|urlencode }}" {% if card.role == role %}aria-current="page"{% endif %}>
+<strong>{{ card.label }}</strong><span>{{ card.rule.preset|capfirst }} · {{ card.origin }}</span>
+<small>{% if card.role == 'share' %}Published profiles{% elif card.role == 'jellyfin' %}Playback library{% else %}Lossless retention{% endif %}</small></a>{% endfor %}
+</div>
+{% if saved %}<p role="status" class="alert alert-success">{{ label }} now uses {{ current.preset|capfirst }} · {{ active.origin }}. Existing files are unchanged.</p>{% endif %}
+<div class="dn-inline dn-ready">
+{% if not user.is_staff %}<strong>View only · Staff can edit naming.</strong>
+{% elif blockers %}<span class="dn-warning">{{ blockers|join:" " }}</span><a href="{% url 'workers' %}">Worker Manager</a>{% if user.is_staff %}<a href="{% url 'metadata-requests' %}">Metadata Requests</a>{% endif %}
+{% else %}<strong class="text-success-emphasis">Ready to edit · Keep processing paused to save</strong>{% endif %}
+{% if not writes %}<span class="dn-tag">Read-only media</span>{% endif %}</div>
+<div class="dn-layout">
+<section class="detail-panel">
+<div class="dn-inline"><h2>{{ label }} layout</h2><span class="dn-tag" data-dirty hidden>Unsaved draft</span></div>
+<p>Effective now · {{ current.preset|capfirst }} · {{ active.origin }}</p>
+{% include 'native/naming_rule.html' with rule=current %}
+{% if user.is_staff %}
+<form id="dn-editor" method="post" action="{% url 'naming-settings' role %}" data-current="{{ current.preset }}" data-folder="{{ current.folder }}" data-filename="{{ current.filename }}">{% csrf_token %}
+<input type="hidden" name="expected" value="{{ expected }}">
+<label for="preset">Layout for new files</label>
+<select id="preset" class="form-select" name="preset"><option value="legacy" {% if draft.preset == 'legacy' %}selected{% endif %}>Legacy layout</option><option value="custom" {% if draft.preset == 'custom' %}selected{% endif %}>Custom layout</option></select>
+<p class="small" data-legacy>Legacy follows the original date and disc numbering rules. Custom inputs are ignored.</p>
+<div data-custom>
+<div data-enhance hidden>
+<label for="starter">Custom layout starter</label>
+<div class="dn-inline"><select id="starter" class="form-select">{% for name,folder,filename in starters %}<option data-folder="{{ folder }}" data-filename="{{ filename }}">{{ name }}</option>{% endfor %}</select><button type="button" class="dashboard-button" data-use>Use starter</button></div>
+<small>Replaces both draft templates. Review before saving.</small>
+<div class="dn-inline dn-mode"><button type="button" class="dashboard-button" data-mode="text" aria-pressed="true">Template editor</button><button type="button" class="dashboard-button" data-mode="levels" aria-pressed="false">Visual builder</button></div>
+</div>
+<p class="dn-caption">Fixed prefix</p><code class="dn-path">{{ active.root }}{% if active.root != '/' %}/{% endif %}{% if role == 'share' %}<span data-prefix>{{ profile }}</span>/{% endif %}</code>
+<div data-text><label for="folder">Relative album folder</label>
+<input id="folder" class="form-control" name="folder" autocomplete="off" spellcheck="false" value="{{ draft.folder }}"></div>
+<div data-builder hidden><h3>Folder levels</h3><p class="small">Select a level to insert tokens. Use Add level to create a subfolder.</p><div data-levels></div>
+<button type="button" class="dashboard-button" data-add>Add level</button></div>
+<div class="dn-tokens" data-enhance hidden>{% for key in folder_tokens %}<button type="button" data-insert="folder" data-key="{{ key }}">&#123;{{ key }}&#125;</button>{% endfor %}</div>
+<label for="filename">Filename without extension</label>
+<input id="filename" name="filename" class="form-control" autocomplete="off" spellcheck="false" value="{{ draft.filename }}">
+<div class="dn-tokens" data-enhance hidden>{% for key in filename_tokens %}<button type="button" data-insert="filename" data-key="{{ key }}">&#123;{{ key }}&#125;</button>{% endfor %}</div>
+<p class="small" data-checks></p>
+<details class="context-help"><summary>Token guide and limits</summary>
+{% verbatim %}<p>Use one to five folder levels containing {album_artist} and {album}. Optional {year} and {edition_id} are available in both templates. The filename needs {disc} and {track} and can include {title} and {track_artist}. Track numbers have at least two digits.</p>{% endverbatim %}
+<p>The real extension is appended automatically. Missing year or track artist uses “Unknown year” or “Unknown artist”. Missing album artist requires resolution. Local editions always append their UUID suffix, even if the template already includes the edition ID.</p>
+<p>Each resulting component must fit 240 bytes. Avoid hidden, reserved or unsafe names and formatting directives.</p></details>
+</div>
+<div class="dn-inline"><button class="dashboard-button dashboard-button-primary" name="action" value="preview">Review {{ label }} layout</button>
+<button class="dashboard-button dashboard-button-danger" type="button" data-discard hidden>Discard draft</button></div>
+{% if active.origin == 'Saved override' %}
+<details><summary>Clear saved override</summary>
+{% if fallback %}<p>Restore {{ fallback_origin }} · {{ fallback.preset|capfirst }}. This can differ from selecting Legacy.</p>
+{% include 'native/naming_rule.html' with rule=fallback %}
+<button class="dashboard-button" name="action" value="preview_clear">Review clearing override</button>
+{% else %}<p class="dn-warning">Correct the invalid environment policy before clearing the override.</p>{% endif %}</details>
+{% endif %}
+</form>{% endif %}
+{% include 'native/naming_impact.html' %}
+</section>
+<section class="detail-panel">
+<h2>Path preview</h2>
+<div data-enhance hidden><label for="dn-sample">Example</label>
+<select id="dn-sample" class="form-select">{% for sample in samples %}<option value="{{ forloop.counter0 }}">{{ sample }}</option>{% endfor %}<option value="all">All examples</option></select></div>
+{% if not user.is_staff %}<form method="get" id="dn-viewer">{% endif %}
+<label for="dn-profile">Share profile · example only</label>
+<select class="form-select" id="dn-profile" name="profile" {% if user.is_staff %}form="dn-editor"{% endif %}>{% for p in profiles %}<option {% if profile == p %}selected{% endif %}>{{ p }}</option>{% endfor %}</select>
+{% if not user.is_staff %}<button class="dashboard-button">Update examples</button></form>{% endif %}
+<p class="small">Fictional data. Highlighting shows changed components. Examples do not check the disk, collisions, ownership or publication eligibility. A local draft illustrates naming only.</p>
+<p role="status" data-progress class="small"></p>
+{% include 'native/naming_paths.html' %}
+</section></div></div>
+<script defer src="{% static 'naming.js' %}"></script>
+{% endblock %}

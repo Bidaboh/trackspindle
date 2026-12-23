@@ -1,0 +1,19 @@
+<div data-results>
+<form action="{{ back }}" method="get" class="le-tools">
+  <input type="hidden" name="find" value="{{ kind }}">
+  <label>Search {{ label }}<input type="search" name="q" maxlength="512" placeholder="Title, artist or exact UUID" value="{{ q }}"></label>
+  <label>Rows<select name="size">{% for n in sizes %}<option{% if size == n %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+  <button class="dashboard-button dashboard-button-primary">Search</button>
+</form>
+{% for item in page %}
+<div class="le-result">
+  {% if item.cover %}<img src="{% url 'album-cover' item.cover %}" alt="" width="52" height="52" loading="lazy">{% endif %}
+  <div><strong>{{ item.title|default:"Untitled" }}</strong><small>{{ item.subtitle }}
+    {% if kind == 'album' %} · {{ item.amount }} edition{{ item.amount|pluralize }}{% elif kind != 'recording' %} · {{ item.amount }} listed{% endif %}</small>
+    <details><summary>Catalog ID</summary><code>{{ item.pk }}</code></details>
+  </div>
+  <a class="dashboard-button" href="{{ item.href }}" data-pick="{{ kind }}" data-key="{{ item.pk }}" data-name="{{ item.title }}" data-artist="{{ item.subtitle }}">{% if kind == 'album' %}Use group{% elif kind == 'recording' %}Reuse recording{% elif kind == 'draft' %}Use draft{% else %}Use tracklist{% endif %}</a>
+</div>
+{% empty %}<p role="status">{% if not q and kind != 'draft' %}Enter a title, artist or exact UUID.{% else %}No matches. Try fewer words.{% endif %}</p>{% endfor %}
+{% include 'native/library_pager.html' %}
+</div>

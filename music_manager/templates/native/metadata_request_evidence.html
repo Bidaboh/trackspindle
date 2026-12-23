@@ -1,0 +1,17 @@
+{% load music_privacy %}<div data-live-key="metadata-evidence">
+{% if tab == 'outcomes' %}
+  <p class="detail-help">Track outcomes, edition markers and artist lookup are recorded separately. A resolved track is not necessarily a successful track.</p>
+  <div class="table-responsive"><table class="table metadata-table align-middle"><thead><tr><th>Subject</th><th>Type</th><th>Stage</th><th>Outcome</th><th>Recorded explanation</th></tr></thead><tbody>
+    {% for item in page %}<tr data-way-row="item-{{ item.pk }}"><td>{% if item.track_id %}<a href="{% url 'catalog' %}?track={{ item.track_id }}">{{ item.track.title }}</a>{% elif item.edition_id %}<a href="{% url 'album' item.edition_id %}">{{ item.edition.title }}</a>{% elif record.artist_id %}<a href="{% url 'artist' record.artist_id %}">{{ record.artist.name }}</a>{% else %}Artist lookup{% endif %}</td><td>{{ item.kind_label }}</td><td>{{ item.phase_label }}</td><td>{% include 'native/status_badge.html' with state=item.outcome only %}</td><td>{{ item.details.message|safe_diagnostic|default:"—" }}</td></tr>
+    {% empty %}<tr><td colspan="5">No matching outcomes yet.</td></tr>{% endfor %}
+  </tbody></table></div>
+{% else %}
+  <p class="detail-help">Recorded outcomes belong to this request; current job state and checkpoint may change after a later retry. Open Processing Details for current attempts and recovery actions.</p>
+  <div class="table-responsive"><table class="table metadata-table align-middle"><thead><tr><th>Subject</th><th>Action</th><th>Recorded outcome</th><th>Current job</th><th>Checkpoint</th><th></th></tr></thead><tbody>
+    {% for task in page %}<tr data-way-row="task-{{ task.pk }}"><td>{% if task.item.track_id %}{{ task.item.track.title }}{% elif task.item.edition_id %}{{ task.item.edition.title }}{% else %}{{ record.artist.name|default:"Artist lookup" }}{% endif %}
+      {% if task.anchor_id %}<details data-live-disclosure="task-{{ task.pk }}"><summary>Managed location</summary><p class="small text-break">{{ task.anchor.relative_path }}</p></details>{% endif %}</td><td>{{ task.kind_label }}</td><td>{% include 'native/status_badge.html' with state=task.outcome only %}{% if task.message %}<span class="metadata-subline">{{ task.message|safe_diagnostic }}</span>{% endif %}</td>
+      <td>{% if task.job_id %}{% include 'native/status_badge.html' with state=task.job.state only %}{% else %}Not submitted{% endif %}</td><td>{% if task.job_id %}{% include 'native/worker_progress.html' with job=task.job compact=True only %}{% else %}—{% endif %}</td><td>{% if task.job_id %}<a class="dashboard-button dashboard-button-small" href="{% url 'job' task.job_id %}">Job details</a>{% endif %}</td></tr>
+    {% empty %}<tr><td colspan="6">No matching child jobs yet.</td></tr>{% endfor %}
+  </tbody></table></div>
+{% endif %}
+</div>

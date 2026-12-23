@@ -84,6 +84,10 @@ RUN test "$PUID" -gt 0 && test "$PGID" -gt 0 \
     && useradd -u "$PUID" -g "$PGID" -m manager \
     && install -d -o "$PUID" -g "$PGID" /config /music
 COPY manage.py VERSION .
+# Optional immutable build metadata for About. Local builds may omit both.
+ARG TRACKSPINDLE_REVISION
+ARG TRACKSPINDLE_BUILT_AT
+RUN printf '%s\n%s\n' "$TRACKSPINDLE_REVISION" "$TRACKSPINDLE_BUILT_AT" > /app/build-info.txt
 COPY music_manager/__init__.py music_manager/settings.py music_manager/urls.py music_manager/wsgi.py ./music_manager/
 COPY music_manager/native ./music_manager/native
 COPY music_manager/templates/base.html ./music_manager/templates/

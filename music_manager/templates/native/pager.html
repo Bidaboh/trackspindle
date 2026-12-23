@@ -1,1 +1,11 @@
-{% if page.cursor_mode %}<div class="d-flex gap-3 align-items-center">{% if page.previous_url %}<a href="{{ page.previous_url }}">Previous</a>{% endif %}{% if page.next_url %}<a href="{{ page.next_url }}">More results</a>{% endif %}</div>{% else %}<div class="d-flex gap-3 align-items-center">{% if page.has_previous %}<a href="?page={{ page.previous_page_number }}{% if filter_key %}&amp;{{ filter_key }}={{ filter_value|urlencode }}{% endif %}">Previous</a>{% endif %}<span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?page={{ page.next_page_number }}{% if filter_key %}&amp;{{ filter_key }}={{ filter_value|urlencode }}{% endif %}">Next</a>{% endif %}</div>{% endif %}
+{% if page.cursor_mode %}
+  {% if page.previous_url or page.next_url %}
+  <nav class="at-pager dashboard-actions" aria-label="{{ pager_label|default:'Results' }} pagination">
+    {% if page.previous_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.previous_url }}">Previous Page</a>{% else %}<button type="button" class="dashboard-button dashboard-button-small" disabled>Previous Page</button>{% endif %}
+    <span class="detail-help">{{ page|length }} on this page</span>
+    {% if page.next_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.next_url }}">Next Page</a>{% else %}<button type="button" class="dashboard-button dashboard-button-small" disabled>Next Page</button>{% endif %}
+  </nav>
+  {% endif %}
+{% else %}
+  <nav class="at-pager dashboard-actions" aria-label="{{ pager_label|default:'Results' }} pagination">{% if page.has_previous %}<a class="dashboard-button dashboard-button-small" href="?page={{ page.previous_page_number }}{% if inbox_return %}&amp;inbox={{ inbox_return|urlencode }}{% endif %}{% if filter_key %}&amp;{{ filter_key }}={{ filter_value|urlencode }}{% endif %}">Previous Page</a>{% else %}<button class="dashboard-button dashboard-button-small" type="button" disabled>Previous Page</button>{% endif %}<span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a class="dashboard-button dashboard-button-small" href="?page={{ page.next_page_number }}{% if inbox_return %}&amp;inbox={{ inbox_return|urlencode }}{% endif %}{% if filter_key %}&amp;{{ filter_key }}={{ filter_value|urlencode }}{% endif %}">Next Page</a>{% else %}<button class="dashboard-button dashboard-button-small" type="button" disabled>Next Page</button>{% endif %}</nav>
+{% endif %}

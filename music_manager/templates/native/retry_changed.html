@@ -1,0 +1,13 @@
+{% extends 'base.html' %}
+{% block page_title %}Retry unavailable · {% endblock %}
+{% block content %}
+<h1>Retry unavailable</h1>
+<div class="alert alert-warning er-card" role="alert" tabindex="-1">
+  <strong>{{ reason }}</strong>
+  <p>This request did not queue another attempt. Another job may already be active.</p>
+  <p>Open the current record before deciding what to do. Do not resubmit the old request.</p>
+</div>
+<div class="dashboard-actions"><a class="dashboard-button dashboard-button-primary" href="{{ detail }}">Reload Processing Details</a>
+<a class="dashboard-button" href="{{ listing }}">Back to Queue</a>
+<a class="dashboard-button" href="{% url 'system' %}?tab=recovery">System recovery</a></div>
+{% endblock %}

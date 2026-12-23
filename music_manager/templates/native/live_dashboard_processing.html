@@ -1,4 +1,38 @@
-{% load music_privacy %}<section class="detail-panel" data-live-key="processing"><h2>Processing is {% if control.paused %}paused{% else %}enabled{% endif %}</h2><p>{% if control.paused and active_jobs %}Draining active jobs; wait before changing paths or restoring.{% elif control.paused %}Paused and drained.{% elif worker_target == 0 %}No workers configured; queued jobs are waiting.{% endif %}</p><p>Media mode: {% if writes %}Writes enabled (mount must also be writable){% else %}Read-only analysis and adoption; retention/publication cannot install files.{% endif %} · Target workers: {{ worker_target }} · Automatic publication: {{ automatic_publication|yesno:'On,Off' }}</p>
-<p>Pause stops new jobs. Current work is allowed to finish.</p>
-{% if user.is_staff %}<form action="{% url 'pause' %}" method="post">{% csrf_token %}<button name="action" value="{% if control.paused %}resume{% else %}pause{% endif %}">{% if control.paused %}Resume{% else %}Pause{% endif %}</button></form>{% endif %}
+<section class="detail-panel dashboard-panel" data-live-key="processing">
+  <div class="dashboard-panel-heading">
+    <h2>Processing controls</h2>
+    <span class="album-status album-status-{{ processing.tone }}">{{ processing.label }}</span>
+  </div>
+  {% include 'native/first_checklist.html' %}
+  <div class="dashboard-actions">
+    {% if user.is_staff and control.setup_phase == 'ready' %}
+      <form action="{% url 'pause' %}" method="post">
+        {% csrf_token %}
+        <button type="submit" class="dashboard-button {% if control.paused %}dashboard-button-primary{% else %}dashboard-button-caution{% endif %}" name="action" value="{% if control.paused %}resume{% else %}pause{% endif %}">{% if control.paused %}Resume processing{% else %}Pause processing{% endif %}</button>
+      </form>
+    {% endif %}
+    <a class="dashboard-button" href="{% url 'workers' %}">Worker Manager</a>
+  </div>
+  <dl class="dashboard-control-facts">
+    <div><dt>Media mode</dt><dd>{% if writes %}Media writes enabled{% else %}Read-only media{% endif %}</dd></div>
+    <div><dt>Target workers</dt><dd>{{ worker_target }} · {% if adaptive_workers %}Adaptive (max {{ worker_ceiling }}){% else %}Manual{% endif %}</dd></div>
+    <div><dt>Automatic publication</dt><dd>{{ automatic_publication|yesno:'On,Off' }}</dd></div>
+  </dl>
+  {% if control.setup_phase == 'ready' and control.paused and active_jobs %}
+    {% include 'native/status_notice.html' with level="progress" title="Active jobs are finishing" body="Wait until drained before changing paths, restoring or manually scanning." watch="drain" only %}
+  {% elif control.setup_phase == 'ready' and not control.paused and worker_target == 0 %}
+    {% url 'workers' as worker_url %}{% include 'native/status_notice.html' with level="warning" title="No worker slots available" body="Queued jobs must wait for capacity." href=worker_url link="Inspect workers" watch="capacity" only %}
+  {% endif %}
+  {% if control.setup_phase == 'ready' and control.paused %}
+    <p class="detail-help">New claims are paused. Discovery can continue.</p>
+  {% endif %}
+  {% if not writes %}
+    {% include 'native/status_notice.html' with level="info" title="Read-only media" body="Analysis and adoption can proceed. Retention and publication cannot install files." watch="readonly" only %}
+  {% else %}
+    <p class="detail-help">Writes also require a writable mount and file permissions.</p>
+  {% endif %}
+  <details data-live-disclosure="processing-help">
+    <summary>Processing and media safety</summary>
+    <p>Pause stops new job claims and lets current work finish. Enabled processing does not necessarily mean jobs are active or eligible to run. The initial inventory and maintenance safeguards still apply.</p>
+  </details>
 </section>

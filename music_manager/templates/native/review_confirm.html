@@ -1,10 +1,14 @@
 {% extends 'base.html' %}{% block content %}
-<div class="detail-page"><h1>{% if action == 'retry' %}Retry analysis{% else %}Dismiss reviews{% endif %}</h1>
-<p>{{ rows|length }} selected. {% if action == 'retry' %}These files will return to the queue for fresh analysis under current settings. Normal processing may retain eligible audio and publish complete albums.{% else %}These reviews will close and their jobs will be blocked. Files and history remain intact. This grants no cleanup permission.{% endif %}</p>
-<p>Every source will be checked before applying the decisions together. No candidate is approved by this action.</p>
-<section class="detail-panel"><ul>{% for row in rows %}<li>{{ row.job.location.role }} · {{ row.job.location.relative_path }} — {{ row.reason }}</li>{% endfor %}</ul>
-<form method="post" action="{% url 'review-bulk' %}">{% csrf_token %}
+<div class="detail-page cf-page"><h1>{% if action == 'retry' %}Retry analysis{% else %}Dismiss reviews{% endif %}</h1>
+{% if action == 'retry' %}
+{% include 'native/confirmation_effect.html' with effect="Fresh analysis uses current settings. Normal processing may retain eligible audio and publish complete albums." protection="Retrying does not approve a candidate." only %}
+{% else %}
+{% include 'native/confirmation_effect.html' with effect="These reviews will close and their jobs will be blocked." protection="Files and history stay intact. No candidate is approved and no cleanup permission is granted." danger=True only %}
+{% endif %}
+<p>All sources are checked again before applying the decisions together. This selection expires after 15 minutes.</p>
+<section class="detail-panel"><details class="cf-items" open><summary>{{ rows|length }} selected review{{ rows|length|pluralize }}</summary><ul>{% for row in rows %}<li>{{ row.job.location.role }} · {{ row.job.location.relative_path }} — {{ row.reason }}</li>{% endfor %}</ul></details>
+<form data-cf-final data-cf-status="{{ inbox_url }}" method="post" action="{% url 'review-bulk' %}?inbox={{ inbox|urlencode }}">{% csrf_token %}
 <input type="hidden" name="selection" value="{{ selection }}">
 {% if action == 'dismiss' %}<label>Reason for all selected reviews <input name="reason" maxlength="1000"></label>{% endif %}
-<button>Confirm {{ action }} for {{ rows|length }}</button> <a href="{% url 'reviews' %}">Cancel</a></form></section>
+<div class="cf-actions"><button class="btn {% if action == 'dismiss' %}btn-danger{% else %}btn-primary{% endif %}">{% if action == 'dismiss' %}Dismiss{% else %}Retry{% endif %} {{ rows|length }} review{{ rows|length|pluralize }}</button> <a class="dashboard-button" href="{{ inbox_url }}">Cancel</a></div></form></section>
 </div>{% endblock %}

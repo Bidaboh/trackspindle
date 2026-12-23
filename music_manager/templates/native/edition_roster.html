@@ -1,0 +1,20 @@
+<section class="detail-panel" id="tracks">
+  <h2>{% if clone %}Source tracklist{% else %}Listed tracks{% endif %}</h2>
+  <p>Audio counts use catalog records for present pre-share or Jellyfin sources under the current roots. Eligibility is checked separately.</p>
+  <form class="le-tools" method="get">
+    <label>Search<input type="search" name="q" maxlength="512" value="{{ filters.q }}" placeholder="Title, artist, number or UUID"></label>
+    <label>Disc<select name="disc"><option value="">All discs</option>{% for d in discs %}<option value="{{ d.disc }}"{% if filters.disc == d.disc %} selected{% endif %}>{{ d.disc }}</option>{% endfor %}</select></label>
+    <label>Show<select name="show"><option value="">All positions</option><option value="with"{% if filters.show == 'with' %} selected{% endif %}>With audio</option><option value="without"{% if filters.show == 'without' %} selected{% endif %}>Without audio</option>{% if destination %}<option value="conflicts"{% if filters.show == 'conflicts' %} selected{% endif %}>Occupied in destination</option>{% endif %}</select></label>
+    <label>Rows<select name="size">{% for n in sizes %}<option{% if size == n %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+    <button class="dashboard-button dashboard-button-primary">Apply</button><a class="dashboard-button" href="{{ reset }}#tracks">Reset</a>
+  </form>
+  {% for t in page %}
+  <details class="le-row">
+    <summary><strong>Disc {{ t.disc }} · {{ t.position }}</strong><span>{{ t.title }}<small>{{ t.credit|default:"No track credit" }}</small></span><span>{% if t.has_audio %}Audio recorded{% else %}No audio{% endif %}{% if t.occupied %} · <b class="text-warning-emphasis">Occupied</b>{% endif %}</span></summary>
+    <p>Recording · {{ t.recording.title }} · {{ t.recording.artist.name|default:"Unknown artist" }}<br><code>{{ t.recording_id }}</code></p>
+    <a class="dashboard-button" href="{% url 'album' base.pk %}?track={{ t.pk }}" target="_blank" rel="noopener">Inspect placement ↗</a>
+    {% if t.occupied %}<a class="dashboard-button" href="{% url 'album' destination.pk %}?track={{ t.conflict_id }}" target="_blank" rel="noopener">Inspect destination ↗</a>{% endif %}
+  </details>
+  {% empty %}<p>No positions match this view.</p>{% endfor %}
+  {% include 'native/library_pager.html' %}
+</section>

@@ -1,7 +1,15 @@
 <section class="detail-panel" id="postgres-storage">
-  <h2>PostgreSQL storage</h2>
+  <h2>Storage and recovery</h2>
+  <div class="db-pair mb-3">
+    <div><h3>PostgreSQL host</h3>
   <p>Current database including indexes · <strong>{% if database_bytes %}{{ database_bytes|filesizeformat }}{% else %}Size unavailable{% endif %}</strong></p>
   <p class="small text-body-secondary">Backup directory free space is measured separately. Check free space on the PostgreSQL host before restoring. New backups include the database size when available.</p>
+    </div>
+    <div><h3>Backup directory</h3>
+      <p>{% if free != None %}{{ free|filesizeformat }} free{% else %}Free space unavailable{% endif %} · {{ reserve|filesizeformat }} reserved</p>
+      <p>Plan for the safety backup and any migrated archive. <a href="?tab=archives">Review a specific archive</a> for estimates.</p>
+    </div>
+  </div>
   <h3 class="h5" id="temporary-databases">Temporary restore databases</h3>
   {% if scratch.unavailable %}
     <p>PostgreSQL inspection was unavailable. Check the database service and operation history before retrying.</p>
@@ -28,7 +36,7 @@
   {% else %}
     <p>No matching temporary databases found{% if scratch.after %} after this page boundary{% endif %}.</p>
   {% endif %}
-  {% if scratch.after %}<a href="{% url 'database' %}#temporary-databases">First page</a>{% endif %}
-  {% if scratch.next %}<a href="?scratch_after={{ scratch.next }}#temporary-databases">More databases</a>{% endif %}
+  {% if scratch.after %}<a href="{% url 'database' %}?tab=storage#temporary-databases">First page</a>{% endif %}
+  {% if scratch.next %}<a href="?tab=storage&amp;scratch_after={{ scratch.next }}#temporary-databases">More databases</a>{% endif %}
   <p class="small text-body-secondary">Read-only snapshot. <a href="{{ request.get_full_path }}#temporary-databases">Refresh measurements</a></p>
 </section>

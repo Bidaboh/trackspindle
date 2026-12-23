@@ -1,7 +1,29 @@
-{% extends 'base.html' %}{% load music_privacy %}{% block content %}<div class="detail-page">
-<h1>Dashboard</h1><div class="alert alert-info">Native PostgreSQL ingestion. Existing library adoption is read-only. Strong release evidence can be accepted; ambiguous identity and quality require review. Media retention requires explicit startup configuration. Complete eligible editions can queue publication. Only verified known outputs may be upgraded; unknown files are never overwritten.</div>
-{% include 'native/worker_motion_control.html' %}
-<p data-live-status role="status" class="detail-help">Live updates connecting…</p><div data-live="dashboard" id="worker-status">
-{% include "native/live_dashboard_processing.html" %}{% include "native/live_dashboard_inventory.html" %}{% include "native/live_dashboard_workers.html" %}{% include "native/live_dashboard_overview.html" %}</div>{% if user.is_staff %}<section class="detail-panel"><h2>Permanent library reconciliation</h2><p>Scheduled scans inspect files in slices while processing continues; changed batches briefly drain active workers before applying rechecked observations. Initial and manually requested full scans still close admission. For a manual scan, pause and drain first.</p><form method="post" action="{% url 'reconcile' %}">{% csrf_token %}<button>Request library scan</button></form></section>{% endif %}</div>{% endblock %}
-
-
+{% extends 'base.html' %}{% block page_title %}Dashboard · {% endblock %}
+{% block content %}
+<div class="detail-page dashboard-page">
+  <div class="dashboard-heading">
+    <div><h1 class="page-heading">Dashboard</h1><p class="detail-help page-purpose">Check processing, library activity and items that need attention.</p></div>
+    <p data-live-status role="status" class="detail-help">Live updates connecting…</p>
+  </div>
+  {% if processing_receipt == 'pause' %}
+    {% include 'native/status_notice.html' with level="success" title="Pause saved" body="New claims were paused. Active jobs can finish. Check processing controls for the current state." dismiss=True only %}
+  {% elif processing_receipt == 'resume' %}
+    {% include 'native/status_notice.html' with level="success" title="Processing enabled" body="Workers can claim eligible jobs when capacity is available." dismiss=True only %}
+  {% endif %}
+  <div data-sf-connection></div>
+  <div data-live="dashboard" id="worker-status" class="dashboard-live-grid">
+    {% include "native/live_dashboard_processing.html" %}
+    {% include "native/live_dashboard_estimate.html" %}
+    {% include "native/live_dashboard_overview.html" %}
+    {% include "native/live_dashboard_workers.html" %}
+    {% include "native/live_dashboard_inventory.html" %}
+  </div>
+  <section class="detail-panel dashboard-help">
+    <details>
+      <summary>How TrackSpindle processes your library</summary>
+      <p>Existing library adoption is read-only. Strong release evidence can be accepted; ambiguous identity and quality require review. Retention and publication require explicit startup write configuration and writable media. Complete eligible editions can queue publication. Only verified known outputs may be upgraded; unknown files are never overwritten.</p>
+      <p class="detail-help">TrackSpindle stores its catalog and processing history in PostgreSQL. Audio and artwork remain on disk.</p>
+    </details>
+  </section>
+</div>
+{% endblock %}

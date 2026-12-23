@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+{% block page_title %}Reconsider Identification · {% endblock %}
+{% block content %}
+<div class="detail-page">
+<div class="section-head flex-wrap"><h1 class="page-heading">Reconsider Identification</h1>
+<a class="dashboard-button" href="{% url 'reviews' %}">Reviews</a>
+{% if plan %}<a class="dashboard-button" href="{% url 'reconsider' %}">My previews</a>{% endif %}
+<a class="dashboard-button" href="{{ request.get_full_path }}">Refresh progress</a></div>
+<p class="detail-help">Preview checks the source and local evidence for pending identities. Estimates can change. A missing source starts the normal pending review scan. Only confirmation schedules identification with current settings.</p>
+{% if plan %}
+<section class="detail-panel">
+<h2>{{ plan.scope.kind|capfirst }} · {{ plan.state|capfirst }}</h2>
+<p>{{ page.paginator.count }} examined · {{ plan.total }} initially in scope · {{ plan.policy.IDENTIFY_PROFILE }} profile</p>
+{% if plan.scope.filters %}<p>{{ plan.scope.filters.kind|default:"All types" }} · {{ plan.scope.filters.q|default:"All paths" }}</p>{% endif %}
+<dl class="rd-facts">{% for key,n in plan.counts.items %}<dt>{{ key|capfirst }}</dt><dd>{{ n }}</dd>{% endfor %}</dl>
+{% if plan.state == 'stale' %}<p>Settings or access changed. Create a new preview.</p>{% endif %}
+{% if plan.state == 'ready' or plan.state == 'previewing' or plan.state == 'queuing' %}
+<form class="dashboard-actions flex-wrap" method="post">{% csrf_token %}
+{% if plan.state == 'ready' %}<button class="dashboard-button dashboard-button-primary" name="action" value="confirm">Confirm and queue unchanged available cases</button>{% endif %}
+<button class="dashboard-button" name="action" value="cancel">Cancel remaining work</button></form>
+<p>Already queued jobs continue. Processing pause and normal review safeguards apply.</p>{% endif %}
+{% if outcomes %}<h3>Current outcomes for queued jobs</h3>{% for row in outcomes %}<p>{{ row.review__job__state }} · {{ row.review__job__step }} · {{ row.n }}</p>{% endfor %}{% endif %}
+</section>{% endif %}
+<section class="detail-panel"><div class="table-responsive"><table class="table">
+{% if plan %}<thead><tr><th>Original case</th><th>Estimate</th><th>Queue action</th><th>Current job</th></tr></thead>
+<tbody>{% for item in page %}<tr><td class="text-break"><a href="{% url 'review' item.review_id %}">{{ item.review.job.location.relative_path }}</a></td>
+<td>{{ item.prediction }}</td><td>{{ item.state }}</td><td>{{ item.review.job.get_state_display|default:item.review.job.state }} · {{ item.review.job.step }}</td></tr>{% empty %}<tr><td colspan="4">No cases examined yet.</td></tr>{% endfor %}</tbody>
+{% else %}<thead><tr><th>Started</th><th>Scope</th><th>State</th></tr></thead>
+<tbody>{% for item in page %}<tr><td><a href="{% url 'reconsider-plan' item.pk %}">{{ item.created_at }}</a></td><td>{{ item.scope.kind }} · {{ item.total }}</td><td>{{ item.state }}</td></tr>{% empty %}<tr><td colspan="3">Start a preview from Reviews or an unresolved file.</td></tr>{% endfor %}</tbody>{% endif %}
+</table></div>
+<form method="get" class="dashboard-actions flex-wrap">{% if page.has_previous %}<a class="dashboard-button text-nowrap" href="?size={{ size }}&amp;page={{ page.previous_page_number }}">Previous Page</a>{% endif %}
+<label>Rows per page <select name="size">{% for n in sizes %}<option{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
+<label>Page <input type="number" name="page" min="1" max="{{ page.paginator.num_pages }}" value="{{ page.number }}"> of {{ page.paginator.num_pages }}</label><button class="dashboard-button">Go</button>
+{% if page.has_next %}<a class="dashboard-button text-nowrap" href="?size={{ size }}&amp;page={{ page.next_page_number }}">Next Page</a>{% endif %}</form></section></div>
+{% endblock %}

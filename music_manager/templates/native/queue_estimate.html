@@ -1,0 +1,10 @@
+<section class="queue-estimate-compact detail-panel" id="queue-estimate"{% if section != 'dashboard' %} hx-get="{% url 'worker-estimate' %}" hx-trigger="every 20s" hx-swap="outerHTML"{% endif %}>
+  <div class="queue-summary-grid">
+    <div class="detail-stat"><span>Running · current jobs</span><strong>{% if estimate.counts_available %}{{ estimate.running }}{% else %}—{% endif %}</strong></div>
+    <div class="detail-stat"><span>Queued · current jobs</span><strong>{% if estimate.counts_available %}{{ estimate.queued }}{% else %}—{% endif %}</strong></div>
+    <div class="detail-stat"><span>Queued jobs delayed</span><strong>{% if estimate.counts_available %}{{ estimate.delayed }}{% else %}—{% endif %}</strong></div>
+    <div class="detail-stat"><span>Estimated eligible work</span><strong>{{ estimate.eta|default:'Unavailable' }}</strong></div>
+  </div>
+  <div class="dashboard-panel-heading"><p class="detail-help">Entire current queue · {% if estimate.sampled_at %}sample {{ estimate.sampled_at|date:'M j, H:i:s T' }}{% if not estimate.fresh %} · Stale{% endif %}{% else %}No sample yet{% endif %}. {{ estimate.reason }}</p><a class="dashboard-button dashboard-button-small" href="{% url 'workers' %}">Worker Manager</a></div>
+  <details><summary>Estimate details</summary><p>{% if estimate.counts_available %}{{ estimate.held }} queued jobs belong to paused job types; those can overlap with delayed jobs. {% endif %}Paused/review/blocked/failed work and future arrivals cannot be given a reliable completion time. New discovery, metadata-request expansion and maintenance may add work or delays. Active attempts use a full sampled average rather than equating checkpoints to time.</p></details>
+</section>

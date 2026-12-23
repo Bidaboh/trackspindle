@@ -1,0 +1,71 @@
+#settings-search:not([hidden]),.between-setting{display:flex;align-items:end;gap:.8rem;flex-wrap:wrap;margin-bottom:.6rem}
+#settings-search label:first-child{flex:1 1 17rem}
+#settings-search label{font-size:.875rem;font-weight:600}
+#settings-search :is(input,select){margin-top:.35rem}
+.settings-grid{display:grid;grid-template-columns:minmax(13rem,16rem) minmax(0,1fr);gap:1.2rem;align-items:start}
+.settings-categories{display:grid;gap:.2rem;background:var(--bs-body-bg);border:1px solid var(--line);border-radius:.9rem;padding:.5rem;position:sticky;top:5rem;max-height:calc(100dvh - 10rem);overflow:auto}
+.settings-categories a,.source-pill{display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-weight:600;color:var(--bs-body-color);font-size:.88rem;padding:.65rem;border-radius:.55rem;text-decoration:none}
+.settings-categories a:hover{background:var(--bs-tertiary-bg)}
+.settings-categories a[aria-current],.source-pill{background:var(--bs-success-bg-subtle);color:var(--bs-success-text-emphasis)}
+.source-pill{font-size:.77rem;border-radius:2rem;padding:.24rem .68rem}
+.between-setting{justify-content:space-between;align-items:center}
+.settings-panels{overflow-wrap:anywhere;min-width:0}
+.settings-panels .setting-row{padding-block:1.2rem}
+.settings-panels summary{font-weight:600;cursor:pointer}
+.settings-panels summary:hover{text-decoration:underline}
+.effective-value{padding:.55rem .8rem;background:var(--bs-tertiary-bg);border-radius:.55rem;font-variant-numeric:tabular-nums}
+.setting-edit{margin-top:.8rem}
+.setting-edit summary{color:var(--bs-link-color);margin-bottom:.6rem}
+.art-targets select{min-width:10rem}
+.art-targets input{min-width:6rem}
+#settings [hidden]{display:none!important}
+@media(max-width:900px){
+ .settings-grid{display:block}
+ .settings-categories{position:static;display:flex;overflow-x:auto;margin-bottom:1rem;scroll-padding:.5rem}
+ .settings-categories a{white-space:nowrap}
+ .art-targets,.art-targets :is(tbody,tr,td,th){display:block}
+ .art-targets thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .art-targets td:before{content:attr(data-label);font-size:.85rem}
+ .art-targets th{background:var(--bs-tertiary-bg)}
+}
+
+
+#settings .settings-categories {grid-template-columns:minmax(0,1fr);scrollbar-gutter:stable}
+#settings .settings-categories a {padding:.48rem .6rem;line-height:1.32;white-space:normal}
+#settings .settings-categories small {margin-left:auto;flex:none;white-space:nowrap;overflow-wrap:normal;font-variant-numeric:tabular-nums}
+#settings .set-nav-heading {display:flex;align-items:center}
+#settings .set-parent {flex:1;min-width:0}
+#settings .set-nav-heading button {border:0;background:transparent;color:inherit;font-size:1.35rem;width:1.9rem;min-height:2rem;border-radius:.4rem}
+#settings .set-nav-heading button:hover {background:var(--bs-tertiary-bg)}
+#settings .set-nav-heading button[aria-expanded=true] {transform:rotate(90deg)}
+#settings .set-nav-heading button[aria-expanded=true]+a {font-weight:700}
+#settings .set-children {border-inline-start:2px solid var(--line);margin-inline-start:.9rem;padding-inline-start:.35rem}
+#settings .set-children a {font-weight:400;font-size:.84rem}
+#settings .set-children a[aria-current] {font-weight:650}
+#settings :is(.set-part,.settings-section,[data-source],#modified),#settings {scroll-margin-top:6rem}
+#set-trail {font-size:.875rem;line-height:1.4;margin:0 0 .45rem;overflow-wrap:normal}
+#set-trail a {display:inline;padding:0}
+#settings .set-part {border:1px solid var(--line);border-radius:.7rem;margin-top:.75rem;padding:.8rem 1rem}
+#settings .set-part>summary {font-size:1rem;padding:.2rem 0}
+#settings .set-part[open]>summary {margin-bottom:.6rem}
+#settings .setting-row {padding:.65rem 0;min-width:0}
+#settings .setting-row+.setting-row {border-top:1px solid var(--line)}
+#settings .between-setting {margin-bottom:.2rem}
+#settings .setting-edit {margin-top:.4rem}
+#settings .setting-edit summary {font-size:.9rem;margin-bottom:.15rem}
+#settings .effective-value {padding:.35rem .65rem}
+#settings .setting-row code {font-size:.75rem}
+#settings .set-overview dd {margin-bottom:.8rem}
+#settings #modified h3 {font-size:1.05rem;margin-top:1.25rem}
+#settings .set-expand {margin-bottom:.55rem}
+#settings :is(select,input,button,label) {max-width:100%}
+#settings-mobile {display:none;scroll-margin-top:6rem}
+@media(max-width:900px){
+ #settings.set-ready .settings-categories {display:none}
+ #settings-mobile:not([hidden]) {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(14rem,100%),1fr));gap:.6rem;margin-bottom:.8rem}
+ #settings-mobile label {font-size:.9rem;font-weight:600;min-width:0}
+ #settings .set-part {padding:.65rem}
+ #settings .output-setting {padding:.55rem!important}
+ #settings .dashboard-actions {flex-wrap:wrap}
+ #settings .settings-categories {display:grid}
+}

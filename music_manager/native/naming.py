@@ -60,6 +60,14 @@ def validate(value):
 def policy(config,role):
     return config[KEYS[role]]
 
+def folder_year(edition):
+    """Only a folder label. Never store this fallback in the catalog or tags."""
+    if not edition.date:
+        return 'Unknown year'
+    if not re.match(r'^\d{4}(?:-|$)', edition.date):
+        raise ValueError('Invalid release year')
+    return edition.date[:4]
+
 def edition_values(edition):
     if not edition.album_artist_credit.strip():raise ValueError('Album artist is missing')
     if not edition.title.strip():raise ValueError('Album title is missing')

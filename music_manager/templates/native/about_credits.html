@@ -1,0 +1,83 @@
+<div class="about-credits">
+  <section class="detail-panel" id="providers">
+    <h2>Music data &amp; artwork</h2>
+    <p>Explore how each service contributes to identification and review.</p>
+    <details>
+      <summary>MusicBrainz</summary>
+      <p><a href="https://musicbrainz.org/" target="_blank" rel="noopener noreferrer">MusicBrainz ↗</a> supplies recording, artist, work and release evidence. Core and supplementary data have different <a href="https://musicbrainz.org/doc/About/Data_License" target="_blank" rel="noopener noreferrer">data licenses ↗</a>.</p>
+    </details>
+    <details>
+      <summary>Cover Art Archive</summary>
+      <p><a href="https://coverartarchive.org/" target="_blank" rel="noopener noreferrer">Cover Art Archive ↗</a> is a collaboration between MusicBrainz and the <a href="https://archive.org/" target="_blank" rel="noopener noreferrer">Internet Archive ↗</a>. Artwork remains subject to its owners’ rights.</p>
+    </details>
+    <details>
+      <summary>AcoustID</summary>
+      <p><a href="https://acoustid.org/" target="_blank" rel="noopener noreferrer">AcoustID ↗</a> provides optional fingerprint matches using <a href="https://acoustid.org/chromaprint" target="_blank" rel="noopener noreferrer">Chromaprint ↗</a>. The free web service is for noncommercial use.</p>
+    </details>
+    <details>
+      <summary>Credits.fm</summary>
+      <p><a href="https://credits.fm/api" target="_blank" rel="noopener noreferrer">Credits.fm ↗</a> provides selected recording and songwriter fields under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0 ↗</a>. TrackSpindle filters and formats fields for comparison and links to the source record. <a href="https://credits.fm/terms" target="_blank" rel="noopener noreferrer">Terms ↗</a></p>
+    </details>
+    <details>
+      <summary>Discogs</summary>
+      <p>Temporary review comparisons link to the original release. Comparison data expires within six hours.</p>
+      <div class="about-actions">
+        <a href="https://www.discogs.com/settings/developers" target="_blank" rel="noopener noreferrer">Developer settings ↗</a>
+        <a href="https://support.discogs.com/hc/en-us/articles/360009334593-API-Terms-of-Use" target="_blank" rel="noopener noreferrer">API terms ↗</a>
+      </div>
+    </details>
+    {% include 'native/discogs_notice.html' %}
+    {% if user.is_staff %}<a href="{% url 'settings' %}#credentials">Manage provider credentials →</a>{% endif %}
+  </section>
+  <section class="detail-panel" id="software-credits">
+    <h2>Software credits</h2>
+    <div id="credit-filter" hidden>
+      <label for="credit-query">Find a component</label>
+      <input class="form-control" type="search" id="credit-query" placeholder="Try FFmpeg or Django">
+      <p class="detail-help" role="status" id="credit-count"></p>
+    </div>
+    <div data-components>
+      <h3 class="h6">Audio and artwork</h3>
+      <div class="about-actions">
+        <a href="https://ffmpeg.org/" target="_blank" rel="noopener noreferrer">FFmpeg ↗</a>
+        <a href="https://github.com/dasunNimantha/flaccheck" target="_blank" rel="noopener noreferrer">FLACCheck ↗</a>
+        <a href="https://acoustid.org/chromaprint" target="_blank" rel="noopener noreferrer">Chromaprint ↗</a>
+        <a href="https://mutagen.readthedocs.io/" target="_blank" rel="noopener noreferrer">Mutagen ↗</a>
+        <a href="https://numpy.org/" target="_blank" rel="noopener noreferrer">NumPy ↗</a>
+        <a href="https://python-pillow.org/" target="_blank" rel="noopener noreferrer">Pillow ↗</a>
+      </div>
+    </div>
+    <div data-components>
+      <h3 class="h6">Application and database</h3>
+      <div class="about-actions">
+        <a href="https://www.python.org/" target="_blank" rel="noopener noreferrer">Python ↗</a>
+        <a href="https://www.djangoproject.com/" target="_blank" rel="noopener noreferrer">Django ↗</a>
+        <a href="https://www.postgresql.org/" target="_blank" rel="noopener noreferrer">PostgreSQL ↗</a>
+        <a href="https://www.psycopg.org/" target="_blank" rel="noopener noreferrer">Psycopg ↗</a>
+        <a href="https://cryptography.io/" target="_blank" rel="noopener noreferrer">cryptography ↗</a>
+        <a href="https://gunicorn.org/" target="_blank" rel="noopener noreferrer">Gunicorn ↗</a>
+        <a href="https://whitenoise.readthedocs.io/" target="_blank" rel="noopener noreferrer">WhiteNoise ↗</a>
+      </div>
+    </div>
+    <div data-components>
+      <h3 class="h6">Web interface</h3>
+      <div class="about-actions">
+        <a href="https://getbootstrap.com/" target="_blank" rel="noopener noreferrer">Bootstrap ↗</a>
+        <a href="https://alpinejs.dev/" target="_blank" rel="noopener noreferrer">Alpine.js ↗</a>
+        <a href="https://htmx.org/" target="_blank" rel="noopener noreferrer">htmx ↗</a>
+      </div>
+    </div>
+    <p class="detail-help">Selected acknowledgments. See the notices and release materials for additional components.</p>
+  </section>
+</div>
+<section class="detail-panel" id="notices">
+  <div class="about-history-head"><h2>License &amp; notices</h2><span class="about-stage">GPL-3.0-or-later</span></div>
+  <p>Copyright © 2026 the Music Manager contributors. TrackSpindle is distributed without warranty. Third-party software, data and artwork retain their own terms.</p>
+  <div class="about-actions">
+    <a href="{{ project }}/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Application license ↗</a>
+    <a href="{{ project }}/blob/main/COPYRIGHT" target="_blank" rel="noopener noreferrer">Copyright ↗</a>
+    <a href="{{ project }}/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">Third-party notices ↗</a>
+    <a href="{{ project }}/releases" target="_blank" rel="noopener noreferrer">Release materials ↗</a>
+  </div>
+  <p class="detail-help mt-2">Repository documents follow the public main branch. For a published build, consult the materials for its specific release.</p>
+</section>
