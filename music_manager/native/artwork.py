@@ -24,7 +24,7 @@ from . import retention, embedded_art, providers
 
 MAX_IMAGE=25*1024*1024
 MAX_INDEX=2*1024*1024
-UA='MusicManager/0.3 (https://github.com/Bidaboh/music-manager)'
+UA='MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)'
 
 def require(ok,message):
     if not ok:

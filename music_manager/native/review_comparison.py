@@ -64,6 +64,42 @@ def local_summary(payload):
     return result
 
 
+# Use the highest ranked recorded suggestion for triage only. Actual decisions
+# continue to consider every placement, including ties and conflicting claims.
+TOPICS = {'version':'Version or arrangement', 'position':'Disc or track position',
+          'edition':'Edition or identifiers', 'album':'Album title', 'title':'Track title',
+          'timing':'Duration', 'multiple':'Competing placements', 'missing':'No candidates',
+          'quality':'Audio quality', 'other':'Other evidence'}
+
+
+def topic_expression():
+    from django.db.models import CharField, OuterRef, Subquery, Value
+    from django.db.models.functions import Coalesce
+    from .models import ReviewCandidate
+    def differs(*keys):
+        condition = Q()
+        for key in keys:
+            condition |= (Q(evidence__mismatches__contains=[key]) | Q(evidence__conflicts__contains=[key])
+                          | Q(evidence__original_mismatches__contains=[key]))
+        return condition
+    classification = Case(
+        When(Q(evidence__title_relation='version difference') | Q(evidence__version_conflict=True),then=Value('version')),
+        When(Q(evidence__totals_conflict=True) | differs('discnumber','tracknumber'),then=Value('position')),
+        When(Q(evidence__id_conflict=True) | Q(evidence__code_conflict=True) |
+             differs('date','releasecountry','albumartist'),then=Value('edition')),
+        When(differs('album'),then=Value('album')),
+        When(differs('title'),then=Value('title')),
+        When(evidence__outside_tolerance=True,then=Value('timing')),
+        When(evidence__assignment_tied=True,then=Value('multiple')),
+        default=Value('other'),output_field=CharField())
+    best = ReviewCandidate.objects.filter(review_id=OuterRef('pk')).order_by(*RANKING)
+    return Case(
+        When(Q(job__step='quality_review') | Q(reason__startswith='Quality'),then=Value('quality')),
+        When(Q(reason__icontains='placements fit') | Q(reason__icontains='competing placements'),then=Value('multiple')),
+        default=Coalesce(Subquery(best.annotate(topic=classification).values('topic')[:1]),
+                         Value('missing')),output_field=CharField())
+
+
 def explain(candidate, analysis, scores):
     evidence = candidate.evidence
     mid=evidence.get('recording_id') or evidence.get('evidence_recording_id')
@@ -100,7 +136,16 @@ def explain(candidate, analysis, scores):
         if status=='different':
             conflicts.append(field.capitalize())
     if evidence.get('id_conflict'):
-        conflicts.append('MusicBrainz identifiers')
+        disagreements = []
+        for key,label,fields in (
+                ('musicbrainz_albumid','release',('release_id',)),
+                ('musicbrainz_recordingid','recording',('recording_id',)),
+                ('musicbrainz_releasetrackid','release track',('track_id',)),
+                ('musicbrainz_trackid','track',('track_id','recording_id'))):
+            if any(str(v).lower() not in {evidence.get(f) for f in fields}
+                   for v in tags.get(key,[]) if v):
+                disagreements.append('MusicBrainz '+label)
+        conflicts.extend(disagreements or ['MusicBrainz identifiers'])
     if evidence.get('conflicting_tags'):
         conflicts.append('Multiple tag values or invalid identifiers')
     delta = evidence.get('duration_delta_ms')
@@ -109,8 +154,32 @@ def explain(candidate, analysis, scores):
     # Legacy provider rows subtracted zero when the provider lacked a duration.
     if not duration or ('matched_fields' not in evidence and not evidence.get('local_track_id') and delta == duration):
         delta = None
-    if delta is not None and delta > 2000:
-        conflicts.append('Duration differs by more than two seconds')
+    if evidence.get('outside_tolerance') or ('outside_tolerance' not in evidence and delta is not None and delta > 2000):
+        conflicts.append('Outside duration tolerance')
+    if evidence.get('version_conflict'):
+        conflicts.append('Embedded version')
+    if evidence.get('code_conflict') and not (evidence.get('totals_conflict') or
+            'different' in evidence.get('identifiers',{}).values()):
+        conflicts.append('Conflicting identifier evidence')
+    for key in evidence.get('conflicts') or []:
+        if isinstance(key,str):
+            conflicts.append(FIELDS.get(key, 'Catalog evidence'))
+    conflicts = list(dict.fromkeys(conflicts))
+    basic = {label for label,_,_,status in fields if status=='Different'}
+    # Diagnostic labels have no invented provider values. Keep missing facts
+    # separate from positive contradictions and filename-only hints.
+    candidate.extra_checks = [label for label in conflicts if label not in basic]
+    candidate.missing_checks = [key.capitalize() for key,value in evidence.get('identifiers',{}).items()
+                                if value=='missing']
+    if delta is None:
+        candidate.missing_checks.append('Duration')
+    from .identification_routes import descriptive_field
+    candidate.description_field = evidence.get('description_field') or descriptive_field(evidence,tags)
+    candidate.version_warning = 'Version descriptions' in conflicts or 'Embedded version' in conflicts
+    candidate.position_warning = bool({'Disc','Track','Disc or track total'} & set(conflicts))
+    candidate.edition_warning = bool(evidence.get('id_conflict') or evidence.get('code_conflict')
+                                     or {'Album','Country','Release date','Album artist'} & set(conflicts))
+    candidate.recording_search = mid if identity.valid_external_id(mid) and not evidence.get('local_track_id') else ''
     identifiers = [label for key,label in (('edition_match','release'),('recording_match','recording'),
                    ('placement_match','release track')) if evidence.get(key)]
     if not identifiers and evidence.get('explicit_ids'):

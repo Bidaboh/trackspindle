@@ -84,7 +84,7 @@ def fetch(code, timeout, key):
     client = HTTPSConnection('api.credits.fm', timeout=timeout)
     try:
         client.request('GET', '/v1/isrc/' + code + '?contribute=false', headers={
-            **({'x-api-key': key} if key else {}), 'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/music-manager)'})
+            **({'x-api-key': key} if key else {}), 'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)'})
         with client.getresponse() as response:
             status = response.status
             if status != 200:

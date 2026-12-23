@@ -1,6 +1,15 @@
-# Upgrading TrackSpindle from alpha.1 to alpha.2
+# Upgrading TrackSpindle
 
-This plan applies to the native PostgreSQL 17 installation. Alpha.2 is a candidate until published. Use an approved image digest for installation. A local image ID is not a registry digest.
+## From alpha.2 to alpha.3
+
+1. Pause processing and wait for active jobs to drain. Save a fresh PostgreSQL backup, configuration, keys and the current image digest. Back up media separately.
+2. Obtain the alpha.3 image digest from its published release manifest. Change only the application image reference and recreate only the application service. Preserve PostgreSQL 17, mounts, media permissions, keys and saved settings.
+3. Check About, system health and the paused state before resuming. Alpha.3 adds no migration after 0040. Existing reviews keep their evidence. See [alpha.3 changes](ALPHA-3.md).
+4. If startup fails, keep processing paused and preserve logs and data. Restore the previous app digest with its matching configuration if the database remains compatible. Use a separate database for any backup restoration. Changing the app image cannot undo media writes.
+
+## From alpha.1 to alpha.2
+
+This plan applies to the native PostgreSQL 17 installation. Use an approved image digest for installation. A local image ID is not a registry digest.
 
 ## Before changing the app
 

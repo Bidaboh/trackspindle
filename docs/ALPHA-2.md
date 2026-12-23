@@ -1,6 +1,6 @@
 # TrackSpindle 0.1.0-alpha.2
 
-**Unreleased Linux amd64 candidate.** The last public image is alpha.1. See the [upgrade plan](UPGRADING.md) before changing an existing installation.
+**Published Linux amd64 prerelease.** See the [upgrade plan](UPGRADING.md) before changing an existing installation.
 
 ## Changes since alpha.1
 

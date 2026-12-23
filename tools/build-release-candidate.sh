@@ -52,6 +52,14 @@ fi
 case "$version" in
   0.1.0-alpha.1) profile=alpha1-linux-amd64-local-psycopg ;;
   0.1.0-alpha.2) profile=alpha2-linux-amd64-local-psycopg ;;
+  0.1.0-alpha.*)
+    # Application-only increments can reuse this exact public lock.
+    baseline=1bcb67f264340f0b48fd858957574e16fcfa31b0749d78bb78982954fe6ee843
+    [[ $version =~ ^0[.]1[.]0-alpha[.]([3-9]|[1-9][0-9]{1,7})$ ]] &&
+      git -C "$repo" merge-base --is-ancestor "$baseline" "$revision" &&
+      git -C "$repo" diff --quiet --no-ext-diff "$baseline" "$revision" -- Dockerfile docker-build requirements.txt .dockerignore ||
+      { echo 'Require full public history and unchanged alpha.2 build inputs. Review this lock separately.' >&2; exit 1; }
+    profile="alpha${version##*.}-linux-amd64-local-psycopg" ;;
   *) echo "No reviewed dependency lock for this version." >&2; exit 1 ;;
 esac
 built_at=$(date -u +%FT%TZ)

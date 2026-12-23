@@ -44,7 +44,7 @@ def inbox_previews(filters, page_ids):
         return {}
     result = {'all': True, 'changed': eligible({'kind': 'changed'}).exists()}
     if filters['state'] == 'pending':
-        result['filtered'] = (not (filters['kind'] or filters['q']) or
+        result['filtered'] = (not (filters['kind'] or filters['q'] or filters.get('topic')) or
                               eligible({'kind': 'filtered', 'filters': filters}).exists())
         if result['filtered'] and page_ids:
             result['selectable'] = set(eligible({'kind': 'selected', 'ids': page_ids})
@@ -157,6 +157,19 @@ def predict(row, config):
         return 'Earlier provider unavailable'
     if not data.get('sections') and config['IDENTIFY_SECTIONS'] and config['IDENTIFY_LOCAL_ACOUSTIC']:
         return 'New section analysis available'
+    from .identification_routes import descriptive_field
+    from .review_comparison import RANKING
+    evidence = row.reviewcandidate_set.order_by(*RANKING).values_list('evidence',flat=True).first() or {}
+    if evidence.get('title_relation')=='version difference' or evidence.get('version_conflict'):
+        return 'Compare recording versions'
+    if evidence.get('numbering_run'):
+        return 'Compare neighboring positions'
+    if (config['IDENTIFY_PROFILE'] in ('balanced','permissive')
+            and config['IDENTIFY_MUSICBRAINZ'] in ('standard','ids')
+            and config['IDENTIFY_ACOUSTID'] and descriptive_field(evidence,data.get('tags',{}))
+            and all(evidence.get(k) for k in ('edition_match','placement_match','recording_match'))
+            and not any(evidence.get(k) for k in ('id_conflict','code_conflict','recording_conflict'))):
+        return 'Description change to reassess'
     return 'Still ambiguous'
 
 

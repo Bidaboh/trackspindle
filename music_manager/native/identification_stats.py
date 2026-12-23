@@ -13,7 +13,7 @@ def diagnose(data, options, reason, summary):
     missing = [label for key,label in zip(FIELDS,LABELS) if not tags.get(key)]
     counts = Counter()
     for option in options:
-        for field in set(option.get('mismatches',())):
+        for field in set(option.get('original_mismatches') or option.get('mismatches',())):
             counts['Different '+field] += 1
         for field,status in option.get('identifiers',{}).items():
             if status=='different':

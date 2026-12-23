@@ -27,6 +27,11 @@ BLOCKED = {
         'A different existing playback source prevented this playback-only candidate from being retained.',
         'Inspect Audio Locations before taking further action. Retry only if the relevant source or catalog situation has changed.',
         'audio', 'Existing playback version protected', 'info'),
+    'equal_lossy_quality': Outcome(
+        'Equal lossy quality, existing audio kept',
+        'Both versions have the same confirmed quality rank, codec, bitrate, channels, sample rate and duration. The files may still contain different audio.',
+        'Compare the two sources before removing anything. A retry with unchanged files cannot establish an upgrade.',
+        'audio', 'Equal quality', 'info'),
     'quality_conflict': Outcome(
         'No safe quality replacement established',
         'The recorded comparison could not establish equivalent eligible audio or a permitted quality upgrade. TrackSpindle did not replace the protected version.',

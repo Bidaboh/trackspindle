@@ -34,7 +34,7 @@ def accepted(provider, data):
 def check(provider, value, user_key):
     host, path, interval = TARGETS[provider]
     timeout = min(6, effective()['PROVIDER_REQUEST_TIMEOUT_SECONDS'])
-    headers = {'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/music-manager)',
+    headers = {'Accept': 'application/json', 'User-Agent': 'MusicManager/0.3 (https://github.com/Bidaboh/trackspindle)',
                'Cache-Control': 'no-store'}
     body = None
     if provider == 'discogs':

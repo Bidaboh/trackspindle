@@ -184,7 +184,7 @@ def number_key(value):
 QUALIFIER = re.compile(
     r'\b(?:live|studio|demo|acoustic|instrumental|radio edit|edit|extended|'
     r'remaster(?:ed)?|re[- ]?mix|mix|mono|stereo|version|karaoke|alternate|'
-    r'clean|explicit|dub|unplugged|rerecorded|sped up|slowed)\b', re.I)
+    r'clean|explicit|dub|unplugged|rerecorded|sped up|slowed|choir|choral|strings|orchestral|piano|reprise|arrangement|vocal|alternate take)\b', re.I)
 
 
 def discovery_text(value):
@@ -265,6 +265,31 @@ def title_relation(source, proposed, fragment=''):
     if str(source).rstrip().endswith(('...', '…')) and len(left) >= 4 and right.startswith(left):
         return 'fragment'
     return 'different'
+
+
+# Never strip arbitrary parentheticals. Only full, terminal descriptions
+# qualify, and only a separate evidence route can accept a difference.
+_SOUNDTRACK = re.compile(
+    r"(.+?)\s+(?:\((?:original (?:game |motion picture )?soundtrack|soundtrack|ost)\)"
+    r"|\[(?:original (?:game |motion picture )?soundtrack|soundtrack|ost)\]"
+    r"|(?:[-–—:]\s*)?(?:original (?:game |motion picture )?soundtrack|soundtrack|ost))", re.I)
+_TUTORIAL = re.compile(r"(.+?)\s+(?:\(tutorial\)|\[tutorial\])", re.I)
+
+
+def description_base(field, value):
+    text = (value or '').strip()
+    if len(text) > 512:
+        return text
+    hit = (_SOUNDTRACK if field == 'album' else _TUTORIAL).fullmatch(text)
+    return hit[1].strip() if hit and len(discovery_text(hit[1])) >= 4 else text
+
+
+def description_difference(field, left, right):
+    if field not in ('title', 'album') or not left or not right:
+        return False
+    a, b = description_base(field, left), description_base(field, right)
+    return (a.casefold() == b.casefold() and left.strip().casefold() != right.strip().casefold()
+            and versions(left) == versions(right) and title_relation(left, right) != 'version difference')
 
 
 def version_conflict(tags,title):

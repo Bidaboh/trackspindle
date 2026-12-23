@@ -13,7 +13,7 @@ class Guide(NamedTuple):
     target: str = 'history'
 
 
-PROTECTED = {'better_version_exists', 'existing_playback_version', 'adopted_version_protected'}
+PROTECTED = {'better_version_exists', 'equal_lossy_quality', 'existing_playback_version', 'adopted_version_protected'}
 ACCESS = 'Check the source and destination permissions with the installation administrator before retrying.'
 UNKNOWN = 'The recorded state does not establish which file changes finished.'
 HISTORY = 'Inspect attempts and file operations before deciding whether to retry.'

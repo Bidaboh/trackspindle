@@ -8,6 +8,17 @@
   {% include 'native/worker_progress.html' with job=job only %}
   <div class="job-detail-checkpoint"><span class="detail-help">Last saved checkpoint, not a time estimate.</span>{% if job.finished_at %}<time class="detail-help" datetime="{{ job.finished_at|date:'c' }}">Finished {{ job.finished_at }}</time>{% endif %}</div>
   {% if job.state == 'queued' %}<p class="detail-help mb-0">Available at {{ job.available_at }}</p>{% endif %}
+  {% if job.state == 'blocked' and job.result.retention_reasons %}
+    <h3 class="h6 mt-3">Why retention stopped</h3>
+    {% for role,reason in job.result.retention_reasons.items %}<p>{{ role|capfirst }} · {{ reason }}</p>{% endfor %}
+    {% for role,pair in job.result.quality_comparisons.items %}
+    <details><summary>{{ role|capfirst }} · Compare recorded audio properties</summary>
+      <div class="table-responsive"><table class="table table-sm">
+        <thead><tr><th>Source</th><th>Codec</th><th>Channels</th><th>Hz</th><th>Bitrate (bps)</th><th>Duration (ms)</th><th>Effective bits</th></tr></thead>
+        <tbody>{% for side,a in pair.items %}<tr><th scope="row">{{ side|capfirst }}</th><td>{{ a.codec|default:"—" }}</td><td>{{ a.channels|default:"—" }}</td><td>{{ a.sample_rate|default:"—" }}</td><td>{{ a.bitrate|default:"—" }}{% if a.estimated %} (estimated){% endif %}</td><td>{{ a.duration_ms|default:"—" }}</td><td>{{ a.effective_bit_depth|default:"—" }}</td></tr>{% endfor %}</tbody>
+      </table></div>
+    </details>{% endfor %}
+  {% endif %}
   {% include 'native/wait_reason.html' with job=job only %}
   {% include 'native/worker_task.html' with job=job dashboard_detail=True only %}
 </section>

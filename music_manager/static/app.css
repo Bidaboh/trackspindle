@@ -1174,3 +1174,13 @@ main:has(.edition-workspace) {max-width:none}
   background: var(--bs-secondary-bg);
   text-decoration: none;
 }
+
+/* Reviews use the same workspace width as Queue. Keep local navigation
+   independent of the application sidebar, including on small screens. */
+.shell > main:has(.detail-page.ri, #review-desk), .detail-page.ri, #review-desk {max-width:none}
+#review-desk nav[aria-label="Review navigation"],.ri nav[aria-label="Review layout"] {
+  flex:0 1 auto;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;
+  padding:0;background:transparent;border:0
+}
+#review-desk nav[aria-label="Review navigation"] .dashboard-button {white-space:nowrap}
+.ri-filters label:has(select[name="topic"]) {flex-basis:15rem}

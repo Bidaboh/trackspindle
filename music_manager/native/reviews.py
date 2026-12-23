@@ -116,6 +116,10 @@ def inbox_listing(params):
     filters = dict(state=state, kind=kind, q=query, size=page_size(params),
                    order='oldest' if oldest else 'newest')
     qs = Review.objects.filter(state=state)
+    topic = params.get('topic','')
+    if topic in review_comparison.TOPICS and state=='pending':
+        filters['topic'] = topic
+        qs = qs.alias(review_topic=review_comparison.topic_expression()).filter(review_topic=topic)
     if kind == 'adopt':
         qs = qs.filter(job__kind='adopt')
     elif kind == 'quality':
@@ -185,6 +189,20 @@ def index(request):
     filters, qs, order = inbox_listing(request.GET)
     state, query = filters['state'], filters['q']
     grouped = request.GET.get('group') == 'folder'
+    # Only calculate the full breakdown on request. Never load the jobs'
+    # analysis blobs or all candidates into the web process.
+    ctx_topics = []
+    if state=='pending' and request.GET.get('breakdown')=='1':
+        base = inbox_listing(dict(filters,topic=''))[1]
+        totals = base.annotate(topic_key=review_comparison.topic_expression()).order_by().values(
+            'topic_key').annotate(total=Count('pk'))
+        for item in totals:
+            key = item['topic_key']
+            ctx_topics.append((review_comparison.TOPICS[key],item['total'],
+                '?'+urlencode(dict(filters,topic=key,group='folder' if grouped else ''))))
+        ctx_topics.sort(key=lambda item:(-item[1],item[0]))
+    if state=='pending':
+        qs = qs.annotate(topic_key=review_comparison.topic_expression())
     qs = qs.select_related('job__location', 'held_location').only(
         'state', 'created_at', 'reason', 'held_location__present', 'job__state', 'job__kind',
         'job__step', 'job__generation', 'job__signature', 'job__location__root',
@@ -221,6 +239,7 @@ def index(request):
         row.filename = filename or 'Path unavailable'
         row.folder = folder or ('Top level' if path else 'Location unavailable')
         row.signal=signals.get(row.pk)
+        row.topic_label = review_comparison.TOPICS.get(getattr(row,'topic_key',''),'')
         row.candidate_count = counts.get(row.pk, 0)
         row.category = ('Existing library' if job.kind == 'adopt' else
                         'Quality review' if job.step == 'quality_review' else
@@ -247,7 +266,9 @@ def index(request):
     if request.user.is_staff and not control.review_sweeping:
         from .reconsider import inbox_previews
         ctx['previews'] = inbox_previews(filters, [row.pk for row in page if row.eligible])
-    ctx.update(filters, states=STATES.items(), kinds=KINDS.items(), query=query,
+    ctx.update(filters, topics=review_comparison.TOPICS.items(), breakdown=ctx_topics,
+               breakdown_url=flat_url.split('&cursor=')[0]+'&breakdown=1'+('&group=folder' if grouped else ''),
+               states=STATES.items(), kinds=KINDS.items(), query=query,
                state_label=STATES[state], grouped=grouped, groups=groups.values(), inbox=token,
                flat_url=flat_url, folder_url=folder_url, eligible=eligible, limit=BULK_LIMIT,
                bulk=bulk, sweeping=control.review_sweeping, section='reviews',
@@ -407,8 +428,8 @@ def detail(request,pk):
     acoustic=acoustid.evidence(analysis.get('acoustid'))
     for candidate in rows + picks:
         review_comparison.explain(candidate,analysis,acoustic['scores'])
-        candidate.differences = sum(field[-1] == 'Different' for field in candidate.comparison)
-        candidate.gaps = sum(field[-1] == 'Missing evidence' for field in candidate.comparison)
+        candidate.differences = len(candidate.conflicts)
+        candidate.gaps = len(candidate.missing_checks) + sum(field[-1] == 'Missing evidence' for field in candidate.comparison)
         ids=mapped.get(candidate.evidence.get('release_id'),set())
         if len(ids)==1 and next(iter(ids)) in existing:
             candidate.catalog_edition_id=next(iter(ids))
@@ -520,6 +541,8 @@ def decide(request,pk):
                         raise ValueError('Disc and track numbers must be positive integers')
                     limits[name]=int(value)
             query={'album':request.POST.get('album','').strip(),'artist':request.POST.get('album_artist','').strip(),'date':request.POST.get('date','').strip(),'recording_title':request.POST.get('recording_title','').strip(),'recording_artist':request.POST.get('recording_artist','').strip()}
+            if action == 'search' and request.POST.get('recording_id'):
+                query['recording_id'] = identity.valid_id(request.POST['recording_id'].strip())
             selected_track = None
             if action=='local_search':
                 track_id=request.POST.get('local_track','').strip()
@@ -697,7 +720,7 @@ def retry_or_dismiss(actor, review, job, action, reason='', batch=None, *, recon
             job.result['prior_disc']={'sha256':prior['sha256'],'disc':prior['disc_evidence']}
         job.result = {k:v for k,v in job.result.items() if k not in ('analysis','manual_playback_only','automatic_playback_only','identification_policy')}
         if (reconsider and prior.get('version')==2 and
-                (prior.get('album_context') or {}).get('engine') in (36,42)):
+                (prior.get('album_context') or {}).get('engine') in (36,42,43)):
             job.result['analysis']={key:value for key,value in prior.items()
                 if key not in ('album_context','acoustid')}
         for key in ('album_wait','provider_retries'):

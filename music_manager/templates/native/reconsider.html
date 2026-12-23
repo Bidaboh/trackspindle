@@ -11,7 +11,7 @@
 <section class="detail-panel">
 <h2>{{ plan.scope.kind|capfirst }} · {{ plan.state|capfirst }}</h2>
 <p>{{ page.paginator.count }} examined · {{ plan.total }} initially in scope · {{ plan.policy.IDENTIFY_PROFILE }} profile</p>
-{% if plan.scope.filters %}<p>{{ plan.scope.filters.kind|default:"All types" }} · {{ plan.scope.filters.q|default:"All paths" }}</p>{% endif %}
+{% if plan.scope.filters %}<p>{{ plan.scope.filters.kind|default:"All types" }} · {{ plan.scope.filters.q|default:"All paths" }}{% if plan.scope.filters.topic %} · Review focus {{ plan.scope.filters.topic }}{% endif %}</p>{% endif %}
 <dl class="rd-facts">{% for key,n in plan.counts.items %}<dt>{{ key|capfirst }}</dt><dd>{{ n }}</dd>{% endfor %}</dl>
 {% if plan.state == 'stale' %}<p>Settings or access changed. Create a new preview.</p>{% endif %}
 {% if plan.state == 'ready' or plan.state == 'previewing' or plan.state == 'queuing' %}

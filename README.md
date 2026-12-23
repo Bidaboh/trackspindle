@@ -4,7 +4,7 @@
 
 **Your music library, thoughtfully organized.** Self-hosted audio discovery, identity matching, quality assessment, review, library adoption and album preparation. Built for local music collections, not music downloads or streaming.
 
-[Installation](docs/INSTALL.md) · [How files are identified](docs/FILE_IDENTIFICATION.md) · [Alpha.2 changes](docs/ALPHA-2.md) · [Upgrade guide](docs/UPGRADING.md) · [First public prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) · [Report an issue](https://github.com/Bidaboh/trackspindle/issues)
+[Installation](docs/INSTALL.md) · [How files are identified](docs/FILE_IDENTIFICATION.md) · [Alpha.3 changes](docs/ALPHA-3.md) · [Alpha.2 changes](docs/ALPHA-2.md) · [Upgrade guide](docs/UPGRADING.md) · [First public prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) · [Report an issue](https://github.com/Bidaboh/trackspindle/issues)
 
 ## What it does
 
@@ -98,6 +98,6 @@ For ordinary support and bug reports, use the
 [issue tracker](https://github.com/Bidaboh/trackspindle/issues).
 Do not include private library data. Follow [security guidance](SECURITY.md) for vulnerabilities rather than using public issues.
 
-The first public prerelease is **0.1.0-alpha.1**, available for Linux amd64 on GHCR. The release includes corresponding source and notices, plus a manifest. Pin the reviewed image to `ghcr.io/bidaboh/trackspindle@sha256:ecb7e5ef350a7f3e79176da4143713558b277abf7a5cfa08d0c25eac4c6625fa`. Source changes after that tag are not part of the published image. The project is alpha software, not a stable release. See [versioning](docs/VERSIONING.md) and
+For Linux amd64, use the image digest from the matching prerelease manifest. The [alpha.2 prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.2) uses `ghcr.io/bidaboh/trackspindle@sha256:91da5236505f29ccea8b4b8fead8cf559347ec4b0261cf04c9e852b66fb30f12`. Later source changes require a newer image. The project is alpha software, not a stable release. See [versioning](docs/VERSIONING.md) and
 [image release preparation](docs/RELEASING.md) for the release numbering, build and distribution policy.
 

@@ -211,7 +211,7 @@ def process(job,config):
     if job.kind=='publish':
         from . import publication
         return publication.process(job,config)
-    if job.step in ('retaining','retention_disabled','existing_version_conflict','quality_conflict','competing_versions','destination_conflict','better_version_exists','existing_playback_version','partial_retention','metadata_required','adopted_version_protected','pending_track_operation') and job.result.get('track_id') and job.result.get('source'):
+    if job.step in ('retaining','retention_disabled','existing_version_conflict','quality_conflict','equal_lossy_quality','competing_versions','destination_conflict','better_version_exists','existing_playback_version','partial_retention','metadata_required','adopted_version_protected','pending_track_operation') and job.result.get('track_id') and job.result.get('source'):
         track=Track.objects.select_related('edition__album_artist').get(pk=job.result['track_id'])
         asset=AudioAsset.objects.get(pk=job.result['asset_id'])
         if job.kind=='adopt':raise ValueError('Adoption cannot resume a media retention step')
@@ -370,7 +370,7 @@ def identify_source(job, config, path, data):
         summary['acoustic_status']=(data.get('acoustid',{}).get('status','unavailable')
                                     if policy['IDENTIFY_ACOUSTID'] else 'disabled')
         summary['diagnostics']=identification_stats.diagnose(data,options,reason,summary)
-        summary['engine']=42
+        summary['engine']=43
         identity.edition_evidence.describe(options,data,summary)
         summary['matching_assets']=[hit['asset_id'] for hit in acoustic_matches[:64]]
         summary['recording_support']=max((v.get('distinct_audio',0) for v in exact),default=0)
@@ -556,14 +556,16 @@ def retain_track(job,config,asset,track,source):
                 row.save(update_fields=['result'])
                 Event.objects.create(job=row,kind='release_year',message='Previous missing release year no longer blocks naming')
             job.result=row.result
-    retained=[];outcomes={};reasons={}
+    retained=[];outcomes={};reasons={};comparisons={}
     with retention.resource_lock('native-edition:'+str(track.edition_id)), retention.resource_lock('native-track:'+str(track.pk)):
         if FileOperation.objects.filter(details__track=str(track.pk),state__in=['pending','conflict']).exclude(job=job).exists():
             return finish(job,'blocked','pending_track_operation')
         from django.db.models import Q
         permanent=Location.objects.filter(track=track,present=True).filter(Q(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'])|Q(role='jellyfin',root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']))
         if (native_lossy or playback_only) and permanent.filter(asset__quality__lossless__album_eligible=True).exists():
-            return finish(job,'blocked','better_version_exists')
+            return finish(job,'blocked','better_version_exists',{
+                'retention_reasons':{'jellyfin':'An eligible lossless copy already exists for this placement.'},
+                'quality_comparisons':{}})
         # Stage from the same original bytes independently for each role.
         # Existing legacy single-copy intents are resumed, never rewritten.
         from . import artwork, metadata_policy
@@ -582,20 +584,20 @@ def retain_track(job,config,asset,track,source):
                     or (lossless_eligible and not playback_only and not upgrades.eligible_lossless(output))):
                 outcomes[role]='metadata_policy_blocked'
                 return finish(job,'blocked','partial_retention' if retained else 'metadata_required',
-                    {'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'cleanup_eligible':bool(retained)})
+                    {'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'quality_comparisons':comparisons,'cleanup_eligible':bool(retained)})
             if playback_only:
                 existing=Location.objects.filter(track=track,role=role,root=str(retention.role_root(config,role)),present=True).select_related('asset')
                 if any(not row.asset_id or not metadata.equivalent(row.asset,output,track.pk) for row in existing):
                     return finish(job,'blocked','existing_playback_version')
-            loc,outcome=upgrades.retain_best(job,role_source,role,relatives[role],output,config,track,reasons)
+            loc,outcome=upgrades.retain_best(job,role_source,role,relatives[role],output,config,track,reasons,comparisons)
             outcomes[role]=outcome
             if not loc:
                 if role=='jellyfin' and retained:
                     if outcome=='better_version_exists':
                         break
                     metadata.release_stage(job,config)
-                    return finish(job,'blocked','partial_retention',{'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'cleanup_eligible':True})
-                return finish(job,'blocked',outcome,{'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'cleanup_eligible':bool(retained)})
+                    return finish(job,'blocked','partial_retention',{'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'quality_comparisons':comparisons,'cleanup_eligible':True})
+                return finish(job,'blocked',outcome,{'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'quality_comparisons':comparisons,'cleanup_eligible':bool(retained)})
             retained.append(str(loc.pk))
             if outcome in ('retained','upgraded'):
                 Edition.objects.filter(pk=track.edition_id).update(publication_dirty=True)
@@ -608,7 +610,7 @@ def retain_track(job,config,asset,track,source):
             row=queue.owned(job)
             Review.objects.filter(job=row,state__in=['approved','retrying']).update(state='resolved')
             row.step='retained';row.progress=100
-            row.result={**row.result,'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'cleanup_eligible':bool(retained),
+            row.result={**row.result,'retained':retained,'retention_outcomes':outcomes,'retention_reasons':reasons,'quality_comparisons':comparisons,'cleanup_eligible':bool(retained),
                         'artwork':folder_result}
             queue.finish_locked(row,'succeeded')
         # An independently prepared exact-PCM duplicate may have different

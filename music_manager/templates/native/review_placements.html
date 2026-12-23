@@ -27,8 +27,10 @@
   <p>{% if group.supported_recording.position %}The supported placements agree on disc and track.{% else %}Check the disc and track position.{% endif %} Verify the edition before approving.</p>
 {% elif not search_added %}<p>{{ group.focus }}</p>{% endif %}
 {% if search_added %}<p>Manual search added candidates after automatic processing. Compare them below. The original decision is unchanged.</p>{% endif %}
-{% if group.engine == 42 %}
+{% if group.engine == 42 or group.engine == 43 %}
 <details><summary>Why automatic identification stopped</summary>
+  {% if group.diagnostics.missing %}<p>Missing tags · {{ group.diagnostics.missing|join:", " }}</p>{% endif %}
+  {% if group.diagnostics.differences %}<p>Across the original candidates{% for label,count in group.diagnostics.differences.items %} · {{ label }} ({{ count }}){% endfor %}</p>{% endif %}
   <p>{{ group.profile|capfirst }} · {{ group.automatic_candidates }} initial candidate{{ group.automatic_candidates|pluralize }} · {{ group.decision }}</p>
   {% if group.type_alias %}<p>A release type confirmed a Single or EP suffix. The original album tag is preserved.</p>{% endif %}
   {% if group.album_difference %}<p>The supported recording appears under a different album title.</p>{% endif %}

@@ -170,6 +170,16 @@ Suppose *Gone Guru* by Lifeseeker has an approved placement and verified genuine
 
 A **quality review** is another separate outcome. For example, an approved placement with a suspicious FLACCheck verdict still cannot count toward lossless completion. Changing identification profiles will not change that verdict. Likewise, the identity preview actions in Reviews can find zero cases even when the inbox contains many quality reviews.
 
+## Review focus and small differences
+
+Use **Review focus** in Pending to narrow the list or count reasons for the current path and type. Each case appears once, based on its reason and strongest recorded suggestion. Search can change that suggestion. Open the case to see every warning before deciding. A filtered reconsideration preview does not queue anything until confirmed.
+
+A trailing “(Tutorial)” or a recognized soundtrack subtitle can be descriptive. Balanced and Permissive can accept one such difference only with matching MusicBrainz release, recording and release-track IDs, an ISRC match, one qualifying acoustic recording, consistent tags and timing within both the configured limit and one second. Tracklist assignment and final checks must also pass. Original tags remain available. Strict, Custom and Review everything keep their prior rules.
+
+A different arrangement, conflicting release identifiers or shifted track numbers still need attention. A run of three or more independently supported neighboring tracks can explain a numbering shift without approving it. Use **Find editions of this recording** to compare additional MusicBrainz suggestions. The search does not change the accepted identity.
+
+Equal measured lossy properties alone cannot establish identical audio. The existing file stays protected and the incoming source remains available. Processing details show the recorded comparison for new conflicts.
+
 ## Choose a profile
 
 Start with **Settings → Music identification**. Check the settings recorded for the attempt in Processing Details, especially if you have changed them since importing the file.

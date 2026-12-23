@@ -5,6 +5,18 @@
   </div>
   <p>{{ candidate.visible_text.albumartist|default:"Unknown album artist" }} · {{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
   {% include 'native/candidate_evidence.html' with candidate=candidate only %}
+  {% if candidate.version_warning %}<p class="text-warning-emphasis"><strong>Check the version.</strong> A fingerprint can match across arrangements. Compare the audio and version names before choosing.{% if candidate.evidence.version_penalty %} This conflict lowered the review score by {{ candidate.evidence.version_penalty }} points.{% endif %}</p>
+  {% elif candidate.description_field %}<p>Possible {{ candidate.description_field }} subtitle difference. A subtitle alone cannot confirm the recording, edition or position.</p>{% endif %}
+  {% if candidate.position_warning %}<p>Check disc and track order against the full tracklist. A recording ID alone cannot settle numbering.</p>{% endif %}
+  {% with run=candidate.evidence.numbering_run %}{% if run %}<p>Disc {{ run.disc }} · {{ run.count }} consecutive files numbered {{ run.first }}–{{ run.last }} align with positions {{ run.start }}–{{ run.end }}. Check the edition before accepting this shift.</p>{% endif %}{% endwith %}
+  {% if candidate.edition_warning %}<p>Check the edition against the source tags and release identifiers. Another edition may share this recording.</p>{% endif %}
+  {% if can_search and candidate.recording_search and not quality_case %}
+    <form method="post" action="{{ decision_url }}?inbox={{ inbox|urlencode }}" class="mb-2">{% csrf_token %}
+      <input type="hidden" name="recording_id" value="{{ candidate.recording_search }}">
+      <button class="dashboard-button dashboard-button-small" name="action" value="search">Find editions of this recording</button>
+      <small>Search MusicBrainz and add suggestions only.</small>
+    </form>
+  {% endif %}
   {% if candidate.evidence.filename_conflicts %}<p class="text-warning-emphasis">Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
   <div class="table-responsive">
     <table class="table rd-fields">
@@ -17,6 +29,8 @@
             <td class="{% if status == 'Different' %}text-warning-emphasis fw-bold{% elif status == 'Matches' %}text-success-emphasis{% else %}text-body-secondary{% endif %}">{{ status }}</td>
           </tr>
         {% endfor %}
+        {% for label in candidate.extra_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">Check the recorded evidence below</td><td class="text-warning-emphasis">Conflict</td></tr>{% endfor %}
+        {% for label in candidate.missing_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">No comparable evidence</td><td>Missing evidence</td></tr>{% endfor %}
         {% if not candidate.differences and not candidate.gaps %}<tr hidden data-complete><td colspan="4">All compared fields match. Check the edition and identifiers separately.</td></tr>{% endif %}
       </tbody>
     </table>

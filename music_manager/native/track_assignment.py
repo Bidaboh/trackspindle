@@ -79,6 +79,41 @@ def edge(row, release, slot, tolerance):
     return 3*int(edition) + 4*sound + 2*text + 3*int(placed) + int(timed)
 
 
+def numbering_run(rows, slots, assigned, weights, tolerance):
+    """Explain consecutive evidence around the focus without changing any positions."""
+    anchors = {}
+    for i,j in assigned.items():
+        row = rows[i]
+        disc, track = slots[j]
+        rec = track['recording']
+        source = row.get('tag_position') or ''
+        length = track.get('length') or rec.get('length')
+        if (not source.isdecimal() or len(source)>6 or not int(source)
+                or row.get('tag_disc') not in ('',None,str(disc))
+                or not length or not row.get('duration') or abs(row['duration']-length)>tolerance
+                or weights[i].count(max(weights[i]))!=1 or weights[i][j]!=max(weights[i])
+                or not (row.get('track')==track['id'] or row['recordings'].get(rec['id'],0)>=3)
+                or m.title_relation(row.get('tag_title'),track.get('title') or rec['title'])!='same'):
+            continue
+        key = (disc,int(source))
+        if key in anchors:
+            return {}
+        anchors[key] = (track['position'],i)
+    for (disc,number),(target,i) in anchors.items():
+        if i or number==target:
+            continue
+        offset = target-number
+        first = last = number
+        while anchors.get((disc,first-1),(None,))[0]==first-1+offset:
+            first -= 1
+        while anchors.get((disc,last+1),(None,))[0]==last+1+offset:
+            last += 1
+        if last-first>=2:
+            return dict(disc=disc, first=first, last=last, start=first+offset,
+                        end=last+offset, count=last-first+1)
+    return {}
+
+
 def assess(rows, release, policy, budget):
     slots = sorted(((medium['position'], t) for medium in release['media'] for t in medium['tracks']),
                    key=lambda slot:(slot[0],slot[1]['position']))
@@ -138,7 +173,8 @@ def assess(rows, release, policy, budget):
             and rows[0]['recordings'].get(t['recording']['id'],0)>=3 and margin>0
             and claims[(str(d),str(t['position']))]==1
             and not any(w[focus] for w in weights[1:]))
-    return dict(pattern=pattern,isolated=isolated,release=release['id'], total=total, positions=positions, matched=len(assigned),
+    run = numbering_run(rows, slots, assigned, weights, tolerance) if margin>0 and not collisions and not inversions else {}
+    return dict(numbering_run=run,pattern=pattern,isolated=isolated,release=release['id'], total=total, positions=positions, matched=len(assigned),
                 gaps=len(slots)-len(assigned), unmatched=n-len(assigned),
                 coverage=100*len(assigned)//len(slots), collisions=collisions,
                 tied_rows=ties, order_breaks=inversions, margin=margin,

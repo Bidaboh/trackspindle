@@ -62,7 +62,9 @@
     <p>At analysis time, {{ group.duplicates }} duplicate{{ group.duplicates|pluralize }} and {{ group.excluded }} incompatible or stale observation{{ group.excluded|pluralize }} were excluded. Coverage describes the proposed tracklist only.</p>
     {% if group.incomplete %}<p class="text-warning-emphasis">Incomplete evidence. A lookup failed or a comparison budget was reached.</p>{% endif %}
     {% for conflict in group.conflicts %}<p>{{ conflict }}</p>{% endfor %}
+    {% if group.description_field %}<p>The proposed {{ group.description_field }} differs by a recognized subtitle. The recording, release and track IDs, ISRC, acoustic evidence and tracklist support this comparison. Final placement checks still apply.</p>{% endif %}
     {% for edition in group.editions %}
+      {% with run=edition.numbering_run %}{% if run %}<p>Disc {{ run.disc }} · Source tracks {{ run.first }}–{{ run.last }} align with positions {{ run.start }}–{{ run.end }}. Review the numbering before deciding.</p>{% endif %}{% endwith %}
       <details><summary>{{ edition.release }} · {% if edition.incomplete %}incomplete{% else %}rank {{ edition.rank }} · {{ edition.coverage }}% coverage{% if edition.competing %} · tied editions{% endif %}{% endif %}</summary>
       {% if not edition.incomplete %}
       <p>{{ edition.gaps }} open positions · {{ edition.unmatched }} unassigned inputs · {{ edition.collisions }} collisions · {{ edition.order_breaks }} order changes · {{ edition.tied_rows }} inputs with equal top scores</p>

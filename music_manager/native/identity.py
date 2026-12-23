@@ -204,7 +204,16 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         release_ids=set()
         recording_title=manual_query.get('recording_title','')
         recording_artist=manual_query.get('recording_artist','')
-        if recording_title or recording_artist:
+        recording_id = manual_query.get('recording_id')
+        if recording_id:
+            manual_recordings = {valid_id(recording_id)}
+            releases = release_pages.complete(lambda offset,limit: providers.get(config,'release',
+                {'recording':valid_id(recording_id),'limit':limit,'offset':offset}),
+                item_key='releases',count_key='release-count',offset_key='release-offset',page_budget=budget)
+            release_ids.update(v['id'] for v in releases)
+            if len(release_ids)>96:
+                raise release_pages.DiscoveryError('Too many possible editions. Search by exact release UUID.')
+        elif recording_title or recording_artist:
             if not recording_title or not recording_artist:
                 raise ValueError('Enter both recording title and recording artist')
             query=' AND '.join(k+':'+m.lucene_quote(v) for k,v in [('recording',recording_title),('artist',recording_artist)])
@@ -231,9 +240,11 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         title=existing['title'] or hints.get('title_hint','')
         original_album=existing['album'] or hints.get('album_hint','')
         album, suffix = edition_evidence.split_type(original_album)
+        if not suffix and m.description_base('album', original_album) != original_album:
+            album, suffix = m.description_base('album', original_album), 'soundtrack'
         album_names = {m.discovery_text(original_album), m.discovery_text(album)}
         if suffix:
-            stages.append('Single or EP title variant')
+            stages.append('Soundtrack title variant' if suffix=='soundtrack' else 'Single or EP title variant')
         artist=existing['artist'] or hints.get('artist_hint','')
         albumartist=existing['albumartist'] or hints.get('albumartist_hint','')
         try:
@@ -479,6 +490,8 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         for option in options:
             report=index[option['release_id']]
             option['album_rank']=report.get('rank')
+            if option['joint_assignment'] and report.get('numbering_run'):
+                option['numbering_run'] = report['numbering_run']
             if option['joint_assignment']:
                 option['assignment_margin']=report['margin']
                 option['assignment_tied']=report['tied'] or report['competing']
@@ -497,6 +510,21 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         elif not explicit and strong_text and existing['date']==viable[0]['text']['date'] and viable[0]['recording_id'] in discovered_recordings:
             winner=viable[0]
             winner['route']='Complete metadata'
+    # Resolve one narrow textual discrepancy only after exhaustive ranking.
+    # Keep both raw tags and the original mismatch for audit and approval.
+    if (not viable and explicit and complete and background and rows and mode in ('standard','ids')
+            and not conflict and not summary.get('incomplete')):
+        supported = [(c, routes.descriptive_route(c,tags,summary,codes,config)) for c in options]
+        supported = [(c, field) for c,field in supported if field]
+        if len(supported)==1:
+            candidate,field = supported[0]
+            hint = hints.get(field+'_hint')
+            if field not in hints.get('conflicts',[]) and (not hint or m.compare_tag(field,hint,candidate['text'][field]) is True
+                    or m.description_difference(field,hint,candidate['text'][field])):
+                winner = candidate
+                winner.update(description_field=field, original_mismatches=list(candidate['mismatches']),
+                              mismatches=[], eligible=True, route='Corroborated '+field+' description')
+                summary['description_field']=field
     # Only the separately checked country exception can resolve tied viable editions.
     if (not winner and background and rows and complete and not summary['incomplete']
             and mode in ('standard','ids') and len(viable)<=1):
@@ -543,6 +571,12 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         for option in additional:
             option['review_only_tracklist'] = True
         options.extend(additional)
+    # Only adjust review ordering after the automatic decision.
+    if not winner:
+        for option in options:
+            if option.get('title_relation')=='version difference':
+                option['score'] -= 20
+                option['version_penalty']=20
     return sorted(options,key=lambda c:-c['score']),winner,reason
 
 def lock_key(value):

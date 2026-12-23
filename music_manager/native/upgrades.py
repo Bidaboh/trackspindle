@@ -50,6 +50,27 @@ def positive(value):
     return type(value) is int and value>0
 
 
+def matched_lossy_quality(new, old):
+    """Quality parity is not audio identity or permission to clean up."""
+    if not (lossy(new) and lossy(old)):
+        return False
+    a,b = new.technical,old.technical
+    q,r = new.quality['quality'],old.quality['quality']
+    return bool(a.get('codec') and a['codec']==b.get('codec')
+                and q.get('estimated') is False and r.get('estimated') is False
+                and q['rank']==r['rank']
+                and all(positive(a.get(k)) and a[k]==b.get(k)
+                        for k in ('sample_rate','channels','bitrate','duration_ms')))
+
+
+def quality_summary(asset):
+    technical = asset.technical
+    quality = asset.quality.get('quality') or {}
+    return dict(codec=str(technical.get('codec') or '')[:32],
+                estimated=quality.get('estimated'), rank=quality.get('rank'),
+                **{k:technical.get(k) for k in ('sample_rate','channels','bitrate','duration_ms','effective_bit_depth')})
+
+
 def comparison(new,old):
     """Compare the candidate to the retained asset on an accepted placement."""
     if new.pk==old.pk:return False,'Identical file bytes'
@@ -210,7 +231,7 @@ def execute(job,op,config,source_override=None):
         # Never unlink an unknown file or a raw source.
         return loc
 
-def retain_best(job,source,role,relative,asset,config,track,reasons):
+def retain_best(job,source,role,relative,asset,config,track,reasons,comparisons=None):
     pending=FileOperation.objects.filter(job=job,state='pending',details__kind='track_upgrade',details__role=role).first()
     if pending:
         if pending.expected_sha256!=asset.sha256 or pending.details.get('track')!=str(track.pk):
@@ -243,6 +264,7 @@ def retain_best(job,source,role,relative,asset,config,track,reasons):
         # A previously ineligible separate tag revision cannot satisfy newly
         # eligible retention merely through lineage. Keep its bytes protected.
         if eligible_lossless(asset) and not eligible_lossless(old.asset):
+            reasons[role]='The related copy lacks validated lossless eligibility. A shared source alone cannot establish quality.'
             return None,'quality_conflict'
         return old,'already_retained'
     # This already-identified placement has one current, byte-verified role
@@ -253,6 +275,8 @@ def retain_best(job,source,role,relative,asset,config,track,reasons):
         if FileOperation.objects.filter(job=job,state='conflict',details__role=role).exists():
             return None,'destination_conflict'
         return old,'already_retained_exact_pcm'
+    if comparisons is not None:
+        comparisons[role] = {'incoming':quality_summary(asset), 'existing':quality_summary(old.asset)}
     upgrade,reasons[role]=comparison(asset,old.asset)
     if upgrade:
         if not old.managed:
@@ -273,4 +297,9 @@ def retain_best(job,source,role,relative,asset,config,track,reasons):
     if keep:
         reasons[role]='Retained source kept. '+reason
         return None,'better_version_exists'
+    if matched_lossy_quality(asset,old.asset):
+        reasons[role]='Same confirmed lossy quality and duration. File identity is unproven. Both sources were kept.'
+        return None,'equal_lossy_quality'
+    if reason != reasons[role]:
+        reasons[role] += '. Reverse comparison: '+reason
     return None,'quality_conflict'

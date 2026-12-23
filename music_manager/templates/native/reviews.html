@@ -36,10 +36,16 @@
     <label>File path<input class="form-control" name="q" type="search" value="{{ query }}" placeholder="Search file or folder"></label>
     <label>State<select class="form-select" name="state">{% for key,label in states %}<option value="{{ key }}"{% if key == state %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
     <label>Review type<select class="form-select" name="kind">{% for key,label in kinds %}<option value="{{ key }}"{% if key == kind %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    {% if state == 'pending' %}<label>Review focus<select class="form-select" name="topic"><option value="">All reasons</option>{% for key,label in topics %}<option value="{{ key }}"{% if key == topic %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
     <label>Sort by<select class="form-select" name="order"><option value="newest">Newest first</option><option value="oldest"{% if order == 'oldest' %} selected{% endif %}>Oldest first</option></select></label>
     <label>Rows per page<select class="form-select" name="size">{% for n in sizes %}<option{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
     <div class="ri-actions"><button class="dashboard-button dashboard-button-primary">Apply filters</button><a class="dashboard-button" href="{% url 'reviews' %}">Reset to pending</a></div>
   </form>
+  {% if state == 'pending' %}
+    <p class="detail-help">Review focus highlights one issue per case using the review reason and top suggestion. Other conflicts may apply.
+    <a href="{{ breakdown_url }}">Count reasons for this path and type</a></p>
+    {% if breakdown %}<div class="ri-actions mb-3">{% for label,total,url in breakdown %}<a class="dashboard-button dashboard-button-small" href="{{ url }}">{{ label }} ({{ total }})</a>{% endfor %}</div>{% endif %}
+  {% endif %}
   <section class="detail-panel">
     <div class="section-head flex-wrap">
       <h2 class="m-0">{{ state_label }} · {{ page|length }} on this page</h2>
@@ -80,7 +86,7 @@
             <tr data-at-row>
               {% if eligible %}<td class="ri-choice">{% if row.eligible %}<label class="rm-check"><input type="checkbox" class="review-choice" name="review" value="{{ row.pk }}"{% if row.pk in previews.selectable %} data-identity{% endif %} aria-label="Select {{ row.filename }}"></label>{% else %}<span class="at-reason" title="Open the case to inspect its current source and status">View only</span>{% endif %}</td>{% endif %}
               <th scope="row" class="ri-file">{{ row.filename }}<small>{% if not grouped %}{{ row.folder }} · {% endif %}{{ row.source }}</small></th>
-              <td class="ri-reason">{{ row.reason|default:"Review required"|truncatechars:110 }}<small>{{ row.category }} · {{ state_label }}{% if row.signal and state == 'pending' %} · {{ row.signal.stage }}{% if row.signal.status and row.signal.status != 'Watching' %} · <strong>{{ row.signal.status }}</strong>{% endif %}{% endif %}</small></td>
+              <td class="ri-reason">{% if row.topic_label and row.topic_label != "Other evidence" %}{{ row.topic_label }}{% else %}{{ row.reason|default:"Review required"|truncatechars:110 }}{% endif %}<small>{{ row.category }} · {{ state_label }}{% if row.signal and state == 'pending' %} · {{ row.signal.stage }}{% if row.signal.status and row.signal.status != 'Watching' %} · <strong>{{ row.signal.status }}</strong>{% endif %}{% endif %}</small></td>
               <td class="ri-age"><time datetime="{{ row.created_at|date:'c' }}" title="{{ row.created_at|date:'M j, Y H:i:s T' }}">{{ row.created_at|timesince }} ago</time></td>
               <td class="ri-buttons">
                 <div class="ri-actions">
@@ -110,7 +116,7 @@
     </form>
     {% elif page.number > 1 %}
       <p>This page changed while you were reviewing files. <a class="dashboard-button dashboard-button-small" href="{{ page.first_url }}">First page</a></p>
-    {% elif query or kind %}
+    {% elif query or kind or topic %}
       <p>No reviews match these filters. <a class="dashboard-button dashboard-button-small" href="?state={{ state }}&amp;size={{ size }}{% if grouped %}&amp;group=folder{% endif %}">Clear search and type</a></p>
     {% elif state == 'pending' %}<p>No pending reviews. New cases will appear here when processing needs your input.</p>
     {% else %}<p>No cases in this state yet.</p>{% endif %}

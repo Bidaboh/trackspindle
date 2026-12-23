@@ -63,9 +63,9 @@ Fresh installations of this source wait for a confirmed first start even if
 an older environment sets PROCESSING_AUTO_START=true. Existing installations
 keep their saved pause state. Keep false for the published alpha.1 image.
 
-### Alpha.2 configuration
+### Alpha.2 and alpha.3 configuration
 
-For existing installations, follow the [upgrade plan](UPGRADING.md). See [changes](ALPHA-2.md) and [identification examples](FILE_IDENTIFICATION.md). Alpha.2 is not yet published. The image digest below belongs only to alpha.1.
+For existing installations, follow the [upgrade plan](UPGRADING.md). See [alpha.3 changes](ALPHA-3.md) and [identification examples](FILE_IDENTIFICATION.md). Choose the image digest from the matching release manifest. The historical alpha.1 example below applies only to that version.
 
 | Choice | Initial setting |
 | --- | --- |
@@ -92,9 +92,9 @@ docker compose -p trackspindle-demo up -d --wait --wait-timeout 600 app
 docker compose -p trackspindle-demo logs --tail=100 app
 ```
 
-### Installing an alpha.2 image
+### Installing an alpha.2 or alpha.3 image
 
-For a new installation from an approved alpha.2 image, use compose.image.yaml with a private writable APP_CONFIG_HOST_PATH and nonzero PUID and PGID. Set MUSIC_MANAGER_IMAGE to the approved digest when published. For an isolated private preview that you already loaded locally, specify its exact local tag and use the command below without pulling an application image. Do not use the alpha.1 digest or its CLI provisioning instructions for alpha.2.
+For a new installation from an approved alpha.2 or alpha.3 image, use compose.image.yaml with a private writable APP_CONFIG_HOST_PATH and nonzero PUID and PGID. Set MUSIC_MANAGER_IMAGE to the approved digest when published. For an isolated private preview that you already loaded locally, specify its exact local tag and use the command below without pulling an application image. Do not use the alpha.1 digest or its CLI provisioning instructions for later versions.
 
 ```sh
 docker compose -f compose.image.yaml -p trackspindle-demo up -d --pull never --wait --wait-timeout 600 app
