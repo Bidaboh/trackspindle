@@ -3,6 +3,8 @@
   if (!desk) return;
   const all = selector => [...desk.querySelectorAll(selector)];
   const panes = all('[data-pane]');
+  const hits = all('[data-acoustic-row]');
+  const summaries = all('[data-summary-for]');
   const inspector = desk.querySelector('[data-inspector]');
   const options = all('[data-inspect]').map(button => ({
     button, row: button.closest('.rd-option'),
@@ -56,6 +58,23 @@
       active.row.append(active.panel);
     }
     active = item;
+    for (const summary of summaries) {
+      summary.hidden = summary.dataset.summaryFor !== item.panel.id;
+      if (!summary.hidden) {
+        for (const hit of hits) {
+          const viewing = hit.dataset.acousticRow === summary.dataset.recording;
+          hit.classList.toggle('rd-hit-selected', viewing);
+          hit.querySelector('[data-current-hit]').hidden = !viewing;
+        }
+        const selectedHit = hits.find(hit => hit.dataset.acousticRow === summary.dataset.recording);
+        if (hits.length) {
+          const body = hits[0].parentNode;
+          for (const hit of hits) {
+            if (hit !== selectedHit) body.append(hit);
+          }
+        }
+      }
+    }
     placePanel();
     for (const option of options) {
       const selected = option === active;
@@ -81,7 +100,8 @@
   for (const scope of ['file', 'pair']) {
     const key = 'trackspindle.review.fields.' + scope;
     const tables = all('[data-fields="' + scope + '"]').map(button => {
-      const table = button.closest('.rd-comparison, .rd-pair').querySelector('table');
+      const table = button.closest('.rd-comparison, .rd-pair').querySelector(
+        scope === 'file' ? 'table.rd-fields' : 'table');
       return {
         button, matches: table.querySelectorAll('tbody [data-match]'),
         complete: table.querySelector('[data-complete]'),

@@ -8,6 +8,7 @@
     <div><h1 class="page-heading m-0">Reviews</h1><p class="detail-help page-purpose">Compare candidates and resolve tracks that need a decision.</p></div>
     <a href="{% url 'reviews' %}" class="dashboard-button dashboard-button-small" title="All pending cases">Pending<span data-nav-count="reviews"></span></a>
   </div>
+  <p class="detail-help" hidden data-review-update>Review results may have changed. Your current selection is preserved. <a href="{{ request.get_full_path }}">Reload results and clear selection</a></p>
   {% if notice.action == 'retry' %}
     {% include 'native/status_notice.html' with level="info" title="Analysis queued" body="Files submitted for analysis · "|add:notice.count detail="Processing and quality checks still apply." href="?state=retrying" link="View retrying reviews" dismiss=True only %}
   {% elif notice.action == 'dismiss' %}
@@ -20,13 +21,14 @@
     <a class="dashboard-button dashboard-button-small" href="{% url 'reconsider' %}">Reconsider Identification</a>
     {% if previews.filtered %}<button class="dashboard-button dashboard-button-small" name="scope" value="filtered">Preview filtered identities</button>{% endif %}
     {% if previews.changed %}<button class="dashboard-button dashboard-button-small" name="scope" value="changed">Preview identities with new evidence</button>{% endif %}
+    {% if previews.all %}<button class="dashboard-button dashboard-button-small" name="scope" value="discovery">Preview new artist searches</button>{% endif %}
     {% if previews.all %}<button class="dashboard-button dashboard-button-small" name="scope" value="all">Preview all pending identities</button>{% endif %}
   </form>
   <p class="detail-help mb-3">
     {% if not previews.all %}No identity reviews are pending. For a quality review, choose Open review to inspect the audio checks.
     {% else %}
       {% if state == 'pending' and not previews.filtered %}No pending identity reviews match these filters. {% endif %}
-      Identity previews exclude quality reviews. The all-pending and new-evidence previews ignore inbox filters.
+      Identity previews exclude quality reviews. The all-pending, new-evidence and artist search previews ignore inbox filters. Artist searches target earlier raw reviews with no candidates or limited search results. You can inspect the selection before queuing anything.
       {% if not previews.changed %}No pending identities have new evidence.{% endif %}
     {% endif %}
   </p>
@@ -65,6 +67,7 @@
           <div class="ri-actions" data-actions>
             <button hidden type="button" class="dashboard-button dashboard-button-small" data-clear>Clear selection</button>
             {% if previews.selectable %}<span data-selected-preview><button class="dashboard-button dashboard-button-small" type="submit" formaction="{% url 'reconsider' %}?inbox={{ inbox|urlencode }}" name="scope" value="selected">Reconsider selected identities…</button></span>{% endif %}
+            <button class="dashboard-button dashboard-button-small" type="submit" name="scope" value="selected" formaction="{% url 'identification-export' %}">Export selected diagnostics (redacted)</button>
             <button class="dashboard-button dashboard-button-small" type="submit" name="action" value="retry">Retry selected…</button>
             <button class="dashboard-button dashboard-button-small" type="submit" name="action" value="dismiss">Dismiss selected…</button>
           </div>
@@ -99,7 +102,12 @@
               <div class="ri-info">
                 <div><strong>Original path</strong><p>{{ row.job.location.role|capfirst }} · {{ row.job.location.relative_path|default:"Unavailable" }}</p></div>
                 <div><strong>Full reason</strong><p>{{ row.reason|default:"Review required" }}</p></div>
-                <div><strong>Recorded candidates</strong><p>{{ row.candidate_count }} · Opened {{ row.created_at|date:'M j, Y H:i:s T' }}</p></div>
+                <div><strong>Candidate evidence</strong>
+                  {% with counts=row.candidate_counts %}
+                    <p>{{ counts.records }} saved record{{ counts.records|pluralize }} · {{ counts.placements }} distinct placement{{ counts.placements|pluralize }}{% if counts.incomplete %} · {{ counts.incomplete }} incomplete record{{ counts.incomplete|pluralize }}{% endif %}</p>
+                  {% endwith %}
+                  <small>Opened {{ row.created_at|date:'M j, Y H:i:s T' }}</small>
+                </div>
               </div>
               <p class="detail-help">Source labels reflect catalog records. Availability is checked before applying decisions.</p>
               <div class="dashboard-actions">

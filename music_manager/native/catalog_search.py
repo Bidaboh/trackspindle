@@ -66,20 +66,30 @@ def find(data,policy,local):
         base=base.filter(disc=int(disc))
     rows=list(base.filter(query).select_related('edition','recording__artist').order_by('pk')[:33])
     options=[]
-    seen={v['local_track_id'] for v in local}
+    # Exact matches keep their separate decision path. Acoustic suggestions
+    # must still compete in the full catalog set, including the uniqueness check.
+    exact_ids = {o['local_track_id'] for o in catalog_agreement.exact_rows(local)}
+    acoustic = {o['local_track_id']: o for o in local if o['method'] == 'acoustic'}
     art=set(Artwork.objects.filter(edition_id__in=[t.edition_id for t in rows],
         sha256__in=data.get('cover_hashes',[])).values_list('edition_id',flat=True))
     for track in rows[:32]:
+        if str(track.pk) in exact_ids:
+            continue
         option=local_identity.candidate(track,data,'catalog_lookup')
+        prior = acoustic.get(option['local_track_id'])
+        if prior and all(prior[k] == option[k] for k in ('recording_uuid', 'edition_uuid', 'disc', 'position')):
+            # Keep both sources without counting similarity as recording proof.
+            option.update(acoustic_suggestion=True, similarity=prior['similarity'],
+                          distinct_audio=prior.get('distinct_audio', 0))
         if track.edition_id in art:
             option['same_cover']=True
-        if option['local_track_id'] not in seen and (not option['conflicts'] or
+        if (not option['conflicts'] or
                 tid in option['catalog_tracks'] or rid in option['catalog_releases'] or
                 matching.title_relation(title_key,track.title)=='same' or option.get('same_cover')):
             options.append(option)
     # Candidates remain advisory unless the complete indexed set supports
     # one placement with independent audio/recording and edition evidence.
-    if len(rows)>32 or catalog_agreement.exact_rows(local) or not all(
+    if len(rows)>32 or exact_ids or not all(
             single(tags,k) for k in ('album','artist','title','tracknumber','discnumber')):
         return options,None
     possible=[o for o in options if not o['conflicts'] and o['duration_delta_ms'] is not None and

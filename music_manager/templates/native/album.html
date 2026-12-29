@@ -50,11 +50,13 @@
               {% if track.jellyfin_copy and track.retained %}<small class="album-subtext text-body-secondary">Jellyfin copy cataloged</small>{% endif %}
             </td>
             <td class="album-track-work">
+              {% for pk in track.possible_reviews %}<div><a href="{% url 'review' pk %}">Possible match · awaiting identification</a></div>{% endfor %}
+              {% if track.more_possible %}<small>More possible matches in Reviews</small>{% endif %}
               {% if track.pending_review %}<div><a class="album-status album-status-warning" href="{% url 'review' track.pending_review.pk %}">Needs review</a><small class="album-subtext">{{ track.pending_review.reason }}</small></div>{% endif %}
               {% if track.blocked_job %}<div><a class="album-status album-status-danger" href="{% url 'job' track.blocked_job.pk %}">Blocked</a><small class="album-subtext">{% if track.blocked_job.step == 'quality_conflict' %}Quality conflict — competing source{% else %}{{ track.blocked_job.step }}{% endif %}</small></div>{% endif %}
               {% if track.failed_job %}<div><a class="album-status album-status-danger" href="{% url 'job' track.failed_job.pk %}">Failed</a><small class="album-subtext">{{ track.failed_job.step }}</small></div>{% endif %}
               {% if track.processing_job %}<div><a class="album-status album-status-info" href="{% url 'job' track.processing_job.pk %}">{% if track.processing_job.state == 'running' %}Processing{% else %}Queued{% endif %}</a><small class="album-subtext">{{ track.processing_job.step }}</small></div>{% endif %}
-              {% if not track.pending_review and not track.blocked_job and not track.failed_job and not track.processing_job %}
+              {% if not track.possible_reviews and not track.pending_review and not track.blocked_job and not track.failed_job and not track.processing_job %}
               <span class="text-body-secondary small">{% if track.retained %}No linked issue{% else %}No linked current work{% endif %}</span>
               {% endif %}
             </td>

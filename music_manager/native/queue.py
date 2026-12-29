@@ -250,6 +250,15 @@ def explain_waits(rows):
                 'Retry delay' if row.attempts else 'Scheduled')
             if row.step=='waiting_for_provider':
                 reason='Waiting for an identification provider'
+            if row.step=='waiting_for_identity_search':
+                search=(row.__dict__.get('result') or {}).get('frontier_search') or {}
+                covered=search.get('covered'); required=search.get('required')
+                reason='Continuing identification evidence search'
+                if type(covered) is int and type(required) is int and 0<=covered<=required:
+                    reason+=f' — {covered} of {required} editions accounted for'
+                defective=search.get('defective')
+                if type(defective) is int and defective>0:
+                    reason+=f'; {defective} unresolved manifest defects'
             if row.error.startswith('MusicBrainz requested a delay.'):
                 reason='Waiting for MusicBrainz retry'
         elif busy >= target:

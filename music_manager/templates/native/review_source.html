@@ -42,7 +42,15 @@
     <p>Review · <code class="text-break" data-copy-id="review">{{ review.pk }}</code></p>
     <p>{{ review.job.location.role|capfirst }} · {{ review.job.location.relative_path|default:"Path unavailable" }}</p>
     {% if review.held_location %}<p>Recorded hold in pre-share · {{ review.held_location.relative_path }}</p>{% endif %}
-    <p>Only populated, recognized fields that pass the privacy filter are shown. Hidden or missing values do not establish a match.</p><div class="table-responsive"><table class="table"><thead><tr><th>Field</th><th>Embedded value</th></tr></thead><tbody>{% for key,values in original_tags %}<tr><td>{{ key }}</td><td class="text-break">{{ values|join:"; " }}</td></tr>{% empty %}<tr><td colspan="2">No readable tags.</td></tr>{% endfor %}</tbody></table></div>
+    <p>Only populated, recognized fields that pass the privacy filter are shown. Hidden or missing values do not establish a match.</p>
+    <dl class="mb-0">
+      {% for key,label,values in original_tags %}
+        <div class="row gx-2 gy-1 mx-0 py-2 border-top">
+          <dt class="col-12 col-sm-5"><abbr title="{{ key }}" tabindex="0">{{ label }}</abbr></dt>
+          <dd class="col-12 col-sm-7 mb-0 text-break">{{ values|join:" · " }}</dd>
+        </div>
+      {% empty %}<div><dt>Original tags</dt><dd>No readable tags.</dd></div>{% endfor %}
+    </dl>
 
   </details>
   <details><summary>Quality and fingerprint evidence</summary>

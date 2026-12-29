@@ -111,11 +111,20 @@ def readings():
     return ops, runtime, records.get('library')
 
 
+def current_totals(ops):
+    """Use the same current-job rows for badges and estimates, including new kinds."""
+    if not ops or not isinstance(ops.data.get('rows'), list):
+        return None
+    return {state: sum(row['count'] for row in ops.data['rows'] if row['state'] == state)
+            for state in ('queued', 'running')}
+
+
 def summary(config, control=None, ops=None, runtime=None, *, read_missing=True):
     if control is None:control = Control.objects.get(pk=1)
     if read_missing and (ops is None or runtime is None):ops, runtime, _ = readings()
     fresh = bool(ops and ops.refreshed_at >= timezone.now()-timedelta(minutes=3))
-    counts_available = bool(ops and isinstance(ops.data.get('rows'), list))
+    totals = current_totals(ops)
+    counts_available = totals is not None
     counts = (ops.data if ops else {}).get('rows',[])
     timings = {v['kind']:v for v in (ops.data if ops else {}).get('timings',[])}
     paused = set(config['PAUSED_JOB_TYPES'].split(','))
@@ -145,7 +154,10 @@ def summary(config, control=None, ops=None, runtime=None, *, read_missing=True):
     gate = control.paused or not control.adoption_scanned or bool(control.adoption_error)
     reason = 'Approximate elapsed processing time at the current worker target; assumes similar work and steady concurrency.'
     eta = None
-    if not fresh:
+    if totals is not None:
+        unknown += sum(totals.values()) - queued - running
+        queued, running = totals['queued'], totals['running']
+    if not fresh or not counts_available:
         reason = 'Waiting for a current queue sample.'
     elif not queued and not running:
         eta = 'No queued or running jobs'
@@ -171,23 +183,39 @@ def summary(config, control=None, ops=None, runtime=None, *, read_missing=True):
             'counts_available':counts_available}
 
 
+def worker_label(control, status, active):
+    if control and control.setup_phase == 'ready' and not control.paused and active:
+        return f'{status} · {active} working'
+    return status
+
+
+def navigation(request, ops, library, control, status, active):
+    """Project only public counters and permitted staff totals from this page's samples."""
+    status = worker_label(control, status, active)
+    counts = dict(ops.data.get('counts',{})) if ops else {}
+    totals = current_totals(ops)
+    counts['queue'] = sum(totals.values()) if totals is not None else None
+    if library:
+        for key in ('artists','editions'):
+            if key in library.data:counts['albums' if key=='editions' else key]=library.data[key]
+    if not request.user.is_staff:
+        counts.pop('accounts',None);counts.pop('requests',None)
+    return {'status':status,'counts':counts,
+            'stale':not ops or ops.refreshed_at < timezone.now()-timedelta(minutes=3)}
+
+
 @login_required
 @require_safe
 def chrome(request):
     ops,runtime,library = readings()
     control = Control.objects.filter(pk=1).first()
     active = Worker.objects.filter(heartbeat__gte=timezone.now()-timedelta(seconds=queue.LEASE_SECONDS),state='working').count()
-    status = processing_status(control, runtime.get('target'))['label']
-    if control and control.setup_phase == 'ready' and not control.paused and active:
-        status += f' · {active} working'
-    counts = dict(ops.data.get('counts',{})) if ops else {}
-    if library:
-        for key in ('artists','editions'):
-            if key in library.data:counts['albums' if key=='editions' else key]=library.data[key]
-    if not request.user.is_staff:
-        counts.pop('accounts',None);counts.pop('requests',None)
-    resp = JsonResponse({'status':status,'counts':counts,
-        'stale':not ops or ops.refreshed_at < timezone.now()-timedelta(minutes=3)})
+    data = navigation(request, ops, library, control, processing_status(control, runtime.get('target'))['label'], active)
+    if request.GET.get('estimate') == '1' and control:
+        from django.template.loader import render_to_string
+        estimate = summary(effective(), control, ops, runtime, read_missing=False)
+        data['estimate'] = render_to_string('native/queue_estimate.html', {'estimate':estimate}, request=request)
+    resp = JsonResponse(data)
     resp['Cache-Control']='private, no-store'
     return resp
 
@@ -229,7 +257,7 @@ def manager_slots(runtime, now):
 @never_cache
 def manager(request):
     now = timezone.now()
-    records = Statistics.objects.in_bulk(['operations', 'worker_storage'])
+    records = Statistics.objects.in_bulk(['operations', 'worker_storage', 'library'])
     ops, storage = records.get('operations'), records.get('worker_storage')
     runtime = storage.data.get('runtime', {}) if storage and storage.refreshed_at >= now-timedelta(seconds=45) else {}
     config = effective()
@@ -253,6 +281,8 @@ def manager(request):
         'policy_pending': bool(runtime and (runtime.get('maximum') != config['NUMBER_OF_WORKERS']
                            or runtime.get('adaptive') != config['ADAPTIVE_WORKERS']
                            or runtime.get('profile') != config['ADAPTIVE_WORKER_PROFILE']))}
+    context['live_navigation'] = navigation(request, ops, records.get('library'), control,
+        context['processing']['label'], runtime.get('busy'))
     if live_status.requested(request):
         fragments = [
             ('manager-metrics', 'native/worker_manager_metrics.html', context, None),
@@ -263,7 +293,7 @@ def manager(request):
         ]
         fragments += [('manager-kind-'+row['kind'], 'native/worker_manager_kind.html',
                        {**context, 'row': row}, None) for row in info['rows']]
-        return live_status.response(request, fragments)
+        return live_status.response(request, fragments, navigation=context['live_navigation'])
     context['notice'] = request.session.pop('worker_notice', None)
     return render(request, 'native/worker_manager.html', context)
 

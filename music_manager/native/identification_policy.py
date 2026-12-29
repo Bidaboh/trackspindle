@@ -9,7 +9,7 @@ METHODS = {
     'IDENTIFY_CATALOG': (True, 'Search established placements', 'Compare known tracklists, including confirmed local editions. Automatic matches require independent recording and edition support.'),
     'IDENTIFY_SECTIONS': (True, 'Compare audio sections', 'With local similarity enabled, compare short tracks or the start, middle and end. Extra decoding takes time. Edge silence affects suggestions only.'),
     'IDENTIFY_SECOND_PASS': (True, 'Reconsider after related tracks', 'When nearby jobs are still processing, allow one extra identification pass before opening a review. Wait up to five minutes of scheduled delay. Standard MusicBrainz discovery and folder hints must be enabled.'),
-    'IDENTIFY_PROFILE': ('balanced', 'Identification profile', 'Balanced can accept a narrow subtitle difference with independent recording, release and track evidence. Strict also requires corroboration, filename agreement and a clear lead. Permissive widens suggestions only. Review everything requires human identity and quality decisions. Custom uses the additional limits below. All profiles respect disabled methods and saved tolerances.'),
+    'IDENTIFY_PROFILE': ('balanced', 'Identification profile', 'Balanced and Permissive can use independently confirmed album tracks for shared recordings, equivalent same-country editions and corroborated remix, credit or subtitle differences. Recording, edition and position checks still apply. Strict also requires corroboration, filename agreement and a clear lead. Permissive widens suggestions only. Review everything requires human identity and quality decisions. Custom uses the additional limits below. All profiles respect disabled methods and saved tolerances.'),
     'IDENTIFY_SIDECARS': (True, 'Local disc and playlist hints', 'Read bounded CUE, playlist and extraction log evidence beside the original file. Never open referenced files.'),
     'IDENTIFY_REQUIRE_RECORDING': (False, 'Custom · require recording support', 'Require independent recording evidence even if edition and position agree.'),
     'IDENTIFY_REQUIRE_EDITION': (False, 'Custom · require edition support', 'Require edition evidence even when the audio matches.'),
@@ -96,22 +96,116 @@ def limits(config):
                 tolerance=min(duration,1000) if strict else max(duration,5000) if profile=='permissive' else duration)
 
 
+def assess_local(options, data, policy):
+    """Use saved source evidence for catalog suggestions and worker proposals alike."""
+    from . import identification_routes, identifiers, matching
+    if not options:
+        return
+    codes = identifiers.claims(data['tags'])
+    hits = identification_routes.recording_hits(policy, data)
+    hints = (data.get('filename') or {}) if policy.get('IDENTIFY_FILENAME_HINTS', True) else {}
+    tolerance = min(2000, policy.get('IDENTIFY_DURATION_MS', 2000))
+    hint_names = {'tracknumber':'track', 'discnumber':'disc', 'date':'year'}
+    for option in options:
+        option['invalid_identifiers'] = codes['invalid']
+        # Catalog facts describe agreement only. local_block still requires provider
+        # evidence for any multi-valued identifier, including an exact local set.
+        option['code_conflict'] = bool(set(codes['multiple']) - {'isrc'})
+        recording = option.get('evidence_recording_id')
+        option['recording_conflict'] = bool(recording and hits and recording not in hits)
+        if hits and not recording:
+            option.setdefault('identifiers', {})['AcoustID recording'] = 'missing'
+        delta = option.get('duration_delta_ms')
+        option['outside_tolerance'] = bool(not option.get('exact_bytes') and
+                                           delta is not None and delta > tolerance)
+        relation, sources = matching.compare_titles(data['tags'], hints, option['text']['title'])
+        option['title_relation'] = relation
+        from .version_evidence import observe
+        option['version_evidence'] = observe(data['tags'],hints,option['text']['title'],'',option['text'].get('album',''))
+        if sources or option.get('version_conflict'):
+            option['version_sources'] = sources
+        if hints:
+            option['filename_conflicts'] = [
+                key for key, value in option['text'].items()
+                if matching.compare_tag(key, hints.get(hint_names.get(key, key)+'_hint'), value) is False]
+        assess(option, data)
+    from .catalog_agreement import annotate_placements
+    annotate_placements(options, data, policy)
+    # Selected catalog facts describe the review. They cannot supply extra
+    # corroboration to an automatic profile or replace the locked catalog checks.
+    from .models import MetadataFact
+    from .metadata_fields import safe_display
+    for key, subject, column in (('recording_uuid', 'recording_id', 'isrc'),
+                                 ('edition_uuid', 'edition_id', 'barcode'),
+                                 ('edition_uuid', 'edition_id', 'label'),
+                                 ('edition_uuid', 'edition_id', 'catalognumber')):
+        if column not in codes and column not in codes['multiple']:
+            continue
+        ids = list({o[key] for o in options})
+        facts = {}
+        comparisons = {}
+        protected = set()
+        for start in range(0, len(ids), 500):
+            rows = MetadataFact.objects.filter(selected=True, field=column,
+                **{subject+'__in': ids[start:start+500]}).values_list(subject, 'values', 'manual')
+            for pk, values, manual in rows:
+                if column == 'isrc':
+                    relation = identifiers.recording_codes(identifiers.claimed(codes, column), values)
+                    comparisons.setdefault(str(pk), set()).add(relation)
+                    if manual:
+                        protected.add(str(pk))
+                known = {identifiers.canonical(column, v) for v in values or []} - {''}
+                if column == 'barcode':
+                    known = {v.zfill(13) for v in known}
+                previous = facts.get(str(pk), (set(), []))[1] if column == 'isrc' else []
+                facts[str(pk)] = (known, list(dict.fromkeys(previous + [safe_display(v) or 'Withheld' for v in values or []])))
+        for option in options:
+            known, saved = facts.get(option[key], (set(), []))
+            if column == 'isrc' and column in codes['multiple']:
+                results = comparisons.get(option[key], {'Missing'})
+                relation = next(iter(results)) if len(results) == 1 else 'Inconsistent'
+                if column in codes['invalid']:
+                    relation = 'Invalid'
+                option['catalog_isrc'] = relation
+                option['catalog_isrc_manual'] = option[key] in protected
+                option['catalog_isrc_state'] = identifiers.recording_evidence(relation)
+                status = {'Exact':'match', 'Missing':'missing', 'Disjoint':'different',
+                          'Overlapping':'partial', 'Inconsistent':'different'}.get(relation, 'unverified')
+                option.setdefault('identifier_values', {})[column] = saved
+                if status in ('partial', 'unverified'):
+                    option['code_conflict'] = True
+            elif column in codes['multiple']:
+                # Selected catalog facts have no authoritative label pairing.
+                status = 'unverified'
+            else:
+                status = 'missing' if not known else 'match' if codes[column] in known else 'different'
+            if status != 'match':
+                option.setdefault('identifier_values', {})[column] = saved
+            option.setdefault('identifiers', {})[column] = status
+            if status == 'different':
+                option['code_conflict'] = True
+                option['assessment']['recording' if column == 'isrc' else 'edition'] = 'different'
+
+
 def assess(option, data):
     tags = data['tags']
     fields = set(option.get('matched_fields',[]))
     if option.get('local_track_id'):
         fields = set(tags)-set(option.get('conflicts',[]))
     codes = option.get('identifiers',{})
+    # Catalog facts are separate from provider corroboration, even if reassessed.
+    provider = not option.get('local_track_id')
     sound = (option.get('method') in ('exact_pcm','exact_bytes') or option.get('recording_match')
-             or option.get('unique_acoustic') or codes.get('isrc')=='match')
-    edition = bool(option.get('consensus_jobs')) or option.get('edition_match') or any(codes.get(k)=='match' for k in (
-        'barcode','Disc ID','Sector table')) or all(k in fields and tags.get(k) for k in ('album','albumartist','date'))
+             or option.get('unique_acoustic') or (provider and codes.get('isrc')=='match'))
+    edition = bool(option.get('consensus_jobs')) or option.get('edition_match') or (provider and any(
+        codes.get(k)=='match' for k in ('barcode','Disc ID','Sector table'))) or all(k in fields and tags.get(k) for k in ('album','albumartist','date'))
     position = option.get('placement_match') or (option.get('single_medium') and 'tracknumber' in fields) or all(k in fields and tags.get(k) for k in ('discnumber','tracknumber'))
     result = {'recording':'supported' if sound else 'text only' if tags.get('title') and 'title' in fields else 'missing',
               'edition':'supported' if edition else 'missing',
               'position':'supported' if position else 'suggested' if option.get('joint_assignment') else 'missing'}
     conflicts = set(option.get('mismatches',[]))
-    if 'title' in conflicts or codes.get('isrc')=='different' or option.get('recording_conflict'):
+    if ('title' in conflicts or codes.get('isrc')=='different' or option.get('recording_conflict')
+            or option.get('version_conflict') or option.get('title_relation') == 'version difference'):
         result['recording']='different'
     if conflicts.intersection(('album','albumartist','date','releasecountry')) or any(
             v=='different' for k,v in codes.items() if k!='isrc'):
@@ -122,10 +216,41 @@ def assess(option, data):
     return result
 
 
+def source_path_conflict(option, data):
+    fields = data['filename']['conflicts']
+    # Profile previews store a boolean after applying this candidate's evidence.
+    if option.get('folder_year_match') == 'original' and isinstance(fields, list):
+        return bool(set(fields) - {'date'})
+    return bool(fields)
+
+
 def review_reason(policy, option, data, summary):
     profile = policy['IDENTIFY_PROFILE']
     if profile=='review':
         return 'Review everything requires a manual placement'
+    if option.get('domestic_equivalent') and profile not in ('balanced','permissive'):
+        return 'This profile requires review of equivalent editions in the same country'
+    if (option.get('whole_release_total') or option.get('single_without_hit') or option.get('short_track_exact')) and profile not in ('balanced','permissive'):
+        return 'This profile requires review of the corroborated placement'
+    if (option.get('remix_exception') or option.get('structured_version_exception')) and profile not in ('balanced', 'permissive'):
+        return 'This profile requires matching remix descriptions'
+    if option.get('isrc_set_match'):
+        if profile not in ('balanced', 'permissive'):
+            return 'This profile requires review of multiple ISRCs'
+        if not (option.get('isrc_corroborated') or option.get('shared_resolution') or option.get('short_track_exact')):
+            if option.get('acoustic_block'):
+                return option['acoustic_block']
+            if option.get('explicit_recording') is False:
+                return 'The ISRC sets match but the embedded recording ID is missing or ambiguous.'
+            if option.get('acoustic_class') in ('Shared', 'Dominant'):
+                return 'Multiple recordings qualify acoustically. Independent evidence did not resolve every alternative.'
+            if option.get('acoustic_class') == 'Unavailable':
+                return 'The ISRC sets match but no qualifying acoustic recording is available.'
+            return 'The ISRC sets match. Confirm the recording ID and unique acoustic match.'
+    if option.get('credit_exception') == 'partial' and profile not in ('balanced', 'permissive'):
+        return 'This profile requires complete track artist credits'
+    if profile == 'strict' and option.get('incomplete_artist_ids'):
+        return 'Strict identification requires complete track artist identifiers'
     if summary.get('context_limited') and not (option.get('placement_match') and option.get('edition_match')
             or option.get('local_track_id') and profile!='strict'):
         return 'Album evidence window incomplete'
@@ -139,7 +264,7 @@ def review_reason(policy, option, data, summary):
         return 'Conflicting version descriptions'
     if policy['IDENTIFY_FILENAME_HINTS'] and (profile=='strict' or
             (not option.get('local_track_id') and policy['IDENTIFY_FILENAME_REVIEW'])):
-        if data['filename']['conflicts'] or option.get('filename_conflicts'):
+        if source_path_conflict(option, data) or option.get('filename_conflicts'):
             return 'Filename or folder claims differ'
     if profile=='custom':
         for family in ('recording','edition','position'):
@@ -169,3 +294,4 @@ def review_reason(policy, option, data, summary):
     elif thresholds['coverage'] or thresholds['lead'] and profile=='custom':
         return 'This profile requires a measured tracklist comparison'
     return ''
+

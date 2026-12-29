@@ -67,7 +67,7 @@
       </form>
       {% endif %}
     </div>
-    <p class="detail-help">These notes ship with the application. The installed source label can span multiple builds. Selecting a version only changes the notes shown.</p>
+    <p class="detail-help">These notes are bundled at build time. Several builds can share a source version. Choosing an entry only changes the notes shown.</p>
     {% if unknown_version %}<p role="status" class="alert alert-warning">The requested entry is unavailable. Showing the default entry.</p>{% endif %}
     {% if entry %}
     <div class="about-history-head">
@@ -78,7 +78,7 @@
     <p>Released <time datetime="{{ entry.published|date:'c' }}">{{ entry.published|date:"F j, Y · H:i T" }}</time>
       · <a href="{{ project }}/releases/tag/{{ entry.key|urlencode }}" target="_blank" rel="noopener noreferrer">Release notes and downloads ↗</a></p>
     {% else %}
-    <p>Changes since the last published version. No release date has been assigned.</p>
+    <p>This build has no publication date recorded for these changes. Check <a href="{{ project }}/releases" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a> for current availability.</p>
     {% endif %}
     <dl class="about-changes">
       {% for area,change in entry.changes %}<dt>{{ area }}</dt><dd>{{ change }}</dd>{% endfor %}

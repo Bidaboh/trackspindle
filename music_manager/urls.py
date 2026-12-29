@@ -1,6 +1,6 @@
 from django.contrib.auth import views as auth
 from django.urls import path
-from music_manager.native import associations, bulk_retry, reconsider
+from music_manager.native import simulation_views, diagnostic_views, associations, bulk_retry, reconsider, live_counts
 from music_manager.native import first_setup, local_links, bulk_cleanup, playback_views, statistics_views, naming_views, operations
 from music_manager.native import local_editions
 from music_manager.native import audio_inspection, discogs, permanent, artwork_review, views, reviews, album_views, maintenance_views, duplicates, catalog_views, accounts, file_details, cover_views, metadata_request_views, fact_views
@@ -26,6 +26,7 @@ urlpatterns = [
     path('workers/', operations.manager, name='workers'),
     path('workers/concurrency/', operations.set_concurrency, name='worker-concurrency'),
     path('workers/types/', operations.set_types, name='worker-types'),
+    path('workers/counts/', live_counts.snapshot, name='live-counts'),
     path('workers/chrome/', operations.chrome, name='worker-chrome'),
     path('workers/estimate/', operations.estimate_view, name='worker-estimate'),
     path('queue/bulk-retry/', bulk_retry.submit, name='queue-bulk-retry'),
@@ -104,6 +105,9 @@ urlpatterns = [
     path('system/hold/<uuid:pk>/cleanup/', maintenance_views.clean_hold, name='clean-hold'),
     path('system/recovery/<str:kind>/<str:identifier>/cleanup/', maintenance_views.clean_recovery, name='clean-recovery'),
     path('system/operation/<uuid:pk>/cancel/', maintenance_views.cancel_operation, name='cancel-operation'),
+    path('statistics/identification/', diagnostic_views.index, name='identification-diagnostics'),
+    path('statistics/identification/simulation/', simulation_views.simulation, name='identification-simulation'),
+    path('statistics/identification/download/', diagnostic_views.download, name='identification-export'),
     path('statistics/', statistics_views.index, name='statistics'),
     path('system/', maintenance_views.system, name='system'),
     path('about/', views.about, name='about'),

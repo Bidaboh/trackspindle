@@ -102,8 +102,18 @@
     <h2 class="mb-3">Locations &amp; scan evidence</h2>
   {% endif %}
   {% if tab == 'identification' %}
-    <h2>Identification outcomes</h2>
+    <div class="section-head flex-wrap"><h2>Identification outcomes</h2>
+      {% if request.user.is_staff %}<a class="dashboard-button" href="{% url 'identification-diagnostics' %}">Identification diagnostics &amp; export</a>{% endif %}
+    </div>
     <p class="detail-help">First completed identification decision per job since tracking began. Later approvals, retries and quality decisions do not change these figures. Failed attempts without a decision are excluded.</p>
+    {% if stats.identification.engines %}
+    <details class="detail-panel" open><summary>First decisions by identification engine</summary>
+      <p class="detail-help">Different engine versions may have processed different inputs. These counts are not a controlled comparison of accuracy or retry recovery. Revisions are recorded staff corrections, not all incorrect identifications.</p>
+      <div class="table-responsive"><table class="table se-table" aria-label="First identification decisions by engine">
+        <thead><tr><th scope="col">Engine</th><th scope="col">First decisions</th><th scope="col">Automatic</th><th scope="col">Staff revisions</th></tr></thead>
+        <tbody>{% for engine,counts in stats.identification.engines.items %}<tr><th scope="row">{{ engine }}</th><td>{{ counts.total }}</td><td>{{ counts.automatic }}</td><td>{{ counts.revised }}</td></tr>{% endfor %}</tbody>
+      </table></div>
+    </details>{% endif %}
     {% with life=stats.identification.lifecycle %}{% if life %}
     <details class="detail-panel" open><summary>Latest identification outcomes · {{ life.total }} tracked jobs</summary>
     <p>{{ life.automatic_rate }}% automatic including recovery · {{ life.manual_rate }}% manually placed · {{ life.per_thousand }} pending identity outcomes per 1,000 tracked jobs. Recovered means an automatic placement after review. Earlier jobs appear when processed again. Quality and publication outcomes are separate.</p>

@@ -10,6 +10,19 @@ PROJECT = 'https://github.com/Bidaboh/trackspindle'
 
 RELEASES = (
     {
+        'key': '0.1.0-alpha.3',
+        'title': 'Recording and edition comparisons',
+        'stage': 'Prerelease',
+        'published': datetime(2026, 12, 23, 9, 27, 31, tzinfo=timezone.utc),
+        'changes': (
+            ('Identification', 'Recognize certain soundtrack and tutorial naming differences when independent evidence confirms the placement.'),
+            ('Album positions', 'Inspect numbering shifts and conflicting versions before choosing a placement. Search for other editions by recording.'),
+            ('Reviews', 'Filter by reason, request counts and preview reconsideration. Compare missing evidence and edition conflicts in a wider layout.'),
+            ('Playback', 'Distinguish equal measured lossy properties from upgrades and exact duplicates.'),
+            ('Upgrading', 'Keep the alpha.2 schema and settings. Existing pending reviews retain their evidence.'),
+        ),
+    },
+    {
         'key': '0.1.0-alpha.2',
         'title': 'Identification and library management',
         'stage': 'Prerelease',
@@ -52,16 +65,17 @@ RELEASES = (
 )
 
 DEVELOPMENT = {
-    'key': '0.1.0-alpha.3',
-    'title': '0.1.0-alpha.3 · Release candidate',
-    'stage': 'Unreleased',
+    'key': '0.1.0-alpha.4',
+    'title': '0.1.0-alpha.4 · Identification and live updates',
+    'stage': 'Development',
     'published': None,
     'changes': (
-        ('Identification', 'Recognize certain soundtrack and tutorial naming differences when independent evidence confirms the placement.'),
-        ('Album positions', 'Inspect numbering shifts and conflicting versions before choosing a placement. Search for other editions by recording.'),
-        ('Reviews', 'Filter by reason, request counts and preview reconsideration. Compare missing evidence and edition conflicts in a wider layout.'),
-        ('Playback', 'Distinguish equal measured lossy properties from upgrades and exact duplicates.'),
-        ('Upgrading', 'Keep the alpha.2 schema and settings. Existing pending reviews retain their evidence.'),
+        ('Identification', 'Compare recordings, editions and track positions separately. Reuse current release evidence during extended searches.'),
+        ('Reconsideration', 'Preview earlier cases with limited search results before scheduling artist release searches.'),
+        ('Live updates', 'Follow queue and review counts without reloading the entire page.'),
+        ('Upgrading', 'Pause and drain processing, save a database recovery point and allow startup to apply migrations through 0046.'),
+        ('Reviews', 'Keep candidate comparisons visible when MusicBrainz identifiers disagree.'),
+        ('Diagnostics', 'Report server errors using route patterns and code locations. Omit request URLs and headers from access logs.'),
     ),
 }
 

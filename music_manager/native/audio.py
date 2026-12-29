@@ -89,8 +89,9 @@ def analyze(path,config=None):
     with path.open('rb') as stream:
         if hashlib.file_digest(stream,'sha256').hexdigest() != digest:
             raise ValueError('Audio changed during analysis')
-    return {'version':2,'cover_hashes':cover_hashes,'sha256':digest,'size':path.stat().st_size,'quality':result,
+    return {'version':2,'identification_metadata_version':1,'cover_hashes':cover_hashes,'sha256':digest,'size':path.stat().st_size,'quality':result,
             'technical':{**result['audio'],'duration_ms':duration_ms},'tags':tags,'tag_format':tag_format,
             'canonical_pcm':canonical,'pcm_reason':pcm_reason,'fingerprint':fp,
             'fingerprint_error':fp_reason,'scanner':scan,'scanner_error':scan_error,'scanner_mode':scan_mode}
+
 

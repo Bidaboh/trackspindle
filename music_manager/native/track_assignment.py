@@ -43,37 +43,71 @@ def solve(weights, omit=None):
     return sum(weights[i][j] for i,j in chosen.items()), chosen
 
 
-def edge(row, release, slot, tolerance):
+EDGE_REASONS = ('Conflicting source claims','Different release','Different release-track ID',
+    'Recording identifier missing or different','Multiple ISRCs require a qualifying fingerprint',
+    'Fingerprint supports another recording','Shared fingerprint needs independent recording evidence',
+    'Conflicting or unresolved identifiers','Duration outside tolerance','Different version',
+    'Another recording is supported','Insufficient position, title or audio evidence','Disc evidence conflicts',
+    'No compatible tagged position found.')
+
+
+def edge(row, release, slot, tolerance, *, inspect_only=False, rejected=None):
+    def reject(reason):
+        if rejected is not None:
+            rejected.append(reason)
+        return 0
     disc, track = slot
     rec = track['recording']
-    if row['ambiguous'] or row['release'] and release['id'] != row['release']:
-        return 0
+    if row['ambiguous']:
+        return reject('Conflicting source claims')
+    if row['release'] and release['id'] != row['release']:
+        return reject('Different release')
     if row['track'] and row['track'] != track['id']:
-        return 0
+        return reject('Different release-track ID')
     codes=identifiers.compare(row['codes'],release,rec)
-    if 'different' in codes.values():
-        return 0
+    if 'different' in codes.values() or identifiers.unresolved(row['codes'], codes):
+        return reject('Conflicting or unresolved identifiers')
+    if 'isrc' in row['codes'].get('multiple', []):
+        # A newly eligible set must not override a competing recording tag
+        # or lend another file an assignment without independent evidence.
+        embedded = (row.get('tag_recording') or '').lower()
+        recording_ids = [embedded] if embedded else row.get('legacy_ids')
+        shared = ((row.get('shared_slot') or row.get('retained_slot')) == track['id'] == row.get('track')
+                  and row.get('tag_release') == release['id'] and rec['id'] in row.get('acoustic_ids', []))
+        # A missing fingerprint may be inspected independently for the UI.
+        # The matrix always uses the ordinary acoustic requirement.
+        missing_for_review = inspect_only and not row.get('acoustic_ids')
+        if recording_ids != [rec['id']]:
+            return reject('Recording identifier missing or different')
+        short_focus = (row.get('short_slot') == track['id'] == row.get('track')
+                       and row.get('tag_release') == release['id'] and not row.get('acoustic_ids'))
+        if not shared and not short_focus and not missing_for_review and row.get('acoustic_ids') != [rec['id']]:
+            if not row.get('acoustic_ids'):
+                return reject('Multiple ISRCs require a qualifying fingerprint')
+            if rec['id'] not in row['acoustic_ids']:
+                return reject('Fingerprint supports another recording')
+            return reject('Shared fingerprint needs independent recording evidence')
     delta = track.get('length') or rec.get('length')
     timed = bool(delta and row['duration'])
     if timed and abs(delta-row['duration']) > tolerance:
-        return 0
+        return reject('Duration outside tolerance')
     relation = m.title_relation(row['title'], track.get('title') or rec['title'], row['fragment'])
     if relation == 'version difference':
-        return 0
+        return reject('Different version')
     strength = max(row['recordings'].get(rec['id'],0), 3 if codes.get('isrc')=='match' else 0)
     if not strength and any(value>=3 for value in row['recordings'].values()):
-        return 0
+        return reject('Another recording is supported')
     placed = row['position'] == str(track['position']) and (
         row['disc']==str(disc) or not row['disc'] and len(release['media'])==1)
     # Correlated clues in one family contribute at most their strongest value.
     sound = max(6 if row['track'] else 0, strength)
     text = {'same':4, 'fragment':1}.get(relation,0)
     if not (sound or text or (placed and timed)):
-        return 0
+        return reject('Insufficient position, title or audio evidence')
     evidence=disc_evidence.compare(row['disc_evidence'], next(
         medium for medium in release['media'] if medium['position']==disc))
     if 'different' in evidence.values():
-        return 0
+        return reject('Disc evidence conflicts')
     edition = 'match' in evidence.values() or any(
         codes.get(k)=='match' for k in ('label','barcode','catalognumber'))
     return 3*int(edition) + 4*sound + 2*text + 3*int(placed) + int(timed)
@@ -114,7 +148,78 @@ def numbering_run(rows, slots, assigned, weights, tolerance):
     return {}
 
 
-def assess(rows, release, policy, budget):
+def pinned(row, release, slot, tolerance):
+    """A copy must independently identify the same edition, slot and audio."""
+    disc, track = slot
+    rec = track['recording']
+    duration = track.get('length') or rec.get('length')
+    medium = next(m for m in release['media'] if m['position'] == disc)
+    return bool(row.get('tag_release') == release['id'] and row['track'] == track['id']
+        and row.get('tag_recording') == row.get('seed') == rec['id']
+        and set(row.get('legacy_ids', [])) <= {track['id'], rec['id']}
+        and row.get('tag_position') == str(track['position'])
+        and (row.get('tag_disc') or ('1' if len(release['media']) == 1 else '')) == str(disc)
+        and not row.get('conflicting_totals')
+        and row.get('tag_total') in ('', str(len(medium['tracks'])))
+        and row.get('disc_total') in ('', str(len(release['media'])))
+        and not row['ambiguous'] and not row.get('tag_conflict') and not row['codes']['invalid']
+        and row.get('tag_artist') and m.compare_tag('artist', row['tag_artist'], m.artist_credit(
+            track.get('artist-credit') or rec.get('artist-credit') or release.get('artist-credit'))) is True
+        and row.get('tag_album') == m.discovery_text(release['title'])
+        and m.title_relation(row.get('tag_title'), track.get('title') or rec['title']) == 'same'
+        and not m.version_conflict({'edition_version': row.get('version_tags', [])},
+                                   track.get('title') or rec['title'], rec['title'])
+        and duration and row['duration'] and abs(duration-row['duration']) <= tolerance
+        and (row.get('acoustic_ids') == [rec['id']] or
+             identifiers.compare(row['codes'], release, rec).get('isrc') == 'match'))
+
+
+def incompatible_peer(row, track, tolerance):
+    # Missing evidence or a zero assignment score alone cannot clear a claim.
+    rec = track['recording']
+    known = track.get('length') or rec.get('length')
+    other = row.get('seed')
+    return bool(not row['release'] and not row['track']
+        and not row['ambiguous'] and not row.get('tag_conflict')
+        and not row['codes']['invalid'] and not row['codes']['multiple']
+        and other and other == row.get('tag_recording') and other != rec['id']
+        and row.get('acoustic_ids') == [other] and rec['id'] not in row['recordings']
+        and set(row.get('legacy_ids', [])) <= {other}
+        and row.get('tag_title') and m.title_relation(row['tag_title'],
+            track.get('title') or rec['title']) == 'different'
+        and known and row['duration'] and abs(known-row['duration']) > tolerance)
+
+
+def tagged_slot_check(rows, slots, release, weights, tolerance, track_id):
+    # Inspect only the tagged focus position. No change to the matrix, assignment,
+    # rank, peer observations or catalog. An unresolved recording stays unresolved.
+    row = rows[0]
+    if not track_id or row.get('track') != track_id or row.get('tag_release') != release['id']:
+        return ''
+    for j, (disc, track) in enumerate(slots):
+        if track['id'] != track_id:
+            continue
+        if (row.get('conflicting_totals') or row.get('tag_conflict')
+                or row.get('tag_position') != str(track['position'])
+                or row.get('tag_disc') != str(disc) and (row.get('tag_disc') or len(release['media']) != 1)
+                or not edge(dict(row,shared_slot=track_id),release,(disc,track),tolerance,inspect_only=True)):
+            return 'incompatible'
+        if any(w[j] or (p.get('position') == str(track['position'])
+                        and p.get('disc') in ('',str(disc))) for p,w in zip(rows[1:],weights[1:])):
+            return 'contested'
+        return 'unopposed'
+    return ''
+
+
+def shape_valid(release):
+    media=release['media']
+    return ({d['position'] for d in media}==set(range(1,len(media)+1))
+            and all({t['position'] for t in d['tracks']}==set(range(1,len(d['tracks'])+1)) for d in media))
+
+
+def assess(rows, release, policy, budget, *, bases=None, inspect_track=None):
+    if not shape_valid(release):
+        return {'incomplete':True,'release':release['id'],'incomplete_reason':'tracklist_shape'}
     slots = sorted(((medium['position'], t) for medium in release['media'] for t in medium['tracks']),
                    key=lambda slot:(slot[0],slot[1]['position']))
     # A file anchored to another edition cannot collide with this edition.
@@ -122,13 +227,26 @@ def assess(rows, release, policy, budget):
     rows = [rows[0]] + [r for r in rows[1:] if not r['release'] or r['release']==release['id']]
     n = len(rows)
     budget[0] -= 2*n*n*(len(slots)+n)
-    if (budget[0] < 0 or {d['position'] for d in release['media']}!=set(range(1,len(release['media'])+1))
-            or any({t['position'] for t in d['tracks']}!=set(range(1,len(d['tracks'])+1))
-                   for d in release['media'])):
-        return {'incomplete':True, 'release':release['id']}
+    if budget[0] < 0:
+        return {'incomplete':True,'release':release['id'],'incomplete_reason':'assignment_budget'}
     tolerance=identification_policy.limits(policy)['tolerance']
     rows,pattern=album_patterns.compare(rows,slots,tolerance)
     weights=album_patterns.matrix(rows,release,slots,tolerance,edge)
+    slot_check = tagged_slot_check(rows,slots,release,weights,tolerance,inspect_track) if inspect_track else ''
+    def claim(row):
+        return row['disc'] or ('1' if len(release['media']) == 1 else ''), row['position']
+
+    # Only the current job can advance. Keep independently proven copies in
+    # the report but give the shared slot a single vote in both solves.
+    copies = set()
+    limit = min(tolerance, policy.get('IDENTIFY_DURATION_MS', 2000), 2000)
+    only = [j for j,w in enumerate(weights[0]) if w]
+    if len(only) == 1 and pinned(rows[0], release, slots[only[0]], limit):
+        j = only[0]
+        copies = {i for i in range(1,n) if weights[i][j] and claim(rows[i]) == claim(rows[0])
+                  and pinned(rows[i], release, slots[j], limit)}
+    if copies:
+        weights = [[0]*len(slots) if i in copies else w for i,w in enumerate(weights)]
     total, assigned = solve(weights)
     focus = assigned.get(0)
     margin = total-solve(weights,(0,focus))[0] if focus is not None else 0
@@ -158,7 +276,16 @@ def assess(rows, release, policy, budget):
         if relation in ('same','fragment'):
             reasons.append('title' if relation=='same' else 'title fragment')
         reasons.extend(k for k,v in identifiers.compare(row['codes'],release,rec).items() if v=='match')
-        positions.append(dict(job=row['job'],disc=d,track=t['position'],weight=weights[i][j], reasons=reasons))
+        # Position evidence references the actual recording and release track,
+        # never just the coincident disc/track numbers. Provisional focus
+        # allowances do not become independent recording evidence.
+        scope = ('focus_provisional' if row.get('shared_slot')==t['id'] or row.get('short_slot')==t['id']
+                 else 'retained_replay' if row.get('retained_slot')==t['id']
+                 else 'unique_acoustic' if row.get('acoustic_complete') is True
+                      and row.get('acoustic_ids')==[rec['id']]
+                 else 'placement_claim')
+        positions.append(dict(job=row['job'],disc=d,track=t['position'],weight=weights[i][j], reasons=reasons,
+                              recording_id=rec['id'],track_id=t['id'],evidence_scope=scope))
         disc = row['disc'] or ('1' if len(release['media'])==1 else '')
         if disc.isdecimal() and row['position'].isdecimal() and max(len(disc),len(row['position']))<10:
             order.append((int(disc),int(row['position']),j))
@@ -167,14 +294,71 @@ def assess(rows, release, policy, budget):
     # A collision elsewhere cannot alter a source pinned by an explicit
     # release-track UUID, recording, compatible time and unique local edge.
     isolated=False
+    incompatible = set()
     if focus is not None:
         d,t=slots[focus]
+        key = (str(d), str(t['position']))
+        if weights[0][focus] and pinned(rows[0], release, slots[focus], limit):
+            incompatible = {i for i in range(1,n) if i not in copies and claim(rows[i]) == key
+                            and (bases or {}).get(rows[i]['job']) == ['album']
+                            and not any(weights[i]) and incompatible_peer(
+                                rows[i], t, max(tolerance, policy.get('IDENTIFY_DURATION_MS', 2000)))}
         isolated=bool(rows[0]['track']==t['id'] and rows[0]['release']==release['id']
             and rows[0]['recordings'].get(t['recording']['id'],0)>=3 and margin>0
-            and claims[(str(d),str(t['position']))]==1
+            and claims[key] == 1 + len(copies) + len(incompatible)
             and not any(w[focus] for w in weights[1:]))
+    issues = []
+    occupied = set(assigned.values())
+    slot_numbers = {t['id']:j for j,(_,t) in enumerate(slots)}
+    possible = set()
+    competitors = 0
+    for i,row in enumerate(rows):
+        disc, number = claim(row)
+        repeated = bool(number and claims[disc,number] > 1)
+        competes = bool(i and focus is not None and weights[i][focus])
+        competitors += int(competes)
+        if i in assigned and not repeated and not competes:
+            continue
+        provisional = False
+        if i in copies:
+            note = 'Same confirmed placement. Compare quality separately.'
+        elif i in incompatible:
+            note = 'Album-only peer with a different recording, title and incompatible duration.'
+        elif competes:
+            note = 'Can also match this file’s position. Compare both recordings.'
+        elif i in assigned:
+            note = 'Assigned to track ' + str(slots[assigned[i]][1]['position'])
+        elif any(weights[i]):
+            note = 'Unassigned with a possible placement.'
+        else:
+            reasons = []
+            exact = next((slot for slot in slots if slot[1]['id']==row.get('track')),None)
+            if not exact:
+                exact = next((slot for slot in slots if (str(slot[0]),str(slot[1]['position']))==(disc,number)),None)
+            if exact:
+                edge(row,release,exact,tolerance,rejected=reasons)
+                # Explain a compatible tagged slot outside the solver. Never
+                # change a weight, margin, placement, collision or witness.
+                d,t = exact
+                j = slot_numbers[t['id']]
+                provisional = bool(j not in occupied and j not in possible and not repeated
+                    and not any(w[j] for w in weights) and row.get('tag_disc')==str(d)
+                    and row.get('tag_position')==str(t['position']) and row.get('track')==t['id']
+                    and row.get('tag_release')==release['id'] and not row.get('tag_conflict')
+                    and not row.get('conflicting_totals') and row.get('duration') and t.get('length')
+                    and reasons and reasons[0] in ('Shared fingerprint needs independent recording evidence',
+                                                  'Multiple ISRCs require a qualifying fingerprint')
+                    and edge(dict(row,shared_slot=t['id']),release,exact,tolerance,inspect_only=True))
+                if provisional:
+                    possible.add(j)
+            note = reasons[0] if reasons else 'No compatible tagged position found.'
+        issues.append(dict(job=row['job'], disc=disc, number=number, repeated=repeated, provisional=provisional, note=note))
     run = numbering_run(rows, slots, assigned, weights, tolerance) if margin>0 and not collisions and not inversions else {}
-    return dict(numbering_run=run,pattern=pattern,isolated=isolated,release=release['id'], total=total, positions=positions, matched=len(assigned),
+    protected = [rows[i]['job'] for i in sorted(copies | incompatible)] if isolated else []
+    return dict(provisional_count=len(possible), potential_coverage=100*(len(assigned)+len(possible))//len(slots),
+                potential_positions=len(assigned)+len(possible), slot_check=slot_check, competitors=competitors, protected_jobs=protected, issues=issues, copy_count=len(copies), incompatible_count=len(incompatible),
+                focus_weight=weights[0][focus] if focus is not None else 0,
+                numbering_run=run,pattern=pattern,isolated=isolated,release=release['id'], total=total, positions=positions, matched=len(assigned),
                 gaps=len(slots)-len(assigned), unmatched=n-len(assigned),
                 coverage=100*len(assigned)//len(slots), collisions=collisions,
                 tied_rows=ties, order_breaks=inversions, margin=margin,
@@ -194,5 +378,61 @@ def rank(reports, summary):
                            else None)
         r['rank'] = index+1
         r['competing'] = r['separation']==0
+    names = {item['job']: item['name'] for item in summary.get('inputs', [])}
+    numbers = {item['job']: i for i,item in enumerate(summary.get('inputs', []), 1)}
+    for report in ordered:
+        for field in ('positions', 'issues'):
+            for entry in report.get(field, []):
+                entry['input'] = numbers.get(entry['job'])
+                if report.get('rank') == 1 or (field == 'issues' and entry.get('repeated')):
+                    entry['name'] = names.get(entry['job'])
     summary['editions'] = ordered
     return ordered
+
+
+
+def independent_anchor_positions(rows, release, policy, details, anchors):
+    """Solve the independent exact-slot subgraph without the current focus.
+
+    Eligibility is granted by pinned_neighbors, not this function. Retained
+    replay allowances are local to this subgraph. No new witness category,
+    guessed position, or dependent focus edge is introduced.
+    """
+    expected = {p['job']:p for p in details if p.get('recording')}
+    by_job = {r['job']:r for r in rows[1:] if r['job'] in expected}
+    slots = {(str(medium['position']),str(track['position'])):(medium['position'],track)
+             for medium in release['media'] for track in medium['tracks']}
+    tolerance = min(1000, identification_policy.limits(policy)['tolerance'],
+                    policy.get('IDENTIFY_DURATION_MS',2000))
+    edges = {}
+    used_recordings = Counter()
+    used_tracks = Counter()
+    for job, peer in by_job.items():
+        item = expected[job]
+        key = (item['disc'],item['position'])
+        slot = slots.get(key)
+        if not slot:
+            continue
+        track = slot[1]
+        if (track['id'] != item['track_id'] or track['recording']['id'] != item['recording_id']
+                or peer.get('track') != track['id']):
+            continue
+        anchor = anchors.get(job)
+        if anchor:
+            if anchor.get('track') != track['id']:
+                continue
+            candidate = dict(peer,retained_slot=track['id'])
+        elif peer.get('acoustic_complete') is True and peer.get('acoustic_ids') == [item['recording_id']]:
+            candidate = peer
+        else:
+            continue
+        if not edge(candidate,release,slot,tolerance):
+            continue
+        # Exact-track admission means each row has at most one edge. A
+        # collision is an unresolved assignment, not a vote for either row.
+        edges[job] = dict(disc=key[0],position=key[1],recording_id=item['recording_id'],
+                          track_id=track['id'],basis='retained_replay' if anchor else 'unique_acoustic')
+        used_recordings[item['recording_id']] += 1
+        used_tracks[track['id']] += 1
+    return {job:item for job,item in edges.items()
+            if used_recordings[item['recording_id']]==1 and used_tracks[item['track_id']]==1}

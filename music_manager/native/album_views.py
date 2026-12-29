@@ -32,6 +32,41 @@ def linked_reviews(config):
     return current,held
 
 
+def possible_reviews(rows, edition, config):
+    # Candidate evidence never participates in the availability or work counts.
+    from .models import ExternalIdentity, ReviewCandidate
+    missing = {r.pk:r for r in rows if not r.retained}
+    if not missing or edition.local_state:
+        return
+    ids = ExternalIdentity.objects.filter(provider='musicbrainz')
+    releases = list(ids.filter(kind='edition',entity_id=edition.pk).values_list('external_id',flat=True).distinct()[:2])
+    if len(releases)!=1 or not releases[0] or ids.filter(kind='edition',external_id=releases[0]).exclude(entity_id=edition.pk).exists():
+        return
+    slots = {(mid,missing[pk].disc,missing[pk].position):missing[pk] for mid,pk in
+             ids.filter(kind='track',entity_id__in=missing).values_list('external_id','entity_id') if mid}
+    if not slots:
+        return
+    current,held = linked_reviews(config)
+    candidates = ReviewCandidate.objects.filter(
+        Q(review_id__in=current.values('pk')) | Q(review_id__in=held.values('pk')),
+        review__job__step='identity_review', evidence__release_id=releases[0],
+        evidence__edition_match=True, evidence__placement_match=True,
+        evidence__track_id__in=[key[0] for key in slots]).order_by('review_id','pk')
+    for pk,e in candidates.values_list('review_id','evidence').iterator():
+        if e.get('manual_lookup') or not isinstance(e.get('track_id'),str) or any(
+                type(e.get(k)) is not int for k in ('disc','position')):
+            continue
+        row = slots.get((e['track_id'],e['disc'],e['position']))
+        if row:
+            if not hasattr(row,'possible_reviews'):
+                row.possible_reviews = []
+            if pk not in row.possible_reviews:
+                if len(row.possible_reviews)<3:
+                    row.possible_reviews.append(pk)
+                else:
+                    row.more_possible = True
+
+
 def edition_tracks(edition,config):
     """Availability and explicitly linked source work, not guessed placements."""
     eligible=Location.objects.filter(track_id=OuterRef('pk'),role='pre-share',
@@ -215,6 +250,7 @@ def detail(request,pk):
         for row in rows:row.playback=playback.get(selections.get(row.pk))
     
         review_details=page_reviews(rows,config)
+        possible_reviews(rows,edition,config)
         job_details=Job.objects.only('id','step','state').in_bulk(job_ids)
         for row in rows:
             row.pending_review=review_details.get(str(row.pk))

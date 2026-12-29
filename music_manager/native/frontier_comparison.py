@@ -1,0 +1,70 @@
+"""Reusable pre-ranking observations of complete fallback comparisons.
+
+Never store a winner, approval, cross-edition rank, or witness authorization.
+These are deterministic comparisons of one validated manifest against one
+exact source/album input, not independently acquired evidence.
+"""
+import json
+from .identification_evidence import ENGINE, digest
+from .identification_policy import snapshot
+
+VERSION=1
+# Bump when deterministic fallback inputs or candidate semantics change.
+# Engines 68 and 69 leave fallback comparison semantics unchanged.
+# Newly discovered primary release IDs are already bound in scope.
+PROJECTION_ENGINE=67 if ENGINE in (68, 69) else ENGINE
+MAX_REUSED=1024
+MAX_ITEM_BYTES=256*1024
+MAX_REUSED_BYTES=32*1024*1024
+
+
+def scope(config,data,rows,summary,*,frontier,primary,releases,recordings,suggestions,
+          seeds,variants,arrangements,common,expand):
+    return digest(dict(version=VERSION,engine=PROJECTION_ENGINE,frontier=frontier,
+        source=data['sha256'],tags=data['tags'],technical=data['technical'],
+        filename=data.get('filename'),disc=data.get('disc_evidence'),acoustic=data.get('acoustid'),
+        policy=snapshot(config),rows=rows,bases=summary.get('bases'),
+        conflicts=summary.get('conflicts'),context_limited=summary.get('context_limited'),
+        primary=sorted(primary),releases=sorted(releases),recordings=sorted(recordings),
+        suggestions=sorted(suggestions),seeds=sorted(seeds),variants=sorted(variants),
+        arrangements=sorted(arrangements),common=sorted(common),expand=expand))
+
+
+def encode(rid,scope,manifest,report,options,additional,profile,country,domestic,domestic_year):
+    # Only call before cross-edition conflict/rank or authorization evaluation.
+    if report.get('incomplete') or report.get('release')!=rid:
+        return {}
+    body=dict(version=VERSION,release=rid,scope=scope,manifest=manifest,report=report,options=options,additional=additional,
+              profile=profile,country=country,domestic=domestic,domestic_year=domestic_year)
+    # JSON round-trip freezes mutable candidate/report objects before ranking.
+    try:
+        serialized=json.dumps(body,sort_keys=True,separators=(',',':'),allow_nan=False)
+        if len(serialized.encode())>MAX_ITEM_BYTES:
+            return {}
+        result=json.loads(serialized)
+        result['digest']=digest(result)
+        return result
+    except (ValueError,TypeError):
+        return {}
+
+
+def validated(rid,scope,manifest,payload):
+    if not isinstance(payload,dict) or payload.get('version')!=VERSION or payload.get('release')!=rid or payload.get('scope')!=scope or payload.get('manifest')!=manifest:
+        return None
+    body={k:v for k,v in payload.items() if k!='digest'}
+    try:
+        if digest(body)!=payload.get('digest'):
+            return None
+        report=body['report']
+        if (report['release']!=rid or report['incomplete'] is not False
+                or not isinstance(body['options'],list) or not isinstance(body['additional'],list)):
+            return None
+        for option in body['options']+body['additional']:
+            if (option['release_id']!=rid or not option['context_only'] or not option['recording_fallback']
+                    or option['eligible'] or option.get('route') or option.get('decision_evidence')):
+                return None
+        if not isinstance(body['profile'],dict):
+            return None
+        return body
+    except (KeyError,ValueError,TypeError,AttributeError):
+        return None

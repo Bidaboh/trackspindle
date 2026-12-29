@@ -33,7 +33,34 @@ def claims(tags):
             result[field] = values.pop()
         elif values:
             result['multiple'].append(field)
+            result.setdefault('sets', {})[field] = sorted(values)
     return result
+
+
+def recording_codes(wanted, raw):
+    """Classify selected facts or one provider response without discarding malformed codes."""
+    if not isinstance(raw, (list, tuple)):
+        return 'Invalid'
+    if not raw:
+        return 'Missing'
+    codes = {canonical('isrc', v) for v in raw}
+    if '' in codes or not wanted:
+        return 'Invalid'
+    if codes == wanted:
+        return 'Exact'
+    return 'Overlapping' if codes & wanted else 'Disjoint'
+
+
+def recording_evidence(status, *, rival=False, present=False):
+    if rival and (present or status in ('Exact', 'Overlapping')):
+        return 'Contradictory'
+    if status == 'Inconsistent':
+        return 'Contradictory'
+    if status in ('Missing', 'Invalid'):
+        return 'Unknown'
+    if rival:
+        return 'Excluded' if status == 'Disjoint' else 'Unknown'
+    return {'Exact':'Confirmed', 'Overlapping':'Compatible', 'Disjoint':'Contradictory'}.get(status, 'Unknown')
 
 
 def searches(values):
@@ -47,29 +74,90 @@ def searches(values):
         yield 'release', [('catno',values['catalognumber']), ('label',values['label'])]
 
 
-def compare(values, release, rec):
-    labels = release.get('label-info') or []
-    pairs = [(canonical('label', item['label'].get('name')) if isinstance(item.get('label'),dict) else '',
-              canonical('catalognumber',item.get('catalog-number')))
-             for item in labels if isinstance(item,dict)] if isinstance(labels,list) else []
+def claimed(values, field):
+    if field in values.get('multiple', []):
+        return set(values.get('sets', {}).get(field, []))
+    return {values[field]} if values.get(field) else set()
+
+
+def unresolved(values, results):
+    """Only provider-confirmed label claims or exact recording ISRC sets can resolve multiplicity."""
+    multiple = values.get('multiple', [])
+    if not multiple:
+        return False
+    if values.get('invalid') or any(
+            field not in ('label', 'catalognumber', 'isrc') or len(claimed(values, field)) < 2
+            or results.get(field) != 'match' for field in multiple):
+        return True
+    return bool(claimed(values, 'label') and claimed(values, 'catalognumber')
+                and results.get('label and number') != 'match')
+
+
+def label_pairs(release):
+    rows = release.get('label-info')
+    if isinstance(rows, list):
+        for item in rows:
+            if isinstance(item, dict):
+                label = item.get('label')
+                yield (label.get('name') if isinstance(label, dict) else None,
+                       item.get('catalog-number'))
+
+
+def compare(values, release, rec, *, snapshot=None):
+    raw_pairs = list(label_pairs(release))
     codes = rec.get('isrcs')
-    expected = {'isrc': [canonical('isrc', v) for v in codes] if isinstance(codes,list) else [],
-                'barcode': [canonical('barcode', release.get('barcode'))],
-                'label': [a for a,b in pairs], 'catalognumber':[b for a,b in pairs]}
+    raw = {'isrc': codes if isinstance(codes, list) else [],
+           'barcode': [release.get('barcode')],
+           'label': [a for a,b in raw_pairs], 'catalognumber': [b for a,b in raw_pairs]}
     result = {}
-    for key, options in expected.items():
-        if key not in values:
+    for key, options in raw.items():
+        wanted = claimed(values, key)
+        if not wanted:
             continue
-        normalize = (lambda x: x.zfill(13)) if key == 'barcode' else str
-        known = {normalize(v) for v in options if v}
-        result[key] = 'missing' if not known else 'match' if normalize(values[key]) in known else 'different'
-    if result.get('label') == result.get('catalognumber') == 'match' and (
-            values['label'], values['catalognumber']) not in pairs:
-        result['label and number'] = 'different'
+        known = {canonical(key, v) for v in options} - {''}
+        if key == 'barcode':
+            known = {v.zfill(13) for v in known}
+        if not known:
+            result[key] = 'missing'
+        elif key == 'isrc' and len(wanted) > 1:
+            # Never union codes across recordings or ignore malformed extra codes.
+            relation = recording_codes(wanted, options)
+            result[key] = ('unverified' if key in values.get('invalid', []) else
+                           {'Exact':'match', 'Overlapping':'partial', 'Disjoint':'different'}.get(relation, 'unverified'))
+        elif key == 'barcode' and len(wanted) > 1:
+            result[key] = 'multiple'
+        elif wanted <= known:
+            result[key] = 'match'
+        else:
+            result[key] = 'partial' if wanted & known else 'different'
+
+    # FLAC stores independent lists. Never zip them, assume a Cartesian
+    # product or combine information from different releases.
+    labels = claimed(values, 'label')
+    numbers = claimed(values, 'catalognumber')
+    if labels and numbers and result.get('label') == result.get('catalognumber') == 'match':
+        pairs = ((canonical('label', a), canonical('catalognumber', b)) for a,b in raw_pairs)
+        linked = {(a,b) for a,b in pairs if a in labels and b in numbers}
+        if {a for a,b in linked} != labels or {b for a,b in linked} != numbers:
+            result['label and number'] = 'different'
+        elif {'label', 'catalognumber'}.intersection(values.get('multiple', [])):
+            result['label and number'] = 'match'
+
+    if snapshot is not None:
+        from .metadata_fields import safe_display
+        def display(value):
+            return (safe_display(value) or 'Withheld') if isinstance(value, str) and value else 'Unavailable'
+        for field in ('barcode', 'isrc'):
+            if (field in values.get('invalid', []) or field in values.get('multiple', [])
+                    or field in result and result[field] != 'match'):
+                snapshot[field] = [display(v) for v in raw[field] if v]
+        if ({'label', 'catalognumber'}.intersection(values.get('invalid', []) + values.get('multiple', []))
+                or any(result.get(k, 'match') != 'match' for k in ('label', 'catalognumber', 'label and number'))):
+            snapshot['pairs'] = [[display(a), display(b)] for a,b in raw_pairs]
     return result
 
 
-def credits(tags,release,track,recording):
+def credits(tags,release,track,recording, *, snapshot=None):
     def members(items):
         return {v['artist']['id'] for v in items or [] if isinstance(v,dict) and
                 isinstance(v.get('artist'),dict) and v['artist'].get('id')}
@@ -81,4 +169,6 @@ def credits(tags,release,track,recording):
         values={v.lower() for v in tags.get(key,[]) if v}
         if values:
             result[key]='missing' if not known else 'match' if values<=known else 'different'
+            if snapshot is not None and result[key] != 'match':
+                snapshot[key] = sorted(v for v in known if isinstance(v, str))
     return result

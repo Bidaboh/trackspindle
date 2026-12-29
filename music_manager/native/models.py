@@ -291,6 +291,9 @@ class Review(models.Model):
     held_location = models.ForeignKey('native.location', on_delete=models.PROTECT, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    diagnostic = models.JSONField(null=True, blank=True)
+    diagnostic_code = models.CharField(max_length=64, null=True, blank=True, db_index=True)
+    diagnostic_engine = models.PositiveIntegerField(null=True, blank=True, db_index=True)
 
     class Meta:
         indexes = [models.Index(fields=['state','-created_at','id'],name='native_review_order'), models.Index(fields=["state","created_at"], name='native_review_state')]
@@ -653,6 +656,9 @@ class IdentificationOutcome(models.Model):
     gates = models.JSONField(default=dict)
     initial_track = models.UUIDField(null=True)
     revised = models.BooleanField(default=False)
+    diagnostic = models.JSONField(null=True, blank=True)
+    diagnostic_code = models.CharField(max_length=64, null=True, blank=True, db_index=True)
+    diagnostic_engine = models.PositiveIntegerField(null=True, blank=True, db_index=True)
 
     class Meta:
         indexes = [models.Index(fields=['-created_at','job'],name='native_recent_decisions')]
@@ -709,3 +715,56 @@ class IdentityNotice(models.Model):
     reason = models.CharField(max_length=64)
     cursor = models.UUIDField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class IdentificationFrontierItem(models.Model):
+    """Current scheduling projection; immutable transitions live in Evidence.
+
+    Neither a completed request nor a historical comparison authorizes a
+    placement. The current attempt must still satisfy all applicable gates.
+    """
+    job = models.ForeignKey(Job, on_delete=models.PROTECT)
+    scope = models.CharField(max_length=64)
+    release_id = models.UUIDField()
+    state = models.CharField(max_length=24, default='unexamined')
+    cache_key = models.CharField(max_length=64, blank=True, default='')
+    manifest_digest = models.CharField(max_length=64, blank=True, default='')
+    reason = models.CharField(max_length=48, blank=True, default='')
+    exclusion_scope = models.CharField(max_length=64, blank=True, default='')
+    comparison_scope = models.CharField(max_length=64, blank=True, default='')
+    comparison = models.JSONField(default=dict, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    last_attempt = models.PositiveBigIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['job','scope','release_id'],
+                                               name='native_frontier_unique')]
+        indexes = [models.Index(fields=['job','scope','state','expires_at'],
+                                name='native_frontier_state')]
+
+
+class IdentificationHypothesis(models.Model):
+    """A scoped identity proposition, never a catalog entity or decision."""
+    job = models.ForeignKey(Job, on_delete=models.PROTECT)
+    source_sha256 = models.CharField(max_length=64)
+    axis = models.CharField(max_length=16)
+    namespace = models.CharField(max_length=16)
+    key = models.CharField(max_length=64)
+    identity = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['job','source_sha256','axis','namespace','key'],
+                                               name='native_hypothesis_key')]
+
+
+class IdentificationEvidenceLink(models.Model):
+    """Typed relationship to an immutable observation, not a positive vote."""
+    hypothesis = models.ForeignKey(IdentificationHypothesis, on_delete=models.PROTECT)
+    evidence = models.ForeignKey(Evidence, on_delete=models.PROTECT)
+    relation = models.CharField(max_length=24)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['hypothesis','evidence','relation'],
+                                               name='native_hypothesis_observation')]

@@ -63,9 +63,9 @@ Fresh installations of this source wait for a confirmed first start even if
 an older environment sets PROCESSING_AUTO_START=true. Existing installations
 keep their saved pause state. Keep false for the published alpha.1 image.
 
-### Alpha.2 and alpha.3 configuration
+### Alpha.2 through alpha.4 configuration
 
-For existing installations, follow the [upgrade plan](UPGRADING.md). See [alpha.3 changes](ALPHA-3.md) and [identification examples](FILE_IDENTIFICATION.md). Choose the image digest from the matching release manifest. The historical alpha.1 example below applies only to that version.
+For existing installations, follow the [upgrade plan](UPGRADING.md). See [alpha.4 changes](ALPHA-4.md) and [identification examples](FILE_IDENTIFICATION.md). Choose the image digest from the matching release manifest. The historical alpha.1 example below applies only to that version.
 
 | Choice | Initial setting |
 | --- | --- |
@@ -92,15 +92,22 @@ docker compose -p trackspindle-demo up -d --wait --wait-timeout 600 app
 docker compose -p trackspindle-demo logs --tail=100 app
 ```
 
-### Installing an alpha.2 or alpha.3 image
+### Installing an alpha.2, alpha.3 or alpha.4 image
 
-For a new installation from an approved alpha.2 or alpha.3 image, use compose.image.yaml with a private writable APP_CONFIG_HOST_PATH and nonzero PUID and PGID. Set MUSIC_MANAGER_IMAGE to the approved digest when published. For an isolated private preview that you already loaded locally, specify its exact local tag and use the command below without pulling an application image. Do not use the alpha.1 digest or its CLI provisioning instructions for later versions.
+For a new installation from an approved alpha.2, alpha.3 or alpha.4 image, use compose.image.yaml with a private writable APP_CONFIG_HOST_PATH and nonzero PUID and PGID. Set MUSIC_MANAGER_IMAGE to the approved digest when published. For an isolated private preview that you already loaded locally, specify its exact local tag and use the command below without pulling an application image. Do not use the alpha.1 digest or its CLI provisioning instructions for later versions.
 
 ```sh
 docker compose -f compose.image.yaml -p trackspindle-demo up -d --pull never --wait --wait-timeout 600 app
 ```
 
-This offline startup requires both images to be present, including postgres:17. For published images, pull the approved images first. Preserve the original mounts on an upgrade.
+The offline command requires both images to be present, including postgres:17. Preserve the original mounts on an upgrade.
+
+For a published alpha.4 installation, copy the full digest reference from the matching release manifest into `.env` as `MUSIC_MANAGER_IMAGE`. It should start with `ghcr.io/bidaboh/trackspindle@sha256:`. For a new installation with the supplied Compose file, run
+
+```sh
+docker compose -f compose.image.yaml -p trackspindle-demo pull
+docker compose -f compose.image.yaml -p trackspindle-demo up -d --wait --wait-timeout 600
+```
 
 ### Browser setup for this source
 

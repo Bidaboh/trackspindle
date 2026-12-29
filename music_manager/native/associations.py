@@ -8,7 +8,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
-from . import matching, pcm
+from . import identification_policy, matching, pcm
 from .album_context import digest
 from .metadata_fields import safe_display
 from .models import ApprovedAssociation, Control, Event, Evidence, MaintenanceEvent, ReviewDecision
@@ -106,6 +106,7 @@ def annotate(options, data, config=None):
     if derived:
         key,extra=next(iter(derived.items()))
         if not any(target(option)==key for option in options) and scoped.filter(pk=hits[key][0]).exists():
+            identification_policy.assess_local([extra], data, config)
             options.append(extra)
     if config and hits and not derived and not any(target(option) in hits for option in options):
         from . import identity, local_identity
@@ -126,6 +127,8 @@ def annotate(options, data, config=None):
             except (ValueError,OSError,identity.release_pages.DiscoveryError):
                 pass
         if extra and applicable.filter(pk=hits[key][0],target=key).exists():
+            if extra.get('local_track_id'):
+                identification_policy.assess_local([extra], data, config)
             options.append(extra)
     for option in options:
         if hit := hits.get(target(option)):

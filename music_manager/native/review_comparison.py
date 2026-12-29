@@ -1,7 +1,9 @@
 """Presentation of recorded placement evidence. Never used to select a winner."""
+from collections import Counter
+import re
 from urllib.parse import urlsplit
 
-from django.db.models import Case, Count, F, Q, When, Window
+from django.db.models import Case, Count, F, Func, Q, When, Window
 from django.db.models.functions import RowNumber
 
 from . import identity, matching, metadata_fields, tag_adapter
@@ -36,8 +38,22 @@ def visible_tags(analysis):
     return {key:values for key,values in tags.items()
             if (key in tag_adapter.NORMALIZED_FIELDS or key in {
                 'movement','work','work_id','conductor','composer','originalyear','compilation',
-                'edition_version','language','alternatealbum','discsubtitle','acoustid_id','media'}) and isinstance(values,list) and values
+                'edition_version','language','alternatealbum','discsubtitle','acoustid_id','media','barcode'}) and isinstance(values,list) and values
             and all(metadata_fields.safe_display(v) for v in values)}
+
+
+def field_label(key):
+    spec = metadata_fields.FIELDS.get(key)
+    if spec:
+        return {'lossless_check': 'Lossless check', 'tracktotal': 'Total tracks on disc'}.get(key, spec.label)
+    return {'work_id': 'Work ID', 'edition_version': 'Edition version',
+            'alternatealbum': 'Alternate album', 'label and number': 'Label and catalog number',
+            'movement': 'Movement'}.get(key, key.replace('_', ' '))
+
+
+def tag_rows(visible):
+    for key, values in visible.items():
+        yield key, field_label(key), values
 
 
 def rejected_releases(payload):
@@ -100,12 +116,245 @@ def topic_expression():
                          Value('missing')),output_field=CharField())
 
 
-def explain(candidate, analysis, scores):
+MB_FIELDS = {
+    'musicbrainz_albumid': 'MusicBrainz release',
+    'musicbrainz_recordingid': 'MusicBrainz recording',
+    'musicbrainz_releasetrackid': 'MusicBrainz release track',
+    'musicbrainz_trackid': 'MusicBrainz track',
+}
+
+
+def identifier_disagreements(evidence, tags):
+    """Use the saved comparison, never today's catalog or internal UUIDs."""
+    def ids(values):
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, (list, tuple)):
+            return set()
+        return {v.casefold() for v in values if isinstance(v, str) and v}
+
+    if evidence.get('local_track_id'):
+        # Local comparisons used every mapped recording, but only a unique
+        # recording ID can be stored. Prefer the original field-level result.
+        recorded = [evidence.get(key) for key in ('conflicts', 'mismatches')]
+        names = [label for field, label in MB_FIELDS.items()
+                 if any(isinstance(keys, list) and field in keys for keys in recorded)]
+        if names:
+            return names
+        releases = ids(evidence.get('catalog_releases') or [])
+        recordings = ids([evidence.get('evidence_recording_id')])
+        tracks = ids(evidence.get('catalog_tracks') or [])
+    else:
+        releases = ids([evidence.get('release_id')])
+        recordings = ids([evidence.get('recording_id')])
+        tracks = ids([evidence.get('track_id')])
+
+    # Picard's track ID may identify the recording or the release track.
+    # Incomplete historical mappings cannot prove which field disagreed.
+    expected = {
+        'musicbrainz_albumid': releases,
+        'musicbrainz_recordingid': recordings,
+        'musicbrainz_releasetrackid': tracks,
+        'musicbrainz_trackid': tracks | recordings if tracks and recordings else set(),
+    }
+    return [label for field, label in MB_FIELDS.items()
+            if expected[field] and ids(tags.get(field) or []) - expected[field]]
+
+
+def identifier_details(candidate, analysis):
+    """Render only the source and comparisons saved at decision time."""
+    evidence = candidate.evidence
+    claims = analysis.get('identifiers') or {}
+    multiple = claims.get('multiple') or []
+    invalid = evidence.get('invalid_identifiers') or claims.get('invalid') or []
+    statuses = evidence.get('identifiers') or {}
+    saved = evidence.get('identifier_values') or {}
+    local = bool(evidence.get('local_track_id'))
+    visible = visible_tags(analysis)
+    rows = []
+    notes = []
+
+    def display(values):
+        return [metadata_fields.safe_display(v) or 'Withheld' for v in values if v]
+
+    def add(key, other, result):
+        source = visible.get(key, ['Withheld'] if (analysis.get('tags') or {}).get(key) else [])
+        rows.append((field_label(key), source, display(other), result))
+
+    for key in ('label', 'catalognumber', 'barcode', 'isrc'):
+        status = statuses.get(key)
+        if (key not in multiple and key not in invalid and key not in saved
+                and status in (None, 'match') and not (
+                    key in ('label', 'catalognumber') and 'pairs' in saved and key in visible)):
+            continue
+        other = saved.get(key, [])
+        if key in ('label', 'catalognumber') and 'pairs' in saved:
+            index = 0 if key == 'label' else 1
+            other = list(dict.fromkeys(pair[index] for pair in saved['pairs']))
+        result = {'partial': 'Only some values match', 'different': 'Different',
+                  'missing': 'Missing evidence', 'multiple': 'Multiple values require review',
+                  'unverified': 'Requires provider comparison', 'match': 'Matches'}.get(
+                      status, 'Comparison unavailable')
+        if key == 'isrc' and evidence.get('isrc_set_match'):
+            result = 'Exact set match'
+        elif key == 'isrc' and status == 'partial':
+            result = 'Overlapping sets with extra or missing codes'
+        add(key, other, 'Invalid value present' if key in invalid else result)
+    for key in ('musicbrainz_artistid', 'musicbrainz_albumartistid', 'musicbrainz_releasegroupid'):
+        if statuses.get(key) in ('different', 'missing'):
+            add(key, saved.get(key, []), 'Different' if statuses[key] == 'different' else 'Missing evidence')
+    if saved.get('pairs'):
+        candidate.label_pairs = [display(pair) for pair in saved['pairs']]
+    if statuses.get('label and number') == 'different':
+        notes.append('The labels and catalog numbers appear separately, but the release does not link all of them.')
+    elif statuses.get('label and number') == 'match':
+        notes.append('The release links every supplied label and catalog number.')
+    if 'barcode' in multiple:
+        notes.append('Distinct barcodes require manual review.')
+    if 'isrc' in multiple and not local:
+        if evidence.get('isrc_set_match'):
+            notes.append('Every ISRC matches the same MusicBrainz recording. Order and repeated codes do not matter.')
+            if evidence.get('shared_basis') == 'album':
+                notes.append('Two or more independently supported tracks on the same disc corroborate this position. The acoustic match is shared.')
+            elif evidence.get('shared_basis') == 'timing':
+                notes.append('The tagged slot, exact ISRC set and recording durations support this placement. Other recordings lack ISRCs.')
+            elif evidence.get('shared_resolution'):
+                notes.append('The tagged track and disjoint ISRCs on the other recordings resolved the shared fingerprint.')
+            elif not evidence.get('isrc_corroborated'):
+                notes.append('The ISRC set alone cannot settle the acoustic recording comparison.')
+        elif statuses.get('isrc') == 'multiple':
+            notes.append('This earlier analysis required review of multiple ISRCs even when the lists agreed.')
+        else:
+            notes.append('The complete ISRC set could not be confirmed on one recording.')
+    if local and evidence.get('catalog_isrc'):
+        notes.append('Catalog ISRC comparison · ' + evidence['catalog_isrc'] +
+                     (' · protected manual values' if evidence.get('catalog_isrc_manual') else ''))
+    if local and multiple:
+        notes.append('Local catalog fields alone cannot confirm multiple identifiers.')
+    elif multiple and not saved:
+        notes.append('The original provider values were not saved. Multiple values alone do not prove a mismatch.')
+    if evidence.get('id_conflict'):
+        for field, key, catalog in (
+                ('musicbrainz_albumid', 'release_id', 'catalog_releases'),
+                ('musicbrainz_recordingid', 'recording_id', 'evidence_recording_id'),
+                ('musicbrainz_releasetrackid', 'track_id', 'catalog_tracks')):
+            if field in visible:
+                value = evidence.get(catalog if local else key) or []
+                add(field, value if isinstance(value, list) else [value], 'Compare IDs')
+        if 'musicbrainz_trackid' in visible:
+            add('musicbrainz_trackid', [evidence.get('evidence_recording_id') if local else evidence.get('recording_id')]
+                + ((evidence.get('catalog_tracks') or []) if local else [evidence.get('track_id')]), 'Compare IDs')
+    candidate.identifier_rows = rows
+    candidate.identifier_notes = notes
+    candidate.identifier_source = 'Local catalog' if local else 'MusicBrainz'
+
+
+def version_details(candidate, analysis):
+    """Describe the saved decision without reclassifying historical evidence."""
+    evidence = candidate.evidence
+    sources = evidence.get('version_sources')
+    legacy = not isinstance(sources, list)
+    sources = [] if legacy else sources
+    notes = []
+    if legacy:
+        notes.append('This earlier decision did not record which comparison triggered the warning. '
+                     'The available values are shown below.')
+    if 'tag' in sources:
+        notes.append('The embedded title and placement describe different versions.')
+    if 'filename' in sources:
+        notes.append('The filename title and placement describe different versions.')
+    difference = evidence.get('mix_difference')
+    if difference=='extra_credit':
+        notes.append({
+            'corroborated':'The MusicBrainz remixer relationship explains the extra credit. Verify the version before approval.',
+            'different':'The linked remixer does not explain the extra credit.',
+            'multiple':'Multiple linked remixers prevent a unique credit match.',
+            'delayed':'MusicBrainz deferred the remixer lookup.',
+            'unavailable':'Remixer details could not be validated.',
+            'missing':'No MusicBrainz remixer relationship was returned.',
+        }.get(evidence.get('remixer_evidence'),'One title includes extra words before the same mix name. Confirm the remixer separately.'))
+    elif difference=='mix_type':
+        notes.append('Mix, remix and dub can refer to different recordings. Check the exact version.')
+    elif difference=='mix_name':
+        notes.append('The mix names differ. Verify both the remixer and the named version.')
+    if evidence.get('remix_relation') in ('expanded credit','expanded initials'):
+        notes.append('The remixer tag explains the expanded credit. Check the mix name, both durations and competing recordings.')
+    elif evidence.get('remix_relation') == 'remix hyphen':
+        notes.append('The same remixer appears with remix and re-mix. Check the credit, fingerprint and both durations.')
+    elif evidence.get('remix_relation') == 'remixer word order':
+        notes.append('The same embedded remixer appears before or after the remix label. '
+                     'Compare the base title and recording evidence.')
+    elif evidence.get('remix_credit'):
+        notes.append('The same credit appears with different initials or mix terminology. ' +
+                     ('The recording IDs, ISRC, fingerprint, timing and placement corroborate the wording.'
+                      if evidence.get('remix_exception') else 'The saved comparison still requires review.'))
+    elif evidence.get('remix_spelling'):
+        if evidence.get('remix_exception'):
+            notes.append('Only one letter differs in the mix name. The remixer credit, IDs, fingerprint, timing and tracklist support the same mix.')
+        else:
+            notes.append('The mix names differ by one letter. The evidence did not clear the version warning. Compare both titles before deciding.')
+    elif evidence.get('remix_exception'):
+        notes.append('The two remix names agree with the recording and placement IDs, fingerprint, ISRC evidence, timing and tracklist.')
+    elif evidence.get('remix_alias'):
+        notes.append('These may be alternate names for one remix. The analysis did not clear the version warning.')
+    elif 'recording' in sources:
+        notes.append('The original comparison flagged different version descriptions on the release track and recording.')
+    if 'omission' in sources:
+        notes.append('The filename omits the version shown in both the embedded title and placement. '
+                     'This remains a filename difference.')
+    if evidence.get('version_conflict'):
+        notes.append('The embedded version tag conflicts with another version claim.')
+
+    rows = []
+    def add(label, value):
+        if value:
+            rows.append((label, metadata_fields.safe_display(value) or 'Withheld'))
+
+    tags = analysis.get('tags') or {}
+    for value in tags.get('title') or []:
+        add('Embedded title', value)
+    if evidence.get('version_conflict') or legacy:
+        for value in tags.get('edition_version') or []:
+            add('Embedded version', value)
+    if legacy or 'filename' in sources or 'omission' in sources:
+        hints = analysis.get('filename') or {}
+        hint = hints.get('title_hint')
+        add('Parsed filename title', hint)
+        if legacy and metadata_fields.safe_display(hint):
+            for phrase in hints.get('versions') or []:
+                add('Saved filename description', phrase)
+    local = bool(evidence.get('local_track_id'))
+    add('Catalog track' if local else 'MusicBrainz release track', (evidence.get('text') or {}).get('title'))
+    add('Catalog recording' if local else 'MusicBrainz recording', evidence.get('version_recording_title'))
+    candidate.version_notes = notes
+    candidate.version_rows = rows
+    # Only split titles that passed the same privacy filter as the original rows.
+    parsed = [(label, matching.mix_parts(value)) for label, value in rows
+              if label not in ('Embedded version', 'Saved filename description')]
+    if len(parsed) >= 2 and all(parts for _, parts in parsed):
+        keys = ('base', 'credit', 'name', 'term')
+        changed = {k for k in keys if len({p[k] for _, p in parsed}) > 1}
+        candidate.mix_rows = [(label, [(parts[k] or '—', k in changed) for k in keys])
+                              for label, parts in parsed]
+        candidate.mix_differences = [label for k, label in zip(
+            keys, ('base title', 'credit or wording', 'quoted name', 'mix type')) if k in changed]
+        if not local:
+            candidate.mix_hint = matching.remix_relation(
+                candidate.visible_text.get('artist', ''), candidate.visible_text.get('title'),
+                metadata_fields.safe_display(evidence.get('version_recording_title')) or '',
+                tags.get('remixer'))
+
+
+def explain(candidate, analysis, scores, *, details=True):
     evidence = candidate.evidence
     mid=evidence.get('recording_id') or evidence.get('evidence_recording_id')
     candidate.acoustic_score=scores.get(mid)
     tags = analysis.get('tags') or {}
     text = evidence.get('text') or {}
+    credit = evidence.get('credit_comparison') or {}
+    if details and credit:
+        candidate.artist_source = credit.get('source_names') or visible_tags(analysis).get('artist', [])
+        candidate.credit_status = credit.get('status')
     candidate.visible_text={key:metadata_fields.safe_display(value) or 'Withheld'
                             for key,value in text.items() if key in FIELDS and value}
     fields = []
@@ -115,6 +364,11 @@ def explain(candidate, analysis, scores):
         proposed = text.get(key)
         if not values or not proposed:
             status = 'Missing evidence'
+        elif key == 'artist' and credit.get('status') == 'equivalent':
+            status = 'Equivalent credit'
+        elif key == 'artist' and credit.get('status') == 'contradictory':
+            status = 'Different'
+            conflicts.append(label)
         elif key == 'album' and evidence.get('type_alias') and len(set(values)) == 1:
             status = 'Matches release type'
         elif len(set(values)) != 1 or matching.compare_tag(key, values[0], proposed) is not True:
@@ -126,6 +380,16 @@ def explain(candidate, analysis, scores):
         fields.append((label, visible, candidate.visible_text.get(key), status))
     if evidence.get('totals_conflict'):
         conflicts.append('Disc or track total')
+    if evidence.get('total_scope'):
+        for key,label,count in (('tracktotal','Tracks on disc','track_count'),('disctotal','Discs','disc_count')):
+            values = tags.get(key) or []
+            proposed = evidence.get(count)
+            if not values or not proposed:
+                continue
+            status = 'Matches' if all(matching.number_key(v)==str(proposed) for v in values) else 'Different'
+            if key=='tracktotal' and evidence.get('total_scope')=='whole_release':
+                status = 'Album total confirmed' if evidence.get('whole_release_total') else 'Album total only'
+            fields.append((label,[metadata_fields.safe_display(v) or 'Withheld' for v in values],str(proposed),status))
     if evidence.get('recording_conflict'):
         conflicts.append('AcoustID recording')
     if evidence.get('assignment_tied'):
@@ -134,18 +398,13 @@ def explain(candidate, analysis, scores):
         conflicts.append('Version descriptions')
     for field,status in evidence.get('identifiers',{}).items():
         if status=='different':
-            conflicts.append(field.capitalize())
+            conflicts.append(field_label(field))
+        elif status in ('partial', 'multiple', 'unverified'):
+            conflicts.append(field_label(field) + ' needs review')
     if evidence.get('id_conflict'):
-        disagreements = []
-        for key,label,fields in (
-                ('musicbrainz_albumid','release',('release_id',)),
-                ('musicbrainz_recordingid','recording',('recording_id',)),
-                ('musicbrainz_releasetrackid','release track',('track_id',)),
-                ('musicbrainz_trackid','track',('track_id','recording_id'))):
-            if any(str(v).lower() not in {evidence.get(f) for f in fields}
-                   for v in tags.get(key,[]) if v):
-                disagreements.append('MusicBrainz '+label)
-        conflicts.extend(disagreements or ['MusicBrainz identifiers'])
+        conflicts.extend(identifier_disagreements(evidence, tags) or ['MusicBrainz identifiers'])
+    if evidence.get('invalid_identifiers'):
+        conflicts.append('Invalid identifier evidence')
     if evidence.get('conflicting_tags'):
         conflicts.append('Multiple tag values or invalid identifiers')
     delta = evidence.get('duration_delta_ms')
@@ -159,23 +418,37 @@ def explain(candidate, analysis, scores):
     if evidence.get('version_conflict'):
         conflicts.append('Embedded version')
     if evidence.get('code_conflict') and not (evidence.get('totals_conflict') or
-            'different' in evidence.get('identifiers',{}).values()):
+            any(v in ('different', 'partial', 'multiple', 'unverified')
+                for v in evidence.get('identifiers',{}).values())):
         conflicts.append('Conflicting identifier evidence')
     for key in evidence.get('conflicts') or []:
         if isinstance(key,str):
-            conflicts.append(FIELDS.get(key, 'Catalog evidence'))
+            conflicts.append(MB_FIELDS.get(key) or FIELDS.get(key, 'Catalog evidence'))
     conflicts = list(dict.fromkeys(conflicts))
     basic = {label for label,_,_,status in fields if status=='Different'}
     # Diagnostic labels have no invented provider values. Keep missing facts
     # separate from positive contradictions and filename-only hints.
     candidate.extra_checks = [label for label in conflicts if label not in basic]
-    candidate.missing_checks = [key.capitalize() for key,value in evidence.get('identifiers',{}).items()
+    if details:
+        candidate.identifier_statuses = [(field_label(k), v) for k,v in evidence.get('identifiers', {}).items()]
+        if (evidence.get('id_conflict') or evidence.get('code_conflict') or evidence.get('identifier_values')
+                or evidence.get('invalid_identifiers') or (analysis.get('identifiers') or {}).get('multiple')):
+            identifier_details(candidate, analysis)
+            candidate.identifier_checks = {
+                'Conflicting identifier evidence', 'Invalid identifier evidence', 'MusicBrainz identifiers',
+                'Label and catalog number', *MB_FIELDS.values(),
+                *(row[0] for row in candidate.identifier_rows),
+                *(row[0] + ' needs review' for row in candidate.identifier_rows),
+            }
+    candidate.missing_checks = [field_label(key) for key,value in evidence.get('identifiers',{}).items()
                                 if value=='missing']
     if delta is None:
         candidate.missing_checks.append('Duration')
     from .identification_routes import descriptive_field
     candidate.description_field = evidence.get('description_field') or descriptive_field(evidence,tags)
     candidate.version_warning = 'Version descriptions' in conflicts or 'Embedded version' in conflicts
+    if details and (candidate.version_warning or evidence.get('version_sources')):
+        version_details(candidate, analysis)
     candidate.position_warning = bool({'Disc','Track','Disc or track total'} & set(conflicts))
     candidate.edition_warning = bool(evidence.get('id_conflict') or evidence.get('code_conflict')
                                      or {'Album','Country','Release date','Album artist'} & set(conflicts))
@@ -187,12 +460,20 @@ def explain(candidate, analysis, scores):
     candidate.comparison = fields
     candidate.conflicts = conflicts
     candidate.delta = delta
-    candidate.agreements = sum(s in ('Matches','Matches release type') for _,_,_,s in fields)
+    candidate.agreements = sum(s in ('Matches','Matches release type','Equivalent credit') for _,_,_,s in fields)
     if evidence.get('association'):
         identifiers.append('saved suggestion')
     if evidence.get('same_cover'):
         identifiers.append('same cover bytes (supplementary)')
     candidate.identifier_matches = identifiers
+    candidate.mb_matches = sum(bool(evidence.get(key)) for key in
+                               ('recording_match', 'placement_match', 'edition_match'))
+    candidate.recording_support = bool(
+        candidate.mb_matches == 3 and evidence.get('unique_acoustic')
+        and (candidate.acoustic_score or 0) >= .95 and (evidence.get('identifiers') or {}).get('isrc') == 'match'
+        and not any(evidence.get(k) for k in ('id_conflict', 'recording_conflict', 'code_conflict',
+                                              'outside_tolerance', 'conflicting_tags', 'version_conflict'))
+        and delta is not None and delta <= 1000 and set(conflicts) <= {'Version descriptions'})
     candidate.origin = METHODS.get(evidence.get('method'),
         'Local catalog' if evidence.get('local_track_id') else 'MusicBrainz')
 
@@ -205,19 +486,336 @@ POSITIONS = ('disc', 'position')
 UUID_PATTERN = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 
-def grouped_candidates(choices):
-    """Keep one actual ranked row per complete placement before paging."""
+PLACEMENT_KEYS = LOCAL_KEYS + PROVIDER_KEYS + POSITIONS
+_ABSENT = object()
 
+
+def placement_key(evidence):
+    """Mirror the window partition, including absent versus JSON null."""
+    if not isinstance(evidence, dict):
+        return None
+    required = LOCAL_KEYS if 'local_track_id' in evidence else PROVIDER_KEYS
+    if not all(identity.valid_external_id(evidence.get(key)) for key in required):
+        return None
+    if not all(re.fullmatch(r'[1-9][0-9]*', str(evidence.get(k))) for k in POSITIONS):
+        return None
+    link = evidence.get('provider_link')
+    if isinstance(link, dict) and required == LOCAL_KEYS and all(
+            re.fullmatch(UUID_PATTERN, str(link.get(k, ''))) for k in PROVIDER_KEYS):
+        evidence = {**link, **{k:evidence[k] for k in POSITIONS}}
+    values = tuple(evidence.get(k, _ABSENT) for k in PLACEMENT_KEYS)
+    if any(isinstance(value, (dict, list)) for value in values):
+        return None
+    return values
+
+
+def competition_rows(analysis, result):
+    from .identification_routes import explicit_recording
+    proof = (analysis.get('album_context') or {}).get('acoustic_comparison') or {}
+    deltas = [r['delta'] for r in proof.get('rows', {}).values() if r.get('delta') is not None]
+    closest = min(deltas, default=None)
+    for mid, score in result['hits'].items():
+        row = proof.get('rows', {}).get(mid, {})
+        yield dict(mid=mid, score=score, top=mid in result['top'],
+                   embedded=explicit_recording(analysis.get('tags') or {}, mid),
+                   mapped=mid in proof.get('mapped', []),
+                   slots=proof.get('slots', {}).get(mid, []), compared='slots' in proof,
+                   closest=closest is not None and row.get('delta') == closest,
+                   excluded=bool(proof.get('resolved') and mid != proof.get('target') and row.get('isrc') == 'Disjoint'),
+                   assessment=acoustic_assessment(proof, mid, row),
+                   **row)
+
+
+def acoustic_assessment(proof, mid, row):
+    if not row:
+        return 'Incomplete comparison'
+    if mid == proof.get('target'):
+        if proof.get('resolved'):
+            return 'Strong recording support'
+        return 'Tagged recording' if row.get('isrc') != 'Exact' else 'Tagged recording · exact ISRCs'
+    if mid in proof.get('slots', {}):
+        return 'Also on tagged edition'
+    return {'Missing':'Unknown ISRCs', 'Invalid':'Invalid ISRC data',
+            'Disjoint':'Separate ISRC set', 'Overlapping':'Shares ISRCs',
+            'Exact':'Same ISRC set'}.get(row.get('isrc'), 'Unknown')
+
+
+def check_state(result):
+    if result in ('Confirmed', 'Matches', 'Assigned', 'Within tolerance', 'Exact set',
+                  'Resolved by independent evidence', 'Unique'):
+        return 'Passed'
+    if result in ('Outside tolerance', 'Conflicting', 'Tied'):
+        return 'Failed'
+    if result.startswith('Waiting'):
+        return 'Waiting'
+    return 'Unresolved'
+
+
+def automatic_checks(candidate, analysis, result):
+    """Describe saved checks, without applying a newer policy to a historical review."""
+    from . import acoustid, identification_routes
+    e = candidate.evidence
+    group = analysis.get('album_context') or {}
+    mid = e.get('recording_id') or e.get('evidence_recording_id')
+    kind = e.get('acoustic_class') or acoustid.classification(result, mid)
+    candidate.acoustic_class = kind
+    candidate.acoustic_mid = mid if mid in result['hits'] else ''
+    candidate.blockers = []
+    candidate.checks = []
+    if e.get('manual_lookup') or e.get('method') in ('manual_catalog','manual_local'):
+        return
+    if e.get('isrc_set_match'):
+        embedded = e.get('explicit_recording', identification_routes.explicit_recording(
+            analysis.get('tags') or {}, mid))
+        candidate.checks = [
+            ('Recording ID', 'Confirmed' if embedded else 'Missing or ambiguous'),
+            ('Release ID', 'Matches' if e.get('edition_match') else 'Unconfirmed'),
+            ('Release-track ID', 'Matches' if e.get('placement_match') else 'Unconfirmed'),
+            ('Recording ISRCs', 'Exact set'),
+            ('Acoustic evidence', 'Resolved by independent evidence' if e.get('shared_resolution') else kind),
+            ('Album assignment', 'Tied' if e.get('assignment_tied') else
+             'Assigned' if e.get('joint_assignment') else
+             'Waiting for acoustic resolution' if e.get('assignment_waiting') else 'Unconfirmed'),
+            ('Duration', 'Unavailable' if candidate.delta is None else
+             'Outside tolerance' if e.get('outside_tolerance') else 'Within tolerance')]
+        if e.get('slot_check'):
+            candidate.checks.append(('Tagged position', {
+                'unopposed':'No competing file in this comparison. Check recording evidence separately.',
+                'contested':'Another file claims or could fill this position.',
+                'incompatible':'The tagged position lacks independent support.',
+            }.get(e['slot_check'],'Unconfirmed')))
+        candidate.checks = [(name, value, check_state(value)) for name, value in candidate.checks]
+        proof = group.get('acoustic_comparison') or {}
+        if (proof.get('target') == mid and proof.get('track') == e.get('track_id')
+                and proof.get('release') == e.get('release_id')):
+            selected = proof.get('rows', {}).get(mid, {})
+            candidate.recording_delta = selected.get('delta')
+            candidate.unknown_codes = len(proof.get('unknown_codes', []))
+            candidate.only_slot = len(proof.get('slots', {}).get(mid, [])) == 1 and len(proof['slots']) == 1
+            candidate.strong_slot = bool(proof.get('resolved') and embedded and e.get('edition_match') and e.get('placement_match')
+                and selected.get('isrc') == 'Exact' and selected.get('artist_match')
+                and selected.get('title_match') == 'same' and candidate.only_slot
+                and not candidate.conflicts and not candidate.gaps and not proof.get('catalog_conflict')
+                and not e.get('filename_conflicts') and not e.get('outside_tolerance'))
+        if (not e.get('isrc_corroborated') and not e.get('shared_resolution')
+                and group.get('profile') not in ('custom','strict','review')):
+            if not embedded:
+                candidate.blockers.append('Confirm the embedded recording ID.')
+            if kind in ('Shared', 'Dominant'):
+                issues = (proof.get('issues') if proof.get('target') == mid and
+                          proof.get('track') == e.get('track_id') and proof.get('release') == e.get('release_id') else [])
+                candidate.blockers.append(e.get('acoustic_block') or ' '.join(issues or []) or
+                    f"{len(result['hits'])} recordings qualify. The fingerprint does not uniquely identify this recording.")
+            elif kind == 'Conflicting':
+                candidate.blockers.append('The proposed recording is outside the qualifying acoustic matches.')
+            elif kind == 'Unavailable':
+                candidate.blockers.append(e.get('acoustic_block') or 'No qualifying acoustic match was recorded.')
+    if e.get('total_scope') == 'whole_release':
+        candidate.checks.append(('Track count','Whole release confirmed' if e.get('whole_release_total')
+                                 else 'Matches the album total only','Passed' if e.get('whole_release_total') else 'Unresolved'))
+    if e.get('repeated_guest'):
+        candidate.checks.append(('Guest credit','Recording repeats the credited guest','Passed'))
+    if e.get('arrangement_suggestion'):
+        candidate.blockers.append('Found using a shorter title. Confirm the arrangement and release manually.')
+    reason = e.get('automatic_block')
+    if reason and reason not in candidate.blockers and (not candidate.blockers or not reason.startswith(('Multiple recordings qualify', 'The ISRC sets match'))):
+        candidate.blockers.append(reason)
+    if not reason:
+        for key, message in (('id_conflict','Conflicting MusicBrainz identifiers'),
+                             ('recording_conflict','Acoustic recording conflict'),
+                             ('outside_tolerance','Duration outside tolerance'),
+                             ('assignment_tied','Tied album assignment'),
+                             ('totals_conflict','Disc or track totals differ'),
+                             ('invalid_identifiers','Invalid identifier values')):
+            if e.get(key) and not (key == 'recording_conflict' and kind == 'Conflicting' and candidate.blockers):
+                candidate.blockers.append(message)
+        if e.get('version_conflict') or e.get('title_relation') == 'version difference':
+            candidate.blockers.append('Version descriptions need review.')
+        if e.get('identifier_disagreement', e.get('code_conflict') and not e.get('totals_conflict')):
+            candidate.blockers.append('Catalog identifiers need provider comparison.' if e.get('local_track_id')
+                                      else 'Unresolved recording or release identifiers.')
+        if e.get('conflicting_tags'):
+            candidate.blockers.append('The source contains competing tag claims.')
+        if e.get('mismatches') and not e.get('id_conflict'):
+            candidate.blockers.append('Embedded fields disagree with this placement.')
+        if e.get('isrc_set_match') and group.get('profile') in ('custom','strict'):
+            candidate.blockers.append('This profile requires review of multiple ISRCs.')
+    if group.get('profile') == 'review' and not reason:
+        candidate.blockers.append('Review everything requires a manual decision.')
+
+
+def identification_summary(candidate, analysis):
+    """Describe the inspected record only. Never change saved conflicts or rank."""
+    evidence = candidate.evidence
+    if candidate.blockers and not candidate.conflicts:
+        label = candidate.blockers[0]
+    elif evidence.get('remix_exception'):
+        label = 'Corroborated remix spelling' if evidence.get('remix_spelling') else 'Corroborated remix names'
+    elif (candidate.conflicts == ['Version descriptions'] and
+          getattr(candidate, 'mix_hint', '') in ('initials', 'terminology', 'initials and terminology')):
+        label = 'Check remixer ' + candidate.mix_hint
+    elif candidate.conflicts == ['Version descriptions'] and (
+            evidence.get('remix_spelling') or matching.remix_spelling(
+                (evidence.get('text') or {}).get('title'), evidence.get('version_recording_title'),
+                (analysis.get('tags') or {}).get('remixer'))):
+        label = 'Possible spelling difference · check the mix name'
+        if (not candidate.gaps and evidence.get('unique_acoustic')
+                and (candidate.acoustic_score or 0) >= .95 and evidence.get('recording_match')
+                and evidence.get('edition_match') and evidence.get('placement_match')
+                and evidence.get('joint_assignment') and not evidence.get('assignment_tied')
+                and (evidence.get('identifiers') or {}).get('isrc') == 'match'
+                and candidate.delta is not None and candidate.delta <= 1000):
+            label = 'Strong recording support · check the mix spelling'
+    elif candidate.conflicts:
+        label = 'Check ' + ', '.join(candidate.conflicts)
+    elif candidate.gaps:
+        label = 'Incomplete comparison'
+    elif (evidence.get('unique_acoustic') and evidence.get('recording_match')
+          and evidence.get('edition_match') and evidence.get('placement_match')
+          and evidence.get('joint_assignment') and not evidence.get('assignment_tied')
+          and not evidence.get('review_only_tracklist') and not evidence.get('context_only')):
+        label = 'Recording and placement supported'
+    else:
+        label = 'No direct field conflicts · confirm the edition'
+    if candidate.gaps:
+        label += f' · {candidate.gaps} evidence gap' + ('s' if candidate.gaps != 1 else '')
+    return label
+
+
+def warning_labels(candidate):
+    labels = set(candidate.conflicts)
+    for field in candidate.evidence.get('filename_conflicts') or []:
+        if isinstance(field, str):
+            labels.add('Filename · ' + FIELDS.get(field, 'Path evidence'))
+    return labels
+
+
+def summarize_conflicts(choices, visible, analysis, scores):
+    """Stream siblings of visible placements, including those outside a lookup."""
+    groups = {}
+    track_ids = set()
+    local_ids = set()
+    displayed = {}
+    origins = {}
+    comparisons = {}
+    for candidate in visible:
+        key = placement_key(candidate.evidence)
+        if key is None:
+            continue
+        displayed[candidate.pk] = candidate
+        groups.setdefault(key, Counter())
+        if 'local_track_id' in candidate.evidence:
+            local_ids.add(candidate.evidence['local_track_id'])
+            if candidate.evidence.get('provider_link'):
+                track_ids.add(candidate.evidence['provider_link']['track_id'])
+        else:
+            track_ids.add(candidate.evidence['track_id'])
+    if not groups:
+        return
+
+    # One review-scoped query for this page and its two comparison picks.
+    # The track IDs narrow the read. Only a complete placement key can merge.
+    subset = choices.filter(Q(evidence__local_track_id__in=list(local_ids)) |
+                            Q(evidence__track_id__in=list(track_ids)) |
+                            Q(evidence__provider_link__track_id__in=list(track_ids)))
+    for row in subset.only('review_id', 'evidence').order_by().iterator(chunk_size=100):
+        key = placement_key(row.evidence)
+        if key not in groups:
+            continue
+        origin = 'Catalog recording' if row.evidence.get('local_track_id') else row.evidence.get('duration_source', 'MusicBrainz')
+        origins.setdefault(key, {}).setdefault(origin, row.evidence.get('duration_delta_ms'))
+        if row.evidence.get('catalog_isrc') or row.evidence.get('isrc_set_match'):
+            bucket = comparisons.setdefault(key, {})
+            snapshot = row.evidence.get('identifier_values')
+            values = snapshot.get('isrc') if isinstance(snapshot, dict) else None
+            if not isinstance(values, list):
+                values = []
+            codes = sorted({metadata_fields.safe_display(v) or 'Withheld' for v in values if isinstance(v, str)})
+            source = 'Catalog' if row.evidence.get('local_track_id') else 'MusicBrainz'
+            entry = (', '.join(codes) or 'Unavailable', row.evidence.get('catalog_isrc', 'Exact'),
+                     bool(row.evidence.get('catalog_isrc_manual')))
+            if source in bucket and bucket[source] != entry:
+                entry = ('See individual records', 'Multiple comparisons', entry[2] or bucket[source][2])
+            bucket[source] = entry
+        peer = displayed.get(row.pk)
+        if peer is None:
+            try:
+                explain(row, analysis, scores, details=False)
+                labels = warning_labels(row)
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                # A malformed old sibling must not hide the usable placement.
+                labels = {'Evidence could not be compared'}
+        else:
+            labels = warning_labels(peer)
+        groups[key].update(labels)
+
+    for candidate in visible:
+        counts = groups.get(placement_key(candidate.evidence))
+        sources = origins.get(placement_key(candidate.evidence), {})
+        if len(sources) > 1 and 'Catalog recording' in sources:
+            candidate.linked_sources = sources
+            pair = comparisons.get(placement_key(candidate.evidence), {})
+            if 'Catalog' in pair and 'MusicBrainz' in pair:
+                candidate.source_codes = pair
+                candidate.source_status = pair['Catalog'][1]
+                candidate.source_conflict = candidate.source_status in ('Disjoint', 'Inconsistent')
+                if candidate.source_conflict or candidate.source_status in ('Overlapping', 'Invalid', 'Multiple comparisons'):
+                    candidate.strong_slot = False
+        if not counts:
+            continue
+        own = warning_labels(candidate)
+        candidate.other_conflicts = sorted(label for label, count in counts.items()
+                                           if count > int(label in own))
+
+
+def complete_placement():
+    """Use the same completeness rule for counts and ranked rows."""
     def complete(keys):
         return Q(**{'evidence__' + key + '__regex': UUID_PATTERN for key in keys})
 
     local = Q(evidence__has_key='local_track_id')
     complete_id = (local & complete(LOCAL_KEYS)) | (~local & complete(PROVIDER_KEYS))
     positioned = Q(evidence__disc__regex=r'^[1-9][0-9]*$', evidence__position__regex=r'^[1-9][0-9]*$')
-    # Incomplete historical evidence stays separate. JSON keys preserve the
-    # distinction between providers and local IDs, even for mapped albums.
-    partition = [Case(When(complete_id & positioned, then=None), default=F('pk'))]
-    partition.extend(F('evidence__' + key) for key in LOCAL_KEYS + PROVIDER_KEYS + POSITIONS)
+    return complete_id & positioned
+
+
+def placement_columns():
+    """Use the same saved relationship for pagination, counts and expansion."""
+    linked = Q(evidence__has_key='local_track_id')
+    for k in PROVIDER_KEYS:
+        linked &= Q(**{'evidence__provider_link__' + k + '__regex': UUID_PATTERN})
+    for k in LOCAL_KEYS:
+        yield Case(When(linked, then=None), default=F('evidence__' + k))
+    for k in PROVIDER_KEYS:
+        yield Case(When(linked, then=F('evidence__provider_link__' + k)), default=F('evidence__' + k))
+    for k in POSITIONS:
+        yield F('evidence__' + k)
+
+
+def candidate_counts(choices):
+    """One grouped query for a review or the visible inbox page."""
+    complete = complete_placement()
+    # PostgreSQL ROW preserves JSON types, including absent versus explicit null.
+    placement = Func(*placement_columns(), function='ROW')
+    totals = choices.order_by().values('review_id').annotate(
+        records=Count('pk'),
+        identified=Count('pk', filter=complete),
+        placements=Count(placement, distinct=True, filter=complete),
+    )
+    return {row['review_id']: {
+        'records': row['records'], 'placements': row['placements'],
+        'incomplete': row['records'] - row['identified'],
+    } for row in totals}
+
+
+EMPTY_COUNTS = {'records': 0, 'placements': 0, 'incomplete': 0}
+
+
+def grouped_candidates(choices):
+    """Keep one actual ranked row per complete placement before paging."""
+    # Incomplete and unlinked historical records preserve their original keys.
+    partition = [Case(When(complete_placement(), then=None), default=F('pk'))]
+    partition.extend(placement_columns())
     return choices.annotate(
         placement_rank=Window(RowNumber(), partition_by=partition, order_by=RANKING),
         suggestion_count=Window(Count('pk'), partition_by=partition),
@@ -230,7 +828,7 @@ def candidate_id(value):
     return None
 
 
-def browse(choices, params):
+def matching_records(choices, params):
     """Apply filters inside the active lookup. Expand evidence only within this review."""
     source = params.get('source')
     if source in ('local', 'mb'):
@@ -257,16 +855,22 @@ def browse(choices, params):
         if not anchor:
             return choices.none()
         evidence = anchor.evidence
-        keys = LOCAL_KEYS if 'local_track_id' in evidence else PROVIDER_KEYS
-        if not all(identity.valid_external_id(evidence.get(key)) for key in keys):
+        if placement_key(evidence) is None:
             return choices.filter(pk=anchor.pk)
-        for key in LOCAL_KEYS + PROVIDER_KEYS + POSITIONS:
+        link = evidence.get('provider_link')
+        if link or 'local_track_id' not in evidence:
+            ids = link or {k:evidence[k] for k in PROVIDER_KEYS}
+            provider = ~Q(evidence__has_key='local_track_id')
+            for k in PROVIDER_KEYS:
+                provider &= Q(**{'evidence__' + k:ids[k]})
+            return choices.filter(provider | Q(evidence__provider_link=ids),
+                                  evidence__disc=evidence['disc'], evidence__position=evidence['position'])
+        for key in PLACEMENT_KEYS:
             if key in evidence:
                 choices = choices.filter(**{'evidence__' + key: evidence[key]})
             else:
                 choices = choices.exclude(evidence__has_key=key)
-        return choices
-    return grouped_candidates(choices)
+    return choices
 
 
 def pair_fields(left, right):
@@ -292,6 +896,7 @@ def pair_fields(left, right):
         yield 'Rank score', candidate.score
         yield 'Matching IDs', ', '.join(candidate.identifier_matches)
         yield 'Conflicts with file', ', '.join(candidate.conflicts)
+        yield 'Other suggestions for this placement', ', '.join(getattr(candidate, 'other_conflicts', ()))
         yield 'Filename differences', ', '.join(str(field) for field in evidence.get('filename_conflicts') or [])
         yield 'AcoustID score', candidate.acoustic_score
         yield 'Acoustic similarity', evidence.get('similarity')

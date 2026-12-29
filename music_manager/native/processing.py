@@ -1,7 +1,7 @@
 """Durable evidence, conservative identity and recoverable initial retention."""
 from pathlib import Path
 from django.db import transaction,connections
-from . import catalog_agreement, album_consensus, identification_wait, identification_stats, matching, disc_evidence, album_context, identification_policy, identifiers
+from . import catalog_agreement, album_consensus, identification_wait, identification_stats, disc_evidence, album_context, identification_policy, identifiers
 from . import identity_progress, catalog_search, section_audio, audio, acoustic, pcm, identity, queue, retention, local_identity, acoustid, upgrades, metadata, worker_runtime
 from .discovery import checked_path, observation_matches
 from .models import Control, MaintenanceEvent, AudioAsset, Evidence, Location, Review, ReviewCandidate, FileOperation, Track, Edition, Event
@@ -65,7 +65,9 @@ def save_candidates(job,options,reason,local):
         # rejected or changed release must not remain selectable in the new
         # review just because an earlier read-only attempt prepared it.
         preparing.update(state='retrying')
-        review=Review.objects.create(job=row,state='preparing',reason=reason)
+        from .diagnostics import observation
+        facts = observation(row.result.get('analysis') or {}, reason, list(fresh.values()))
+        review=Review.objects.create(job=row,state='preparing',reason=reason, **facts)
         ReviewCandidate.objects.bulk_create([ReviewCandidate(review=review,evidence=o,score=o['score']) for o in fresh.values()])
     for candidate in fresh.values():
         if candidate.get('association'):
@@ -177,6 +179,9 @@ def review_source(job,config,review,asset,path,*,automatic=None,defer=False):
         if not current.reason.startswith('Quality') and identification_wait.retry_provider(
                 row,current,config,row.result.get('analysis',{})):
             return
+        if not current.reason.startswith('Quality') and identification_wait.defer_frontier(
+                row,current,config,row.result.get('analysis',{})):
+            return
         if defer and not current.reason.startswith('Quality') and 'album_wait' not in row.result:
             return identification_wait.defer(row,current)
         if automatic and row.kind=='raw' and row.result.get('track_id') and current.reason.startswith('Quality'):
@@ -228,12 +233,25 @@ def process(job,config):
     data=job.result.get('analysis')
     path=source_for(job,config)
     if not data or data.get('version')!=2:
-        queue.checkpoint(job,'analyzing_audio',10,{k:v for k,v in job.result.items() if k in ('asset_id','prior_disc')})
+        queue.checkpoint(job,'analyzing_audio',10,{k:v for k,v in job.result.items() if k in ('asset_id','prior_disc','membership_resume')})
         connections.close_all()
         data=audio.analyze(path,config)
         queue.checkpoint(job,'audio_analyzed',55,{**job.result,'analysis':data})
     if retention.digest(path)!=data['sha256']:
         raise ValueError('Source changed since analysis')
+    # Existing version-2 audio/scanner checkpoints stay valid. Read only
+    # newly supported embedded fields from the same verified source.
+    if data.get('identification_metadata_version')!=1:
+        from . import tag_adapter
+        media, _, family = tag_adapter.read_normalized_tags(path)
+        extended = tag_adapter.identification_tags(media,family)
+        tags = dict(data['tags'])
+        for key in ('copyright','phonographiccopyright','remixer','producer','publisher'):
+            if key in extended:
+                tags[key] = tag_adapter._dedupe(tags.get(key,[])+extended[key])
+        if retention.digest(path)!=data['sha256']:
+            raise ValueError('Source changed during embedded metadata refresh')
+        data = {**data,'tags':tags,'identification_metadata_version':1}
     if job.kind == 'raw':
         from .musicbrainz_policy import raw_pass
         with raw_pass():
@@ -292,13 +310,15 @@ def identify_source(job, config, path, data):
     known=[]
     if policy['IDENTIFY_CATALOG'] and not approved and not local_choice:
         known,local_choice=catalog_search.find(data,policy,exact)
-    if policy['IDENTIFY_FILENAME_HINTS']:
-        for option in exact+known+([local_choice] if local_choice and local_choice not in exact else []):
-            option['title_relation']=matching.title_relation(
-                data['filename'].get('title_hint'),option['text']['title'])
-            option['filename_conflicts']=[key for key,value in option['text'].items()
-                if matching.compare_tag(key,data['filename'].get(
-                    {'tracknumber':'track','discnumber':'disc','date':'year'}.get(key,key)+'_hint'),value) is False]
+    # Keep raw audio matches for provenance and exact-audio safeguards.
+    # Use the catalog row for overlapping suggestions throughout the decision.
+    by_track = {option['local_track_id']: option for option in exact}
+    by_track.update((option['local_track_id'], option) for option in known)
+    local_options = list(by_track.values())
+    proposals = local_options
+    if local_choice and local_choice not in local_options:
+        proposals = local_options + [local_choice]
+    identification_policy.assess_local(proposals, data, policy)
     if local_choice and local_choice['method'] in ('exact_bytes','exact_pcm'):
         identical = local_choice['exact_bytes']
         if ((identical and not policy['IDENTIFY_EXACT_BYTES']) or
@@ -311,6 +331,8 @@ def identify_source(job, config, path, data):
     context = None
     if not approved:
         context = album_context.collect(job,asset,data,exact,policy)
+        if job.result.get('membership_resume'):
+            context[1]['membership_resume']=job.result['membership_resume']
     if approved:
         decision=approved.reviewdecision_set.order_by('-created_at','-pk').first()
         if not decision or not decision.decision.get('candidate'):
@@ -319,15 +341,16 @@ def identify_source(job, config, path, data):
         options=[choice];reason=''
     elif local_choice:
         choice=local_choice
-        options=exact+known;reason=''
+        options=list(local_options);reason=''
     else:
         try:
-            options,choice,reason=worker_runtime.run('Search MusicBrainz placements',identity.candidates,config,data,rejections=rejected_releases,context=context,result=lambda v:f'{len(v[0])} candidates')
+            options,choice,reason=worker_runtime.run('Search MusicBrainz placements',identity.candidates,config,data,rejections=rejected_releases,context=context,frontier_job=job,result=lambda v:f'{len(v[0])} candidates')
         except (OSError,ValueError,identity.release_pages.DiscoveryError) as exc:
             if isinstance(exc, identity.providers.ProviderWait) and not exc.requested:
                 # Preserve the normal source hold before deferring an unresolved placement.
                 context[1]['shared_cooldown'] = True
-            context[1]['incomplete']=True
+            identity.search_gap(context[1], 'lookup_failure' if isinstance(exc,OSError)
+                                else identity.discovery_gap(exc))
             temporary=isinstance(exc,OSError) and (not hasattr(exc,'code') or exc.code in identity.providers.TRANSIENT)
             if temporary:
                 context[1]['temporary_provider']='musicbrainz'
@@ -335,25 +358,38 @@ def identify_source(job, config, path, data):
                 raise
             options,choice,reason=[],None,'Provider unavailable or incomplete; local placements require review'
             Evidence.objects.create(job=job,kind='provider_incomplete',payload={'error':str(exc)[:1000]})
+        # Compare the existing exact-audio reference against every proposed
+        # recording without treating its placement as an independent vote.
+        for key in ('acoustic_comparison','recording_competition'):
+            comparison=context[1].get(key) or {}
+            if comparison.get('competition_version') and comparison.get('target') and not comparison.get('resolved'):
+                reference=catalog_agreement.recording(exact)
+                if reference and reference!=comparison['target']:
+                    comparison['exact_catalog']='conflicts'
+                elif reference and catalog_agreement.authorized(catalog_agreement.exact_rows(exact),data,policy,reference,resolved=True):
+                    comparison['exact_catalog']='agrees'
+                else:
+                    comparison['exact_catalog']='unavailable'
         # A common recording alone cannot authorize an edition.
+        if choice and choice.get('shared_resolution'):
+            choice['catalog_basis'] = sorted(o['local_track_id'] for o in catalog_agreement.exact_rows(exact))
         if choice and not catalog_agreement.reconcile(exact,choice,data,policy):
             context[1]['catalog_agreement']='Recording or placement could not be reconciled'
-            choice=None
             reason='Local exact audio and provider placement need comparison'
-        options=exact+known+options
+            choice['automatic_block'] = reason
+            choice=None
+        options=local_options+options
     if context:
         summary=context[1]
         summary['provider_retries']=job.result.get('provider_retries',0)
         summary['second_pass']='album_wait' in job.result
         summary['profile']=policy['IDENTIFY_PROFILE']
         summary['limits']=identification_policy.limits(policy)
-        for option in options or exact:
-            identification_policy.assess(option,data)
-            option['version_conflict']=matching.version_conflict(data['tags'],option['text']['title'])
+        # Capture only the identification settings, never credentials or provider responses.
+        summary['replay_policy'] = {k:v for k,v in policy.items() if k in identification_policy.METHODS}
         if choice:
             if choice not in options:
                 options.append(choice)
-            choice['version_conflict']=matching.version_conflict(data['tags'],choice['text']['title'])
             if 'assessment' not in choice:
                 identification_policy.assess(choice,data)
             if choice.get('catalog_basis'):
@@ -361,23 +397,39 @@ def identify_source(job, config, path, data):
             summary['assessment']=choice['assessment']
             summary['gate_input']=identification_stats.gate_input(choice,data,summary)
             summary['profile_preview']=identification_stats.compare_profiles(policy,summary['gate_input'])
-            block=catalog_agreement.final_reason(choice,data,policy,summary)
+            block=catalog_agreement.final_reason(choice,data,policy,summary,observe=True)
             if block:
+                choice['automatic_block'] = block
                 choice=None
                 reason=block
         if choice:
+            from .witness_history import worker_route
+            choice['route_code'] = worker_route(choice)
             summary['route']=choice.get('route') or choice.get('method')
         summary['acoustic_status']=(data.get('acoustid',{}).get('status','unavailable')
                                     if policy['IDENTIFY_ACOUSTID'] else 'disabled')
+        from .diagnostics import placement_explanation, shared_checks
+        summary["shared_checks"] = shared_checks(options,summary)
+        explanation = placement_explanation(options,summary,reason) if not choice else None
+        if explanation:
+            summary['placement_code'], reason = explanation
         summary['diagnostics']=identification_stats.diagnose(data,options,reason,summary)
-        summary['engine']=43
+        from .identification_evidence import ENGINE
+        summary['engine']=ENGINE
+        summary['acoustic_minimum'] = policy['IDENTIFY_ACOUSTID_MIN']
+        summary['acoustic_enabled'] = policy['IDENTIFY_ACOUSTID']
         identity.edition_evidence.describe(options,data,summary)
         summary['matching_assets']=[hit['asset_id'] for hit in acoustic_matches[:64]]
         summary['recording_support']=max((v.get('distinct_audio',0) for v in exact),default=0)
-        summary['focus']=identification_stats.focus(options,summary,reason)
+        summary['focus']=reason if explanation else identification_stats.focus(options,summary,reason)
         summary['special']=identification_stats.special(data)
         summary['attempt']=job.attempts
+        from .identification_graph import persist
+        summary['evidence_graph'] = persist(job,data,options,summary)
         summary['decision']=reason if not choice else 'Independent placement requirements met'
+        if choice:
+            from .identification_evidence import bind
+            choice['decision_evidence'] = bind(choice,data,summary)
     if data.get('sections'):
         data['sections']['matches']=[hit for hit in acoustic_matches if hit.get('section_scores')]
     local={'byte_asset':str(asset.pk),'pcm_matches':list(AudioAsset.objects.filter(pcm_sha256=asset.pcm_sha256).exclude(pk=asset.pk).values_list('pk',flat=True)[:64]) if asset.pcm_sha256 else [],
@@ -386,7 +438,13 @@ def identify_source(job, config, path, data):
     if context:
         local['album_context']=context[1]
         data['album_context']=context[1]
-        queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
+        continuation = context[1].get('membership_resume')
+        result = {**job.result,'analysis':data}
+        if isinstance(continuation,dict):
+            result['membership_resume'] = continuation
+        else:
+            result.pop('membership_resume',None)
+        queue.checkpoint(job,'audio_analyzed',70,result)
     local['identification_policy']=policy
     local['catalog_matches']=exact
     local['acoustid']=data.get('acoustid',{})
@@ -409,6 +467,9 @@ def identify_source(job, config, path, data):
                             cached = identity.release_detail(config,peer,cache_only=True)
                             if not cached or identity.manifest_key(cached) != expected:
                                 raise identity.SelectedPlacementError('Country alternatives changed')
+                    if context and choice.get('short_track_exact'):
+                        if identity.routes.short_track_slot(config,data,release)!=choice['track_id']:
+                            raise identity.SelectedPlacementError('Short-track evidence changed')
                     if context and choice.get('manifest_key')!=identity.manifest_key(release):
                         raise ValueError('Release details changed during identification. Retry with the latest evidence.')
             except identity.ReleaseEvidenceError as exc:
@@ -427,6 +488,10 @@ def identify_source(job, config, path, data):
                 choice=None
                 reason='Selected release is incomplete or has changed. Compare valid placements or identify manually.'
     if context and rejected_releases and not choice:
+        identity.search_gap(context[1], 'rejected_release')
+        context[1].pop('placement_code', None)
+        context[1].pop('file_leaders', None)
+        context[1].pop('check_album_tags', None)
         context[1].update(incomplete=True,decision=reason,focus=reason,route='')
         context[1]['diagnostics']=identification_stats.diagnose(data,options,reason,context[1])
         queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
@@ -441,28 +506,74 @@ def identify_source(job, config, path, data):
         try:
             with transaction.atomic():
                 row=queue.owned(job)
-                if context and choice.get('consensus_jobs'):
-                    album_consensus.fence(choice,context[0],row.location_id)
+                if context and (choice.get('consensus_jobs') or choice.get('collision_peers')
+                                or context[1].get('comparison_peer_jobs')):
+                    # Reused comparisons depend on the exact observed input
+                    # set, but those inputs are not additional witnesses.
+                    fenced=dict(choice,collision_peers=sorted(set(choice.get('collision_peers') or [])
+                        | set(context[1].get('comparison_peer_jobs') or [])))
+                    album_consensus.fence(fenced,context[0],row.location_id)
                 loc=Location.objects.select_for_update().get(pk=row.location_id)
                 current=loc.generation==row.generation and loc.signature==row.signature and loc.present
                 if row.kind=='adopt' and (not current or loc.asset_id!=asset.pk):
                     raise ValueError('Permanent file changed during identification. Reconcile before retrying.')
                 identity.lock_key('native-catalog-identity')
+                if context and choice.get('retained_anchors'):
+                    fresh = album_consensus.retained_anchors(context[0],release,config,lock=True)
+                    if any(fresh.get(k)!=v for k,v in choice['retained_anchors'].items()):
+                        raise identity.SelectedPlacementError('Retained witness changed')
                 if context:
                     from .configuration import effective
-                    if identification_policy.snapshot(effective())!=policy:
+                    current_config = effective()
+                    if identification_policy.snapshot(current_config)!=policy:
                         raise ValueError('Identification policy changed. Retry with current settings.')
-                    if choice.get('catalog_basis'):
+                    if choice.get('catalog_basis') or choice.get('shared_resolution'):
                         catalog_agreement.recheck(choice,asset,job.location_id,data,policy)
                     elif choice.get('method')=='catalog_lookup':
                         _,fresh=catalog_search.find(data,policy,local_identity.matches(asset,data,job.location_id))
-                        if not fresh or fresh['local_track_id']!=choice['local_track_id']:
+                        if not fresh or any(fresh.get(key) != choice.get(key) for key in (
+                                'local_track_id', 'recording_uuid', 'edition_uuid', 'evidence_recording_id',
+                                'catalog_tracks', 'catalog_releases', 'local_state', 'duration_delta_ms',
+                                'version_conflict', 'text')):
                             raise identity.SelectedPlacementError('Catalog candidates changed')
                     elif choice.get('method') in ('exact_bytes','exact_pcm'):
                         current_exact=local_identity.choose(local_identity.matches(asset,data,job.location_id),data)
                         if not current_exact or current_exact['local_track_id']!=choice['local_track_id']:
                             raise ValueError('Exact placements changed. Retry identification.')
+                    from .provider_frontier import current_certificates
+                    certificates = context[1].get('frontier_exclusions') or {}
+                    if (any(identity.providers.request_key(current_config,'release/'+rid,identity.RELEASE_PARAMS)[2]
+                            != cert['cache_key'] for rid,cert in certificates.items())
+                            or not current_certificates(certificates,lock=True)):
+                        raise identity.SelectedPlacementError('Provider exclusion evidence changed')
+                    positive_certificates=context[1].get('frontier_comparisons') or {}
+                    if (any(identity.providers.request_key(current_config,'release/'+rid,identity.RELEASE_PARAMS)[2]
+                            != cert['cache_key'] for rid,cert in positive_certificates.items())
+                            or not current_certificates(positive_certificates,lock=True)):
+                        raise identity.SelectedPlacementError('Provider comparison evidence changed')
+                    from .album_memberships import inputs_current as current_memberships
+                    if (context[1].get('membership_changed') or not current_memberships(
+                            current_config,context[1].get('membership_inputs') or {},lock=True)):
+                        raise identity.SelectedPlacementError('Recording membership evidence changed')
+                    comparison_certificates=choice.get('comparison_certificates') or {}
+                    expected_manifests=(choice.get('country_peers') or
+                        ({choice['release_id']:choice.get('manifest_key')} if choice.get('structured_version_exception') or choice.get('release_event_date') else {}))
+                    if ({rid:cert.get('manifest') for rid,cert in comparison_certificates.items()}!=expected_manifests
+                            or any(identity.providers.request_key(current_config,'release/'+rid,identity.RELEASE_PARAMS)[2]
+                            != cert['cache_key'] for rid,cert in comparison_certificates.items())
+                            or not current_certificates(comparison_certificates,lock=True)):
+                        raise identity.SelectedPlacementError('Edition or version manifest changed')
+                    if choice.get('shared_resolution'):
+                        from .recording_competition import current_inputs
+                        proof = context[1].get('acoustic_comparison') or {}
+                        if proof.get('competition_version') and not current_inputs(current_config,proof,lock=True):
+                            raise identity.SelectedPlacementError('Recording provider evidence changed')
+                    from .identification_evidence import matches
+                    if not matches(choice,data,context[1]):
+                        raise identity.SelectedPlacementError('Bound identity evidence changed before registration')
                     if catalog_agreement.final_reason(choice,data,policy,context[1]):
+                        if choice.get('shared_resolution'):
+                            raise identity.SelectedPlacementError('Recording evidence changed before registration')
                         raise ValueError('Identity evidence changed before commit.')
                 if choice.get('local_track_id'):
                     track=Track.objects.select_for_update(of=('self',)).select_related('edition__album_artist','recording__artist').get(pk=choice['local_track_id'])
@@ -470,7 +581,8 @@ def identify_source(job, config, path, data):
                             str(track.recording_id)!=choice.get('recording_uuid',str(track.recording_id))):
                         raise identity.SelectedPlacementError('Local placement changed')
                 else:
-                    track=identity.register(release,choice)
+                    track=identity.register(release,choice,automatic=context is not None,
+                                            remixers=data['tags'].get('remixer'),source_tags=data['tags'])
                 if current:
                     loc.track=track;loc.save(update_fields=['track','updated_at'])
                 if not approved:
@@ -496,6 +608,7 @@ def identify_source(job, config, path, data):
             elif approved:
                 local['rejected_releases']=[{'reason':'Local placement changed'}]
             if context:
+                identity.search_gap(context[1], 'registration_changed')
                 context[1].update(incomplete=True,decision=reason,focus=reason,route='')
                 context[1]['diagnostics']=identification_stats.diagnose(data,options,reason,context[1])
                 queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
@@ -503,12 +616,15 @@ def identify_source(job, config, path, data):
             choice=None
         else:
             return retain_track(job,config,asset,track,path)
-    defer=bool(context and not rejected_releases and identification_wait.should_defer(job,config,context[1]))
+    defer=bool(context and identification_wait.should_defer(job,config,context[1]) and not rejected_releases)
+    if context and rejected_releases:
+        summary['pass_reason']='incomplete'
     from .associations import annotate
     local['association_notice']=annotate(options,data,None if rejected_releases else config)
     if context and any(o.get('association') for o in options):
         summary['focus']='A saved rule suggests a placement. Compare its credit, disc and position before approval.'
         summary['diagnostics']=identification_stats.diagnose(data,options,reason,summary)
+    if context:
         queue.checkpoint(job,'audio_analyzed',70,{**job.result,'analysis':data})
     if job.kind=='adopt':
         # Ambiguous candidates must also belong to the bytes still present.
@@ -536,7 +652,10 @@ def retain_track(job,config,asset,track,source):
             raise ValueError('Recorded playback-only decision no longer matches this source and track')
         playback_only=True
     if not lossless_eligible and not native_lossy and not playback_only:
-        review,_=Review.objects.get_or_create(job=job,state='preparing',defaults={'reason':'Quality uncertain or not eligible'})
+        from .diagnostics import observation
+        reason = 'Quality uncertain or not eligible'
+        facts = observation(job.result.get('analysis') or {}, reason, [])
+        review,_=Review.objects.get_or_create(job=job,state='preparing',defaults={'reason':reason, **facts})
         rule=identification_policy.playback_rule(config,job.result.get('analysis'),asset) if job.kind=='raw' else None
         source=review_source(job,config,review,asset,source,automatic=rule)
         if source is None:
@@ -620,3 +739,4 @@ def retain_track(job,config,asset,track,source):
                 record=metadata.record_for(row,role)
                 if record and record['role']==role:
                     metadata.release_record(row,config,record)
+

@@ -9,6 +9,11 @@
 <label><input type="checkbox" id="system-live" checked> Live summary</label>
 <a class="dashboard-button" href="{{ request.get_full_path }}">Refresh page</a></div></div>
   <div data-sf-connection></div>
+  <details class="detail-panel">
+    <summary>Live connection · <span data-socket-mode>Connecting</span></summary>
+    <p class="detail-help">This browser tab · Last message <span data-socket-last>—</span> · Reconnect attempts <span data-socket-retries>0</span></p>
+    <p class="detail-help">The live connection sends counts and change notices. If unavailable, counts refresh periodically while the browser reconnects. A reverse proxy must forward WebSocket upgrades on /workers/live/ and preserve the public Host and Origin. System summary has its own refresh control.</p>
+  </details>
 <div id="system-summary" data-block="{{ blocked|join:' ' }}" data-cancel="{{ cancel_blocked|join:' ' }}">
 <p class="detail-help">{{ processing.label }} · {% if writable %}Media writes enabled{% else %}Read-only media{% endif %} · Updated {{ sample_time|date:'M j, H:i:s T' }}</p>
 {% if writable %}<p class="detail-help">Writes also require a writable mount and file permissions.</p>{% endif %}

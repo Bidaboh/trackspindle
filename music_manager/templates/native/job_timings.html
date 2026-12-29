@@ -4,10 +4,10 @@
     <p class="detail-help">Mean duration of recent final attempts, at most 200 terminal jobs per type. Successful attempts are shown separately. Time before claims, earlier retries and review time are excluded. One kind is refreshed per collection tick.</p>
     <div class="table-responsive"><table class="table">
       <thead><tr><th scope="col">Job type</th><th scope="col">Queued</th><th scope="col">Running</th><th scope="col">Terminal samples</th><th scope="col">Mean terminal attempt</th><th scope="col">Successful samples</th><th scope="col">Mean successful attempt</th></tr></thead>
-      <tbody>{% for row in estimate.rows %}<tr>
+      <tbody>{% for row in estimate.rows %}<tr data-count-kind="{{ row.kind }}">
         <th scope="row">{{ row.name }}{% if row.paused %} (paused){% endif %}</th>
-        <td>{% if row.counts_available %}{{ row.queued }}{% else %}—{% endif %}</td>
-        <td>{% if row.counts_available %}{{ row.running }}{% else %}—{% endif %}</td>
+        <td data-kind-state="queued">{% if row.counts_available %}{{ row.queued }}{% else %}—{% endif %}</td>
+        <td data-kind-state="running">{% if row.counts_available %}{{ row.running }}{% else %}—{% endif %}</td>
         <td>{% if row.timing_available %}{{ row.samples }}{% else %}—{% endif %}</td>
         <td>{{ row.mean }}</td>
         <td>{% if row.timing_available %}{{ row.successes }}{% else %}—{% endif %}</td>

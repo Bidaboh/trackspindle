@@ -8,6 +8,18 @@ SECRET_KEY = os.environ.get('SECRET_KEY', '')
 if not SECRET_KEY:
     raise ImproperlyConfigured('SECRET_KEY must be set.')
 DEBUG = False
+# Django logs the converted response once, including exc_info for uncaught errors.
+# Keep the original request record away from parent handlers and formatters.
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'handlers': {
+        'request_error': {'class': 'music_manager.native.request_errors.RequestErrorHandler'},
+    },
+    'loggers': {
+        'django.request': {'handlers': ['request_error'], 'level': 'ERROR', 'propagate': False},
+    },
+}
 ALLOWED_HOSTS = list(dict.fromkeys(['localhost','127.0.0.1',*[v.strip() for v in os.environ.get('ALLOWED_HOSTS','').split(',') if v.strip()]]))
 CSRF_TRUSTED_ORIGINS = [v.strip() for v in os.environ.get('CSRF_TRUSTED_ORIGINS','').split(',') if v.strip()]
 try:

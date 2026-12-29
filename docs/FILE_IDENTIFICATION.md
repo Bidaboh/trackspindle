@@ -138,6 +138,14 @@ Track 5 helps distinguish the two sequences. The standard edition explains all t
 
 With **Reconsider after related tracks** enabled, standard discovery and folder hints can allow one additional pass while nearby jobs finish, with up to five minutes of scheduled delay. A shared folder alone never establishes an album. Mixed download folders are a good reason to inspect which files contributed to the comparison.
 
+## Reconsider earlier searches in alpha.4
+
+In **Reviews**, staff can use **Preview new artist searches** to find pending raw identities with earlier empty or limited searches. This preview spans the inbox, including cases outside the current filters. Check the list before confirming. The preview uses saved evidence. Confirmation queues identification with current settings.
+
+Engine 69 can reuse saved audio analysis after checking the source digest. If ordinary discovery still finds no releases, it can browse releases by artists with matching names. Exact album leads go through the usual track and recording checks. Related titles remain suggestions. If a result set is incomplete, the review explains the gap.
+
+Use the saved decision to tell a temporary provider interruption from an incomplete track list or a real disagreement. If the recording duration is missing, a similar release-track length cannot establish it. A group of neighboring tracks may fit the proposed edition while the recording itself remains uncertain.
+
 ## Work through a review
 
 ![Processing Details showing an identity decision request and the Open Review action](screenshots/decision.png)

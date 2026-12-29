@@ -2,7 +2,7 @@
 from collections import Counter
 from django.db.models import Count
 from . import matching
-from .models import IdentificationOutcome, StatisticsDirty
+from .models import IdentificationOutcome, StatisticsDirty, Review
 
 FIELDS = ('title','artist','album','albumartist','date','discnumber','tracknumber','releasecountry')
 LABELS = ('Title','Artist','Album','Album artist','Date','Disc','Track','Country')
@@ -18,18 +18,22 @@ def diagnose(data, options, reason, summary):
         for field,status in option.get('identifiers',{}).items():
             if status=='different':
                 counts['Different '+field] += 1
+            elif status in ('partial', 'multiple', 'unverified'):
+                counts['Unresolved '+field] += 1
         for field,flag in (
             ('Conflicting disc or track totals',option.get('totals_conflict')),
             ('Acoustic recording disagreement',option.get('recording_conflict')),
             ('Identifier conflict',option.get('id_conflict')),
-            ('Version difference',option.get('title_relation')=='version difference'),
+            ('Version difference',option.get('title_relation')=='version difference' or option.get('version_conflict')),
             ('Missing timing',option.get('duration_delta_ms') is None),
             ('Outside duration tolerance',option.get('outside_tolerance')),
             ('Multiple tag claims',option.get('conflicting_tags')),
             ('Tied assignment',option.get('assignment_tied'))):
             if flag:
                 counts[field]+=1
-    if summary.get('context_limited'):
+    if summary.get('placement_code'):
+        label=summary['placement_code'].replace('_',' ').capitalize()
+    elif summary.get('context_limited'):
         label='Album context limit'
     elif summary.get('patterns') and summary.get('conflicts'):
         label='Systematic tag conflict'
@@ -51,6 +55,8 @@ def diagnose(data, options, reason, summary):
         label='Local placement comparison'
     elif 'independent' in reason:
         label='Insufficient corroboration'
+    elif 'confirms all identifier values' in reason:
+        label='Unresolved identifiers'
     elif 'meets all' in reason and counts:
         label=counts.most_common(1)[0][0]
     else:
@@ -69,7 +75,12 @@ def record(row, choice=None, track_id=None):
     tags=data.get('tags',{})
     route=(choice.get('route') or choice.get('method') or 'Embedded IDs' if choice else 'Review')
     route={'exact_pcm':'Exact decoded audio','exact_bytes':'Identical file'}.get(route,route)
+    from .diagnostics import observation
+    observed = (observation(data, '', [choice], choice) if choice else
+                Review.objects.filter(pk=row.result.get('review_id'), job=row).values(
+                    'diagnostic','diagnostic_code','diagnostic_engine').first() or {})
     _,created=IdentificationOutcome.objects.get_or_create(job=row, defaults=dict(
+        **observed,
         profile=group.get('profile','unknown'), gates=group.get('gate_input',{}), initial_track=track_id,
         route=route, reason='' if choice else diagnostics['category'],
         second_pass=bool(group.get('second_pass')),
@@ -82,10 +93,10 @@ def record(row, choice=None, track_id=None):
 
 def snapshot():
     methods, reasons, absent = Counter(), Counter(), Counter()
-    formats, lookups, profiles = {}, {}, {}
+    formats, lookups, profiles, engines = {}, {}, {}, {}
     revised=tracked=0
     total=automatic=second=rescued=0
-    rows=IdentificationOutcome.objects.values('route','reason','second_pass','missing','family','acoustic','profile','revised')
+    rows=IdentificationOutcome.objects.values('route','reason','second_pass','missing','family','acoustic','profile','revised','diagnostic_engine')
     for row in rows.annotate(n=Count('job')).iterator():
         n=row['n']
         total+=n
@@ -94,6 +105,10 @@ def snapshot():
         automatic+=n*ok
         second+=n*row['second_pass']
         rescued+=n*row['second_pass']*ok
+        engine=engines.setdefault(str(row['diagnostic_engine'] or 'unknown'),dict(total=0,automatic=0,revised=0))
+        engine['total']+=n
+        engine['automatic']+=n*ok
+        engine['revised']+=n*row['revised']
         tracked+=n*(row['profile']!='unknown' and ok)
         revised+=n*row['revised']
         for dimension,field in ((profiles,'profile'),(formats,'family'),(lookups,'acoustic')):
@@ -109,7 +124,7 @@ def snapshot():
         return [dict(label=k,count=v) for k,v in values.most_common()]
     from .identity_progress import snapshot as lifecycle
     return {'identification':dict(lifecycle=lifecycle(),total=total,automatic=automatic,second=second,rescued=rescued,
-        methods=bars(methods),reasons=bars(reasons),absent=bars(absent),formats=formats,lookups=lookups,profiles=profiles,revised=revised,tracked=tracked)}
+        methods=bars(methods),reasons=bars(reasons),absent=bars(absent),formats=formats,lookups=lookups,profiles=profiles,engines=engines,revised=revised,tracked=tracked)}
 
 
 def revision(row, track_id):
@@ -122,9 +137,12 @@ def revision(row, track_id):
 def gate_input(option, data, summary):
     """Keep the final decision inputs without audio, provider payloads or tag values."""
     candidate={key:option.get(key) for key in ('local_track_id','title_relation','version_conflict','assessment','explicit_ids','placement_match','edition_match',
-                                                'track_id','release_id')}
+                                                'track_id','release_id','credit_exception','incomplete_artist_ids',
+                                                'domestic_equivalent','whole_release_total','short_track_exact','single_without_hit','remix_exception','isrc_set_match','isrc_corroborated',
+                                                'explicit_recording','acoustic_class','shared_resolution','acoustic_block')}
     candidate['filename_conflicts']=bool(option.get('filename_conflicts'))
-    source=dict(filename=dict(conflicts=bool(data['filename']['conflicts'])),
+    from .identification_policy import source_path_conflict
+    source=dict(filename=dict(conflicts=source_path_conflict(option, data)),
                 identifiers=dict(invalid=bool(data['identifiers']['invalid'])),
                 disc_evidence={key:bool(data['disc_evidence'].get(key)) for key in ('incomplete','skipped')})
     reports=summary.get('editions',[])
@@ -199,11 +217,31 @@ def focus(options,summary,reason):
     return reason
 
 
+def context_guidance(tags):
+    notes = []
+    versions = [matching.normalize(v) for v in tags.get('edition_version', []) if v]
+    for title in tags.get('title', []):
+        versions.extend(matching.versions(title))
+    words = set(' '.join(versions).split())
+    if tags.get('remixer') or words & {'mix', 'remix'}:
+        notes.append('Compare the remixer, named mix, edit and duration. A fingerprint can match more than one version.')
+    if 'live' in words or tags.get('venue'):
+        notes.append('For a live recording, compare venue, performance date and arrangement.')
+    if words & {'remaster', 'remastered'}:
+        notes.append('Check the mastering edition separately from the original release year.')
+    if (any(matching.normalize(v) in ('1', 'true', 'yes') for v in tags.get('compilation', []))
+            or any(matching.discovery_text(v) in ('various artists', 'various', 'va')
+                   for v in tags.get('albumartist', []))):
+        notes.append('For a compilation, confirm the release and track position independently of the recording.')
+    if (tags.get('movement') or tags.get('conductor') or tags.get('orchestra')
+            or any(matching.normalize(v) == 'classical' for v in tags.get('genre', []))):
+        notes.append('Compare the work, movement, performers and conductor where available.')
+    return notes
+
+
 def special(data):
     tags=data['tags']
-    notes=[]
-    if tags.get('movement') or tags.get('work_id') or tags.get('composer'):
-        notes.append('Work or composer evidence available. Compare movement, performer and conductor separately.')
+    notes=context_guidance(tags)
     if any(v.strip().lower() in ('explicit','clean','instrumental','karaoke')
            for v in tags.get('edition_version',[])):
         notes.append('A specific version is tagged. Check that the candidate uses the same edit.')
@@ -216,3 +254,4 @@ def special(data):
     if data.get('sections',{}).get('partial'):
         notes.append('Only part of the audio agrees. Check for a shortened edit, mixed track or different boundaries.')
     return notes
+

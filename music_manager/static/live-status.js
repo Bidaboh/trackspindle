@@ -77,6 +77,11 @@
       const deferList=!force && inspecting() &&
         (groupedQueue ? structure || replacements.size : listKeys.some(k=>replacements.has(k)));
       const protectedKeys=new Set([...current].filter(([,node])=>reading(node)).map(([k])=>k));
+      // Keep counts and their sample labels together during focus or selection.
+      const sampleKeys = root.dataset.live==='dashboard' ? ['overview','estimate','processing'] :
+        [...current.keys()].filter(k=>k.startsWith('manager-') && !['manager-roster','manager-resources'].includes(k));
+      const holdSample = data.navigation && (sampleKeys.some(k=>protectedKeys.has(k)) ||
+        [...document.querySelectorAll('[data-nav-count],[data-worker-chrome]')].some(reading));
       const x=table()?.closest('.table-responsive')?.scrollLeft;
       const freezeQueue=groupedQueue && (deferList || protectedKeys.size>0);
       const restore=(structure || replacements.size) ? anchor(identities,identity) : ()=>{};
@@ -92,7 +97,7 @@
       }
       for (const [key,replacement] of replacements) {
         const previous=current.get(key);
-        if (freezeQueue || protectedKeys.has(key) ||
+        if (freezeQueue || protectedKeys.has(key) || (holdSample && sampleKeys.includes(key)) ||
             (listKeys.includes(key) && (deferList || listKeys.some(k=>protectedKeys.has(k))))) {
           // Only independently rendered progress for the same job and state
           // can advance in a held list. Do not acknowledge the row revision.
@@ -138,6 +143,9 @@
       }
       // Only acknowledge revisions actually displayed. A manual catch-up always
       // reads fresh state, never a queue of cached responses or old action forms.
+      if (data.navigation && !holdSample) {
+        document.dispatchEvent(new CustomEvent('trackspindle:navigation', {detail:data.navigation}));
+      }
       revisions=nextRevisions;
       waiting=deferred;
       if (changed) {
@@ -149,7 +157,13 @@
       return {changed,pending:deferred ? 'Changes available · finish interacting or show changes' : ''};
     };
   }
-  const controls=mount({target:status,read,interval,adaptive:true,block,first:1000});
+  const topics={
+    dashboard:['control','workers','jobs','operations','worker_storage','library','permanent_inventory'],
+    'worker-manager':['control','workers','operations','worker_storage'],
+    queue:['jobs','reviews','control','retry'],
+    'processing-detail':['jobs','reviews','control','metadata'],
+  }[root.dataset.live] || ['metadata','control'];
+  const controls=mount({target:status,read,interval,topics,adaptive:true,block,first:1000});
   document.addEventListener('trackspindle:evidence-start',()=>{controls.invalidate();controls.render();});
   document.addEventListener('trackspindle:evidence-end',controls.wake);
   if (groupedQueue) {

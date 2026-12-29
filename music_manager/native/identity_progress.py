@@ -54,6 +54,7 @@ def record(job,review=None,choice=None,manual=False):
     keys=keys_for(data)
     progress,_=IdentityProgress.objects.select_for_update().get_or_create(job=job)
     previous=progress.outcome
+    prior_review = progress.review_id
     progress.review=review
     if review and job.result.get('asset_id'):
         keys.append(digest('acoustic-asset',str(job.result['asset_id'])))
@@ -71,6 +72,22 @@ def record(job,review=None,choice=None,manual=False):
     progress.outcome=('Pending' if review else 'Manual' if manual else 'Recovered' if
                       previous in ('Pending','Rechecking','Recovered') else 'Automatic')
     progress.save()
+    if previous == 'Rechecking' and prior_review:
+        from .models import ReviewDecision
+        # The reviewed identity outcome, not a claim that retention succeeded.
+        request = ReviewDecision.objects.filter(review_id=prior_review,
+            decision__action__in=('retry','reconsider','automatic_reconsider')).order_by('-pk').first()
+        ReviewDecision.objects.create(review_id=prior_review,decision={
+            'action':'retry_outcome','outcome':progress.outcome,'engine':group.get('engine'),
+            'retry_event':str(request.pk) if request else None,
+            'next_review':str(review.pk) if review else None,
+            'next_code':review.diagnostic_code if review else None,
+            'sparse_discovery':group.get('sparse_discovery') or {},
+            'artist_browse_recovered':bool(progress.outcome=='Recovered' and choice
+                                           and choice.get('artist_browse')),
+            'candidate':{k:choice[k] for k in ('recording_id','release_id','track_id','local_track_id',
+                'evidence_recording_id','provider_link') if choice and k in choice},
+        })
     if choice:
         text=choice.get('text') or {}
         rec=choice.get('recording_id') or choice.get('evidence_recording_id')

@@ -15,7 +15,8 @@
       {% endfor %}
     </dl>
     {% for warning in analysis.filename.warnings %}<p>{{ warning }}</p>{% endfor %}
-    {% if analysis.filename.conflicts %}<p>Different claims for {{ analysis.filename.conflicts|join:", " }}</p>{% endif %}
+    {% if analysis.album_context.original_folder_year %}<p>The folder matches the original release year for at least one edition. See each placement for remaining discrepancies.</p>{% endif %}
+    {% if analysis.filename.conflicts and not analysis.album_context.original_folder_year or analysis.album_context.filename_difference %}<p>Raw differences before edition comparison · {{ analysis.filename.conflicts|join:", " }}</p>{% endif %}
   </details>
   {% endif %}
   {% if analysis.identifiers %}
@@ -36,10 +37,29 @@
   {% endif %}{% endwith %}
   {% with group=analysis.album_context %}{% if group %}
   <details class="my-2 text-break"><summary>Album comparison · {{ group.members }} distinct input{{ group.members|pluralize }}</summary>
-    {% if group.country_choice %}<p class="text-break">Equivalent country editions · {% for territory,stamp in group.country_choice.alternatives %}{{ territory }} {{ stamp }}{% if not forloop.last %} · {% endif %}{% empty %}{{ group.country_choice.countries|join:", " }}{% endfor %}. Proposed {{ group.country_choice.chosen }} {{ group.country_choice.date }} ({{ group.country_choice.release }}){% if group.country_choice.precision_preferred %} because it has the most precise compatible release date{% else %} by rank{% endif %}. The source country remains unverified.</p>{% endif %}
+    {% if group.country_choice %}<p class="text-break">{% if group.country_choice.same_country %}Equivalent editions in one country{% else %}Equivalent country editions{% endif %} · {% for territory,stamp in group.country_choice.alternatives %}{{ territory }} {{ stamp }}{% if not forloop.last %} · {% endif %}{% empty %}{{ group.country_choice.countries|join:", " }}{% endfor %}. Proposed {{ group.country_choice.chosen }} {{ group.country_choice.date }} ({{ group.country_choice.release }}){% if group.country_choice.precision_preferred %} because it has the most precise compatible release date{% else %} by rank{% endif %}. {% if group.country_choice.same_country %}The original edition ID remains uncertain.{% else %}The source country remains unverified.{% endif %}</p>{% endif %}
     {% if group.search_stages %}<p>Discovery · {{ group.search_stages|join:" → " }}</p>{% endif %}
     {% if group.patterns %}<p>Possible systematic tag problems · {{ group.patterns|join:", " }}</p>{% endif %}
     {% if group.context_limited %}<p>Large group. Only the closest compatible observations were compared.</p>{% endif %}
+    {% if group.fallback %}<p>Additional recording membership requests · {{ group.fallback.shown }} of {{ group.fallback.available }}{% if group.fallback.compared != None %} · {{ group.fallback.compared }} validated, {{ group.fallback.unexamined }} not validated, {{ group.fallback.capped }} capped{% endif %}{% if group.fallback.supported != None %}. Browse metadata supports {{ group.fallback.supported }} and conflicts with {{ group.fallback.conflicting }}. {% if group.fallback.provisional != None %}Excluded by barcode · {{ group.fallback.excluded_barcode }}. Excluded by release group · {{ group.fallback.excluded_group }}. Other conflicts kept for comparison · {{ group.fallback.provisional }}.{% else %}Filtered {{ group.fallback.filtered }} from the detail requests.{% endif %} Incomplete results still require review.{% endif %}</p>{% endif %}
+    {% if group.fallback.window != None %}
+      <p>Recording memberships · {{ group.fallback.window }} in this batch starting after {{ group.fallback.offset }} · {{ group.fallback.replayed }} earlier details requested from cache.
+      {{ group.fallback.excluded_track }} excluded by release-track ID and {{ group.fallback.excluded_membership }} by recording membership.
+      {% if group.fallback.remaining != None %}
+        Reached {{ group.fallback.scanned }} of {{ group.fallback.ordered }} · {{ group.fallback.remaining }} still ahead.
+        {{ group.fallback.replay_omitted }} earlier possibilities outside this comparison.
+        {{ group.fallback.excluded_slot_recording }} excluded because the tagged slot has a different recording.
+      {% endif %}
+      {% if group.membership_resume %}A retry can continue with the next batch if the membership list is unchanged.{% endif %}</p>
+    {% endif %}
+    {% if group.arrangement_hits != None %}<p>Arrangement search · {{ group.arrangement_hits }} possible recordings{% if group.arrangement_editions != None %} · {{ group.arrangement_editions }} additional editions found by album search{% endif %}. These are suggestions only.</p>{% endif %}
+    {% if group.pass_reason and not group.second_pass %}<p>Album reconsideration ·
+      {% if group.pass_reason == 'disabled' %}Unavailable for this source or policy.
+      {% elif group.pass_reason == 'protected' %}An earlier decision requires review.
+      {% elif group.pass_reason == 'incomplete' %}The provider comparison was incomplete.
+      {% elif group.pass_reason == 'conflicting' %}Source claims conflict.
+      {% elif group.pass_reason == 'waiting' %}Waiting for related files.
+      {% else %}No related jobs were still processing.{% endif %}</p>{% endif %}
     {% if group.provider_retries %}<p>Provider retries · {{ group.provider_retries }}</p>{% endif %}
     {% if group.second_pass %}<p>Reconsidered after waiting for related album evidence.</p>{% endif %}
     {% if group.profile_preview %}<details><summary>How other profiles would treat this proposal</summary>
@@ -47,6 +67,45 @@
     {% for label,reason in group.profile_preview.items %}<p>{{ label }} · {{ reason|default:"Passes profile checks" }}</p>{% endfor %}</details>{% endif %}
     <p>{{ group.profile|capfirst }} · {{ group.decision }}</p>
     {% if group.catalog_agreement %}<p>Catalog comparison · {{ group.catalog_agreement }}</p>{% endif %}
+    {% if group.acoustic_comparison.neighbors %}<details><summary>Neighboring evidence · {{ group.acoustic_comparison.album_peer_count }} album claims, {{ group.acoustic_comparison.peer_count }} independent recordings{% if group.acoustic_comparison.assigned_peer_count != None %}, {{ group.acoustic_comparison.assigned_peer_count }} assigned as expected{% endif %}</summary><p>Album evidence alone does not resolve a recording.</p><ul>{% for peer in group.acoustic_comparison.neighbors %}<li>Observation {{ forloop.counter }}{% if peer.disc and peer.position %} · Disc {{ peer.disc }}, track {{ peer.position }}{% endif %}{% if peer.basis == 'prior_direct' %} · Retained audio with an independent recording comparison{% elif peer.basis == 'prior_unique' %} · Retained audio with a unique fingerprint{% elif peer.basis == 'unique' %} · Unique fingerprint{% elif peer.basis == 'confirmed' %} · Previously confirmed{% endif %} · Album {% if peer.album %}supported{% else %}not supported{% endif %} · Recording {% if peer.recording %}independent{% else %}not independently confirmed{% endif %}{% if peer.origin == 'recovered_event' %} · Recovered by an independent worker decision{% elif peer.origin == 'automatic_event' %} · Original worker decision{% elif peer.origin == 'first_snapshot' %} · First outcome confirmed{% endif %}
+      {% if peer.engine %} · Engine {{ peer.engine }}{% endif %}
+      {% if peer.legacy_timing %} · Historical timing label{% endif %}
+      {% if peer.assigned == True %} · Assigned at the expected position{% elif peer.assigned == False %} · Expected assignment missing{% endif %}
+      {% if peer.history_detail %} · {{ peer.history_detail }}
+      {% elif peer.history == 'protected' %} · Protected or revised decision
+      {% elif peer.history == 'missing_decision' %} · No single saved worker decision
+      {% elif peer.history == 'different_source' %} · Source or legacy tags could not be confirmed
+      {% elif peer.history == 'dependent' %} · Placement route cannot supply independent evidence
+      {% elif peer.history == 'incomplete_proof' %} · Original recording comparison could not be reproduced
+      {% elif peer.history == 'catalog_mismatch' %} · Catalog agreement not established
+      {% elif peer.history == 'retention_missing' %} · Matching retained audio unavailable
+      {% elif peer.history == 'no_history' %} · No eligible completed placement{% endif %} · {{ peer.reasons|join:", " }}</li>{% endfor %}</ul></details>{% endif %}
+    {% if group.manifest_differences %}<p>Release manifest differences: {{ group.manifest_differences|join:", " }}.</p>{% endif %}
+    {% if group.shared_checks %}<details><summary>Shared recording requirements</summary>
+      <p>Ordinary timing and album timing are separate paths. Album timing also needs two independently supported tracks on this disc and a unique assignment.</p>
+      <ul>{% for key,met in group.shared_checks.items %}<li>{% if key == 'complete_details' %}All recording details available{% elif key == 'exact_target_codes' %}Exact recording ISRCs{% elif key == 'catalog_clear' %}No catalog conflict found in recording comparison{% elif key == 'two_independent_tracks' %}Two independent tracks on this disc{% elif key == 'assigned_witnesses' %}All independent tracks assigned as expected (at least two){% elif key == 'unopposed' %}Unopposed tagged position{% elif key == 'leading_assignment' %}Unique leading assignment{% elif key == 'complete_search' %}Complete search{% elif key == 'ordinary_timing' %}Ordinary timing{% elif key == 'album_timing' %}Album timing{% else %}{{ key }}{% endif %} · {{ met|yesno:"Met,Unmet" }}</li>{% endfor %}</ul>
+      {% for mid,status in group.acoustic_comparison.duration_lookup.items %}
+        <p>{{ mid|slice:":8" }} · Additional recording duration lookup · {{ status }}</p>
+      {% endfor %}
+      {% for mid,length in group.acoustic_comparison.nested_duration_hints.items %}<p>{{ mid|slice:":8" }} · A cached MusicBrainz release lists a recording length of {{ length }} ms. For comparison only.</p>{% endfor %}
+      {% for mid,length in group.acoustic_comparison.catalog_duration_hints.items %}<p>{{ mid|slice:":8" }} · Catalog length {{ length }} ms. MusicBrainz recording length unavailable. Excluded from timing decisions.</p>{% endfor %}
+    </details>{% endif %}
+    {% if group.assignment_differences %}<details><summary>Assignment differences</summary><ul>
+      {% for change in group.assignment_differences %}<li>{{ change.release }}{% if change.job %} · {{ change.prior_disc|default:"?" }}/{{ change.prior_track|default:"?" }} → {{ change.disc|default:"?" }}/{{ change.track|default:"?" }}{% endif %} · {{ change.fields|join:", " }}</li>{% endfor %}
+    </ul></details>{% endif %}
+    {% if group.territory_check %}<p>Country comparison ·
+      {% if group.territory_check == 'equivalent' %}Equivalent editions confirmed.
+      {% elif group.territory_check == 'date' %}Release dates are missing or incompatible.
+      {% elif group.territory_check == 'assignment' %}The tracklists do not establish equivalent assignments.
+      {% elif group.territory_check == 'territory' %}The countries do not establish distinct, unclaimed territories.
+      {% elif group.territory_check == 'manifest' %}Full release details differ or cannot be compared.
+      {% elif group.territory_check == 'support' %}At least one placement lacks independent support.
+      {% else %}Recording or position differs.{% endif %}</p>{% endif %}
+    {% if group.remix_relation == 'remix hyphen' %}<p>The same remixer and base title were corroborated despite a hyphen in the remix label.</p>
+    {% elif group.remix_relation == 'remixer word order' %}<p>The release track and recording put the same remixer credit in a different order. The remixer tag, identifiers, fingerprint, timing and album position agree.</p>
+    {% elif group.remix_spelling %}<p>The remixer credit matches. A one-letter spelling difference in the mix name was corroborated by the recording IDs, fingerprint, duration and tracklist.</p>
+    {% elif group.remix_exception %}<p>Remix names agree with the placement IDs, recording fingerprint, timing and tracklist. The original titles remain in the comparison.</p>{% endif %}
+    {% if group.credit_exception %}<p>Track artist · {{ group.credit_exception }} credit corroborated by identifiers, fingerprint and tracklist. The original artist tag remains in the source evidence.</p>{% endif %}
     {% if group.route %}<p>Decision route · {{ group.route }}</p>{% endif %}
     {% if group.diagnostics %}
     <details><summary>Candidate diagnostics · {{ group.diagnostics.alternatives }} compared</summary>
@@ -56,8 +115,21 @@
     {% endif %}
     {% for key,value in group.assessment.items %}<span class="me-2">{{ key|capfirst }} · {{ value }}</span>{% endfor %}
     {% if group.browsed_peers %}<p>{{ group.browsed_peers }} distinct peer recordings compared · {{ group.common_count }} shared releases</p>{% endif %}
-    {% if group.bases %}<details><summary>Why these files were grouped</summary>
-    {% for peer,bases in group.bases.items %}<p>Job {{ peer }} · shared {{ bases|join:", " }}</p>{% endfor %}</details>{% endif %}
+    {% if group.inputs %}
+      <details><summary>Grouped files and evidence</summary>
+        <p class="detail-help">A shared album and artist can suggest related files. They cannot establish the edition.</p>
+        <ol class="ps-3">
+        {% for input in group.inputs %}
+          <li class="mb-2"><a href="{% url 'job' input.job %}" title="Processing details · {{ input.job }}">{{ input.name }}</a>
+            <div>{{ input.kind }}{% if input.number %} · Disc {{ input.disc|default:"unknown" }} · Track {{ input.number }}{% endif %}</div>
+            {% if input.bases %}<small>Shared {{ input.bases|join:", " }}</small>{% endif %}
+          </li>
+        {% endfor %}
+        </ol>
+      </details>
+    {% elif group.bases %}<details><summary>Why these files were grouped</summary>
+      {% for peer,bases in group.bases.items %}{% url 'job' peer as peer_url %}<p>{% if peer_url %}<a href="{{ peer_url }}" title="{{ peer }}">Job {{ peer|slice:":8" }}</a>{% else %}Job {{ peer }}{% endif %} · shared {{ bases|join:", " }}</p>{% endfor %}</details>
+    {% endif %}
     <p>{{ group.limits.tolerance }} ms comparison tolerance · {{ group.limits.families }} required evidence families · {{ group.limits.coverage }}% minimum coverage · {{ group.limits.lead }} point minimum lead</p>
     <p>At analysis time, {{ group.duplicates }} duplicate{{ group.duplicates|pluralize }} and {{ group.excluded }} incompatible or stale observation{{ group.excluded|pluralize }} were excluded. Coverage describes the proposed tracklist only.</p>
     {% if group.incomplete %}<p class="text-warning-emphasis">Incomplete evidence. A lookup failed or a comparison budget was reached.</p>{% endif %}
@@ -65,14 +137,31 @@
     {% if group.description_field %}<p>The proposed {{ group.description_field }} differs by a recognized subtitle. The recording, release and track IDs, ISRC, acoustic evidence and tracklist support this comparison. Final placement checks still apply.</p>{% endif %}
     {% for edition in group.editions %}
       {% with run=edition.numbering_run %}{% if run %}<p>Disc {{ run.disc }} · Source tracks {{ run.first }}–{{ run.last }} align with positions {{ run.start }}–{{ run.end }}. Review the numbering before deciding.</p>{% endif %}{% endwith %}
-      <details><summary>{{ edition.release }} · {% if edition.incomplete %}incomplete{% else %}rank {{ edition.rank }} · {{ edition.coverage }}% coverage{% if edition.competing %} · tied editions{% endif %}{% endif %}</summary>
+      <details><summary>{% if edition.file_rank %}File rank {{ edition.file_rank }}{% elif not edition.incomplete and not edition.focus %}This file unassigned{% else %}Tracklist{% endif %} · {% if edition.incomplete %}incomplete{% else %}Album rank {{ edition.rank }} · {{ edition.coverage }}% coverage{% if edition.competing %} · tied editions{% endif %}{% if edition.excluded_by %} · excluded{% endif %}{% endif %} · {{ edition.release }}</summary>
       {% if not edition.incomplete %}
-      <p>{{ edition.gaps }} open positions · {{ edition.unmatched }} unassigned inputs · {{ edition.collisions }} collisions · {{ edition.order_breaks }} order changes · {{ edition.tied_rows }} inputs with equal top scores</p>
+      {% if edition.excluded_by %}
+        <p class="text-warning-emphasis">Excluded from automatic placement by {{ edition.excluded_by|join:", " }}</p>
+        {% for row in edition.exclusion_values %}<p>{{ row.field }} · File {{ row.source|join:", "|default:"Unavailable" }} · Release {{ row.proposed|join:", "|default:"Unavailable" }}</p>{% endfor %}
+      {% endif %}
+      <p>{{ edition.gaps }} open positions · {{ edition.unmatched }} unassigned inputs · {{ edition.collisions }} repeated positions · {{ edition.order_breaks }} order changes · {{ edition.tied_rows }} inputs with equal top scores</p>
+      {% if edition.competitors %}<p class="text-warning-emphasis">{{ edition.competitors }} other input{{ edition.competitors|pluralize }} could fit this file’s position.</p>{% endif %}
+      {% if edition.copy_count %}<p>{{ edition.copy_count }} independently supported cop{{ edition.copy_count|pluralize:"y,ies" }} counted once for placement. Quality selection remains separate.</p>{% endif %}
+      {% if edition.incompatible_count %}<p>{{ edition.incompatible_count }} album-only claim{{ edition.incompatible_count|pluralize }} ruled out by recording, title and duration.</p>{% endif %}
+      {% if edition.provisional_count %}<p>{{ edition.provisional_count }} possible tagged position{{ edition.provisional_count|pluralize }} awaiting recording evidence. These are excluded from coverage and independent support.{% if edition.potential_positions %} If confirmed, {{ edition.potential_positions }} positions would be covered ({{ edition.potential_coverage }}%).{% endif %}</p>{% endif %}
+      {% if edition.issues %}
+        <details><summary>Repeated positions and unassigned files</summary>
+          {% for issue in edition.issues %}
+            <p class="small"><a href="{% url 'job' issue.job %}">{% if issue.name %}{{ issue.name }}{% else %}Input {{ issue.input }}{% endif %}</a>
+              {% if issue.number %} · Disc {{ issue.disc|default:"unknown" }} · Track {{ issue.number }}{% endif %}
+              {% if issue.repeated %} · Repeated claim{% endif %} · {{ issue.note }}{% if issue.provisional %} · Possible position only{% endif %}</p>
+          {% endfor %}
+        </details>
+      {% endif %}
       {% if edition.pattern.scheme %}<p>Numbering · {{ edition.pattern.scheme }}{% if edition.pattern.aligned %} · {{ edition.pattern.aligned }} aligned durations · combined difference {{ edition.pattern.total_delta }} ms · spread {{ edition.pattern.spread }} ms{% endif %}</p>{% endif %}
       {% if edition.isolated %}<p>This position has independent identifiers and no competing assignment.</p>{% endif %}
       {% if edition.witnesses %}<p>{{ edition.witnesses|length }} independent neighboring recordings agree on this edition and their positions.</p>{% endif %}
       {% if edition.tied %}<p>Equally good assignments exist for this file.</p>{% endif %}
-      {% for slot in edition.positions %}<p class="small">Disc {{ slot.disc }} · Track {{ slot.track }} · {% if slot.job == source_job.pk|stringformat:"s" %}This file{% else %}Job {{ slot.job }}{% endif %} · weight {{ slot.weight }} · {{ slot.reasons|join:", " }}</p>{% endfor %}
+      {% for slot in edition.positions %}<p class="small">Disc {{ slot.disc }} · Track {{ slot.track }} · {% if slot.job == source_job.pk|stringformat:"s" %}This file{% else %}{% url 'job' slot.job as slot_url %}{% if slot_url %}<a href="{{ slot_url }}" title="{{ slot.job }}">{% if slot.name %}{{ slot.name }}{% elif slot.input %}Input {{ slot.input }}{% else %}Job {{ slot.job|slice:":8" }}{% endif %}</a>{% else %}Job {{ slot.job }}{% endif %}{% endif %} · weight {{ slot.weight }} · {{ slot.reasons|join:", " }}</p>{% endfor %}
       {% endif %}</details>
     {% empty %}<p>No complete provider tracklist compared.</p>{% endfor %}
   </details>

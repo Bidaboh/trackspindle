@@ -10,7 +10,7 @@ from django.template.loader import render_to_string
 def requested(request):
     return request.headers.get('X-Trackloom-Live') == '1'
 
-def response(request, fragments):
+def response(request, fragments, *, navigation=None):
     # The client's known revision map is advisory only, never used as query input.
     try:
         known = json.loads(request.headers.get('X-Trackloom-Revisions', '{}'))
@@ -42,6 +42,9 @@ def response(request, fragments):
         revision = hashlib.sha256(normalized.encode()).hexdigest()[:20]
         revisions[key] = revision
         if known.get(key) != revision: changed[key] = html
-    result=JsonResponse({'revisions':revisions,'order':list(revisions),'changed':changed})
+    payload = {'revisions':revisions,'order':list(revisions),'changed':changed}
+    if navigation is not None:
+        payload['navigation'] = navigation
+    result = JsonResponse(payload)
     result['Cache-Control']='private, no-store'
     return result

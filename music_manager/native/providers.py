@@ -191,7 +191,7 @@ def valid_response(body,resource,params):
                 return False
         return body.get('id')==mid and (kind!='release' or
             (isinstance(body.get('media'),list) and bool(body['media'])))
-    if kind in ('recording','release'):
+    if kind in ('recording','release','artist'):
         search='query' in params
         count='count' if search else kind+'-count'
         if type(body.get(count)) is not int:return False
@@ -324,8 +324,12 @@ def _fetch(config, resource, params, sources, query, urls, key):
             raise OSError('MusicBrainz '+endpoint+' unavailable.') from None
         observe('musicbrainz','ok',endpoint=endpoint)
         source(sources,resource,endpoint)
+        envelope={'music_manager_cache':1,'origin':endpoint,'body':body}
+        if resource.startswith(('release/','recording/')) or resource=='recording' and 'release' in params or resource=='release' and 'recording' in params:
+            from .identity import manifest_key
+            envelope['manifest_digest']=manifest_key(body)
         ProviderCache.objects.update_or_create(pk=key,defaults={'provider':'musicbrainz',
-            'response':{'music_manager_cache':1,'origin':endpoint,'body':body},
+            'response':envelope,
             'expires_at':timezone.now()+timedelta(seconds=config['PROVIDER_CACHE_TTL_SECONDS'])})
         return body
     raise RuntimeError('MusicBrainz unavailable')

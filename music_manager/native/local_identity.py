@@ -41,11 +41,14 @@ def candidate(track,data,method,similarity=None):
     duration=data['technical'].get('duration_ms') or 0
     known=track.recording.duration_ms
     recordings=mapping.get(('recording',track.recording_id),set())
+    version_conflict = m.version_conflict(tags, text['title'], track.recording.title)
     return {'local_track_id':str(track.pk),'method':method,
             'catalog_tracks':sorted(mapping.get(('track',track.pk),set())),
             'catalog_releases':releases,'edition_uuid':str(track.edition_id), 'local_state':track.edition.local_state,
             'recording_uuid':str(track.recording_id),
             'evidence_recording_id':next(iter(recordings)) if len(recordings)==1 else None,'text':text,'disc':track.disc,'position':track.position,
+            'version_conflict':version_conflict,
+            **({'version_recording_title':track.recording.title} if version_conflict else {}),
             'exact_bytes':method=='exact_bytes','conflicts':conflicts,'mismatches':conflicts,
             'id_conflict':any(k.startswith('musicbrainz_') for k in conflicts),
             'duration_delta_ms':abs(duration-known) if duration and known else None,

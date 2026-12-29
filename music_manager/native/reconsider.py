@@ -4,7 +4,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.http import HttpResponseForbidden, QueryDict
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
@@ -19,7 +19,16 @@ def eligible(scope):
     kind = scope['kind']
     rows = Review.objects.filter(state='pending',job__state='review',
         job__step='identity_review',job__kind__in=['raw','adopt'])
-    if kind=='changed':
+    if kind=='discovery':
+        # Versioned scope. A newer worker must not silently broaden a saved plan.
+        if scope.get('revision') != 69:
+            raise ValueError
+        rows = rows.filter(job__kind='raw', diagnostic_engine__lt=69,
+            diagnostic_code__in=('PROVIDER_NO_CANDIDATES', 'PROVIDER_INCOMPLETE'),
+            diagnostic__sparse_discovery__queries__gt=0).filter(
+                Q(diagnostic_code='PROVIDER_NO_CANDIDATES') |
+                Q(diagnostic__search_gaps__has_any_keys=['sparse_limit','sparse_advisory']))
+    elif kind=='changed':
         rows=rows.filter(identityprogress__outcome='Pending').exclude(identityprogress__status__in=['','Watching'])
     elif kind=='filtered':
         rows=rows.filter(pk__in=reviews.inbox_listing(scope['filters'])[1].values('pk'))
@@ -55,7 +64,9 @@ def inbox_previews(filters, page_ids):
 def selection(request):
     kind=request.POST.get('scope')
     scope=dict(kind=kind)
-    if kind=='selected':
+    if kind=='discovery':
+        scope['revision']=69
+    elif kind=='selected':
         ids=request.POST.getlist('review')
         if not 1<=len(ids)<=reviews.BULK_LIMIT:
             raise ValueError
@@ -96,10 +107,14 @@ def view(request,pk=None):
             except (ValueError, Review.DoesNotExist):
                 return reviews.review_problem(request, 'Refresh your selection',
                     'Reopen Reviews and choose pending identity cases. Album previews also require a known album.')
+            if scope['kind']=='discovery' and effective()['IDENTIFY_MUSICBRAINZ'] not in ('standard','suggest'):
+                return reviews.review_problem(request, 'Discovery disabled',
+                    'Artist release search requires standard or suggestion mode.')
             total=eligible(scope).count()
             if not total:
                 request.session['review_notice'] = {
                     'filtered': 'No pending identity reviews match these filters. Try another file path or review type.',
+                    'discovery': 'No earlier raw reviews with sparse search gaps remain in this scope.',
                     'changed': 'No pending identity reviews have new evidence.',
                     'all': 'There are no pending identity reviews. Quality reviews are handled separately.',
                     'selected': 'Select at least one pending identity review. Quality reviews are handled separately.',
@@ -191,6 +206,8 @@ def tick(stop):
                     return
                 try:
                     result=predict(row,config)
+                    if plan.scope['kind']=='discovery' and result=='Still ambiguous':
+                        result='Artist release search available'
                 except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
                     result='Evidence needs inspection'
                 batch.append(ReconsiderItem(plan=plan,review=row,version=reviews.version(row,row.job),
@@ -226,6 +243,8 @@ def tick(stop):
                 row=Review.objects.select_for_update().get(pk=item.review_id)
                 if (reviews.version(row,job)!=item.version or row.state!='pending' or
                         job.state!='review' or job.step!='identity_review'):
+                    item.state='changed'
+                elif plan.scope['kind']=='discovery' and not eligible(plan.scope).filter(pk=row.pk).exists():
                     item.state='changed'
                 elif item.state=='queued':
                     reviews.retry_or_dismiss(actor,row,job,'retry',batch=plan.pk.hex,reconsider=True)

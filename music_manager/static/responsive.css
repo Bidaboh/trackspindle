@@ -281,3 +281,41 @@ body > .shell {padding-inline:env(safe-area-inset-left) env(safe-area-inset-righ
   html.rm-typing body #rm-tabs {display:none}
   html.rm-typing body #player-dock:not([hidden]) {display:none}
 }
+
+/* Size cards to the review pane, including split desktop layouts. */
+#review-desk .rd-options {container-type:inline-size}
+#review-desk .rd-options.rd-short-list {max-height:none;overflow:visible}
+#review-desk .rd-compact {grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) minmax(0,1fr) auto;align-items:start;gap:.65rem;padding:.65rem}
+#review-desk .rd-compact > div {min-width:0;grid-column:auto;grid-row:auto}
+#review-desk .rd-compact summary {font-size:.85rem;color:var(--bs-link-color)}
+#review-desk .rd-compact .rd-choose button {grid-column:auto;grid-row:auto}
+@container (max-width:42rem) {
+  #review-desk .rd-compact {grid-template-columns:1fr 1fr}
+  #review-desk .rd-compact > :first-child,
+  #review-desk .rd-compact > .rd-choose {grid-column:1/-1}
+  #review-desk .rd-compact .rd-choose {display:flex;flex-wrap:wrap}
+}
+@container (max-width:24rem) {
+  #review-desk .rd-compact {grid-template-columns:minmax(0,1fr);gap:.4rem}
+}
+
+#review-desk [data-acoustic-row].rd-hit-selected > * {
+  --bs-table-bg:var(--bs-primary-bg-subtle);
+  --bs-table-color:var(--bs-body-color);
+  background-color:var(--bs-primary-bg-subtle);
+  color:var(--bs-body-color);
+  box-shadow:none;
+}
+#review-desk [data-acoustic-row].rd-hit-selected > :first-child,
+#review-desk .rd-active .rd-row {
+  background:var(--bs-primary-bg-subtle);
+  box-shadow:inset .22rem 0 var(--bs-primary);
+}
+#review-desk .rd-active [data-inspect] {
+  background:var(--bs-primary);
+  border-color:var(--bs-primary);
+  color:white;
+}
+#review-desk .rd-compact small.text-success-emphasis {color:var(--bs-success-text-emphasis)}
+#review-desk .rd-compact small.text-warning-emphasis {color:var(--bs-warning-text-emphasis)}
+#review-desk .rd-compact small.text-danger-emphasis {color:var(--bs-danger-text-emphasis)}

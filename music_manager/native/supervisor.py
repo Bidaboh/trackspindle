@@ -346,7 +346,7 @@ def main():
         print('Startup: Recovering interrupted jobs.', flush=True)
         queue.recover()
         # Disposable telemetry must not survive a restart or restored database.
-        Statistics.objects.filter(pk__in=['operations','worker_storage']).delete()
+        Statistics.objects.filter(pk__in=['operations','worker_storage','live_counts']).delete()
         # Restore confirmations and individual observation checks do not carry across restarts.
         MaintenanceEvent.objects.filter(kind__in=['restore','source_check'],state__in=['queued','running']).update(
             state='interrupted',updated_at=timezone.now())
@@ -358,15 +358,19 @@ def main():
             Job.objects.filter(state='blocked',step__in=['retention_disabled','review_hold_disabled','publication_writes_disabled','metadata_writes_disabled']).update(state='queued',finished_at=None,available_at=timezone.now())
         Job.objects.filter(kind='adopt',state='succeeded',step='adopted_observation').update(state='queued',finished_at=None,available_at=timezone.now())
         print('Startup: Starting the web interface.', flush=True)
-        web = subprocess.Popen(['gunicorn', 'music_manager.wsgi:application', '--bind',
-            '0.0.0.0:' + os.environ.get('HTTP_PORT', '8095'), '--workers', '1', '--threads', '4',
-            '--access-logfile', '-', '--error-logfile', '-'])
+        web = subprocess.Popen(['gunicorn', 'music_manager.native.asgi:application', '--bind',
+            '0.0.0.0:' + os.environ.get('HTTP_PORT', '8095'), '--workers', '1',
+            '--worker-class', 'asgi', '--asgi-lifespan', 'on', '--websocket-max-message-size', '1024',
+            '--error-logfile', '-'])
         scanner = threading.Thread(target=discovery_loop, args=(stop,), name='discovery')
         scanner.start()
         maintenance=threading.Thread(target=maintenance_loop,args=(stop,),name='maintenance')
         maintenance.start()
         reporting = threading.Thread(target=reporting_loop, args=(stop,), name='database-maintenance')
         reporting.start()
+        from . import live_counts
+        counters = threading.Thread(target=live_counts.run, args=(stop,), name='display-counts')
+        counters.start()
         gate = ClaimGate()
         tuner = worker_runtime.Adaptive()
         resources = worker_scaling.Resources()
@@ -462,6 +466,7 @@ def main():
             scanner.join()
             maintenance.join()
             reporting.join()
+            counters.join()
             for thread, retire in workers.values():
                 retire.set()
                 thread.join()

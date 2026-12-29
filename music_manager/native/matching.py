@@ -157,6 +157,8 @@ def compare_tag(key, existing, expected):
             return False
         if relation=='same':
             return True
+        if medley_relation(existing, expected) == 'different':
+            return False
     if key in ('artist','albumartist') and discovery_text(existing) and discovery_text(existing)==discovery_text(expected):
         return True
     if key == "date":
@@ -214,19 +216,37 @@ def version_key(value):
     return re.sub(r'\bremaster (\d{4})\b',r'\1 remaster',key)
 
 
+_BRACKET = re.compile(r'[\[(]([^\[\]()]{1,240})[\])]')
+_DASH = re.compile(r'\s+[-–—]\s+')
+
+
+def version_descriptions(value):
+    """Read each version phrase once, retaining original wording for review."""
+    text = str(value or '')[:2048]
+    found = []
+
+    def bracket(hit):
+        if not QUALIFIER.search(hit[1]):
+            return hit[0]
+        found.append(hit[1].strip())
+        return ' '
+
+    # A parenthesized remix inside "Album - Song (Artist remix)" belongs
+    # to the parentheses, not to a second mix called "Song (Artist remix)".
+    parts = _DASH.split(_BRACKET.sub(bracket, text).strip())
+    found.extend(part.strip() for part in parts[1:] if QUALIFIER.search(part))
+    base = parts[0].strip()
+    tail = re.search(r'\s+((?:live (?:at|from|in)|radio edit|extended mix|'
+                     r'(?:\d{4} )?remastered|demo version|instrumental version)\b.*)$', base, re.I)
+    bare = re.search(r'\s+(live|acoustic|demo|instrumental|mono|stereo|clean|explicit|karaoke|unplugged)$',
+                     base, re.I)
+    if tail or bare:
+        found.append((tail or bare)[1])
+    return list(dict.fromkeys(found))
+
+
 def versions(value):
-    """Compare complete version descriptions, including named mixes and venues."""
-    text=str(value or '')[:2048]
-    descriptors=re.findall(r'[\[(]([^\[\]()]{1,240})[\])]',text)
-    descriptors.extend(re.split(r'\s+[-–—]\s+',text)[1:])
-    tail=re.search(r'\s+((?:live (?:at|from|in)|radio edit|extended mix|'
-                   r'(?:\d{4} )?remastered|demo version|instrumental version)\b.*)$',text,re.I)
-    if tail:
-        descriptors.append(tail[1])
-    bare=re.search(r'\s+(live|acoustic|demo|instrumental|mono|stereo|clean|explicit|karaoke|unplugged)$',text,re.I)
-    if bare:
-        descriptors.append(bare[1])
-    return sorted({version_key(item) for item in descriptors if QUALIFIER.search(item)})
+    return sorted({version_key(item) for item in version_descriptions(value)})
 
 
 def search_credit(value):
@@ -246,6 +266,25 @@ def credit_variants(value):
     return list(dict.fromkeys(v for v in (raw,main) if v))
 
 
+_MEDLEY = re.compile(r'(?<=\s)[/+](?=\s)')
+
+
+def medley_relation(left, right):
+    """Only substitute spaced separators between the same ordered components."""
+    if not left or not right or left == right or not _MEDLEY.search(left) or not _MEDLEY.search(right):
+        return None
+    a, b = _MEDLEY.split(left), _MEDLEY.split(right)
+    if len(a) != len(b):
+        return 'different'
+    for first, second in zip(a,b):
+        first, second = first.strip(), second.strip()
+        if versions(first) != versions(second):
+            return 'version difference'
+        if not discovery_text(first) or discovery_text(first) != discovery_text(second):
+            return 'different'
+    return 'same'
+
+
 def title_relation(source, proposed, fragment=''):
     left, right = discovery_text(source), discovery_text(proposed)
     if not left or not right:
@@ -256,7 +295,17 @@ def title_relation(source, proposed, fragment=''):
     for full, base in ((left,right),(right,left)):
         if full.startswith(base+' ') and QUALIFIER.fullmatch(full[len(base)+1:]):
             return 'version difference'
+    medley = medley_relation(source, proposed)
+    if medley == 'version difference' or (medley == 'different' and versions(source) != versions(proposed)):
+        return 'version difference'
+    if medley:
+        return medley
     if left==right:
+        return 'same'
+    # Limit compatibility to title spelling. Never fold artist IDs or version descriptions.
+    fold = str.maketrans({'œ':'oe','æ':'ae'})
+    if (left.translate(fold) == right.translate(fold)
+            and versions(source) == versions(proposed)):
         return 'same'
     if versions(source)!=versions(proposed):
         return 'version difference'
@@ -265,6 +314,214 @@ def title_relation(source, proposed, fragment=''):
     if str(source).rstrip().endswith(('...', '…')) and len(left) >= 4 and right.startswith(left):
         return 'fragment'
     return 'different'
+
+
+def filename_omits_version(hint, proposed):
+    """Recognize only the unqualified base of a named, terminal version."""
+    if not hint or QUALIFIER.search(hint) or len(proposed) > 2048:
+        return False
+    bracket = next((hit for hit in _BRACKET.finditer(proposed)
+                    if hit.end() == len(proposed) and QUALIFIER.search(hit[1])), None)
+    if bracket:
+        base = proposed[:bracket.start()]
+    else:
+        parts = _DASH.split(proposed)
+        if len(parts) != 2 or not QUALIFIER.search(parts[1]):
+            return False
+        base = parts[0]
+    return bool(discovery_text(base)) and discovery_text(hint) == discovery_text(base)
+
+
+def mix_parts(title):
+    """Keep the original text for display. Components alone never authorize a match."""
+    if not isinstance(title, str) or len(title) > 768:
+        return None
+    hit = re.fullmatch(r'([^()\[\]]{1,512})\s+\(([^()\[\]]{1,240})\)', title.strip())
+    if not hit or not hit[1].strip() or versions(hit[1]) or _MEDLEY.search(hit[1]):
+        return None
+    description = hit[2].strip()
+    suffix = re.fullmatch(r'(.+?) (mix|remix)', description, re.I)
+    by = re.fullmatch(r'(remix) by (.+)', description, re.I)
+    if not suffix and not by:
+        return None
+    credit, term = (suffix[1], suffix[2]) if suffix else (by[2], by[1])
+    named = re.fullmatch(r"""(.+?) ("[^"]+"|“[^”]+”|'[^']+'|‘[^’]+’)""", credit)
+    return dict(base=hit[1].strip(), description=description,
+                credit=named[1] if named else credit, name=named[2] if named else '', term=term)
+
+
+def remix_relation(artist, placement, recording, remixers=()):
+    """Classify a release-track/recording discrepancy before evidence checks."""
+    expanded = expanded_mix(placement,recording,remixers)
+    if expanded:
+        return expanded
+    def parsed(value):
+        parts = mix_parts(value)
+        if not parts and isinstance(value,str) and value.lower().endswith(' re-mix)'):
+            parts = mix_parts(value[:-8] + ' remix)')
+            if parts:
+                parts['description'] = value.rsplit('(',1)[1][:-1]
+        return parts
+    left, right = parsed(placement), parsed(recording)
+    if not left or not right:
+        return ''
+    # Accept a hyphen in the literal remix label only. A separate exact
+    # remixer credit must identify the entire preceding phrase.
+    if (isinstance(remixers,(tuple,list)) and len(remixers)==1 and isinstance(remixers[0],str)
+            and remixers[0].strip() and not QUALIFIER.search(remixers[0])
+            and left['base'].casefold() == right['base'].casefold()
+            and {left['description'].casefold(),right['description'].casefold()} ==
+                {remixers[0].strip().casefold() + ending for ending in (' remix',' re-mix')}):
+        return 'remix hyphen'
+    if not mix_parts(placement) or not mix_parts(recording):
+        return ''
+    # A single explicit remixer must confirm the entire credit in both
+    # word orders. Never discard a mix name, qualifier or additional artist.
+    if (isinstance(remixers, (tuple,list)) and len(remixers) == 1
+            and isinstance(remixers[0], str) and remixers[0].strip()
+            and left['base'].casefold() == right['base'].casefold()
+            and left['term'].lower() == right['term'].lower() == 'remix'
+            and not left['name'] and not right['name']
+            and left['credit'].casefold() == right['credit'].casefold() == remixers[0].strip().casefold()
+            and not QUALIFIER.search(left['credit'])
+            and left['description'].lower().startswith('remix by ') !=
+                right['description'].lower().startswith('remix by ')):
+        return 'remixer word order'
+    if remix_alias(artist, placement, recording):
+        return 'alias'
+    if remix_spelling(placement, recording, remixers):
+        return 'spelling'
+    return mix_credit_relation(left, right, remixers)
+
+
+def mix_credit_key(value):
+    """Collapse only complete runs of initials, including a DJ prefix."""
+    value = ' '.join(value.casefold().split())
+    value = re.sub(r'^d(?:\. ?| )j\.?(?= )', 'dj', value)
+    if re.fullmatch(r'[a-z](?:(?:\. ?| )[a-z]){1,5}\.?', value):
+        return re.sub('[. ]', '', value)
+    return value
+
+
+def mix_credit_relation(left, right, remixers):
+    # No fuzzy credit expansion, number removal or qualifier substitution.
+    if (left['base'].casefold() != right['base'].casefold() or left['name'] or right['name']
+            or any(p['description'].casefold().startswith('remix by ') for p in (left, right))):
+        return ''
+    first, second = left['credit'], right['credit']
+    key = mix_credit_key(first)
+    if not key or key != mix_credit_key(second) or not re.fullmatch('[a-z ]+', key):
+        return ''
+    if QUALIFIER.search(key) or set(key.split()) & {
+            'original', 'club', 'radio', 'main', 'album', 'single', 'dance', 'extended',
+            'short', 'long', 'instrumental', 'vocal', 'dub', 'edit', 'lp', 'alt', 'vip',
+            'instrument', 'bonus', 'full', 'length', 'clean', 'explicit', 'video', 'version'}:
+        return ''
+    if remixers and (not isinstance(remixers, (list, tuple)) or len(remixers) != 1
+                     or not isinstance(remixers[0], str) or mix_credit_key(remixers[0]) != key):
+        return ''
+    initials = first.casefold() != second.casefold() and any(
+        '.' in c or re.fullmatch(r'[a-z](?: [a-z]){1,5}', c, re.I) for c in (first, second))
+    terms = left['term'].casefold() != right['term'].casefold()
+    if not (initials or terms):
+        return ''
+    # A plain phrase such as "Club mix" is not evidence of a remixer.
+    if not (remixers or re.fullmatch(r'dj [a-z]{2,}', key)
+            or re.fullmatch('[a-z]{2,6}', key) and any(
+                '.' in c or initials or re.fullmatch(r'[A-Z](?: [A-Z]){1,5}', c)
+                for c in (first, second))):
+        return ''
+    return 'initials and terminology' if initials and terms else 'initials' if initials else 'terminology'
+
+
+def remix_spelling(placement, recording, remixers=()):
+    """Compare a named mix only when its credit boundary is independently clear."""
+    def split(title):
+        parts = mix_parts(title)
+        if not parts:
+            return None
+        description = parts['description'].casefold().replace('’', "'").replace('‘', "'")
+        body, _, term = description.rpartition(' ')
+        if term not in ('mix', 'remix'):
+            return None
+        credit, sep, name = body.rpartition(' ')
+        if not sep or not credit.strip() or QUALIFIER.search(credit):
+            return None
+        quoted = (name[0:1], name[-1:]) in (('"', '"'), ('“', '”'), ("'", "'"))
+        if quoted:
+            name = name[1:-1]
+        if (not re.fullmatch('[a-z]{8,64}', name) or QUALIFIER.search(name)
+                or name in {'original', 'clubhouse', 'explicit', 'extended', 'uncensored',
+                            'instrumental', 'acappella', 'orchestral', 'remastered', 'alternative'}):
+            return None
+        return parts['base'].casefold().replace('’', "'").replace('‘', "'"), credit, term, name, quoted
+
+    left, right = split(placement), split(recording)
+    if not left or not right or left[:3] != right[:3]:
+        return False
+    # Without a quoted name or a separate remixer tag, the final word
+    # might be part of a person's name. Never guess that boundary.
+    if remixers:
+        if (not isinstance(remixers, (list, tuple)) or len(remixers) != 1
+                or not isinstance(remixers[0], str) or remixers[0].strip().casefold() != left[1]):
+            return False
+    elif not (left[4] or right[4]):
+        return False
+    a, b = left[3], right[3]
+    return (len(a) == len(b) and a[:2] == b[:2] and a[-1] == b[-1]
+            and sum(x != y for x, y in zip(a, b)) == 1)
+
+
+def remix_alias(artist, placement, recording):
+    """Recognize wording only. Never infer a shared mix from similar names."""
+    def split(title):
+        parts = mix_parts(title)
+        if not parts:
+            return '', ''
+        return parts['base'].casefold(), parts['description'].casefold().replace('’', "'")
+
+    base, left = split(placement)
+    other, right = split(recording)
+    if not base or base != other or left == right:
+        return False
+    # Named mixes need a documented pair scoped to the artist and song.
+    # Never generalize nicknames or discard the name of another mix.
+    if (artist.casefold() == 'daft punk' and base == 'revolution 909' and
+            {left, right} == {'roger sanchez & junior sanchez remix',
+                              "roger & junior's revolutionary war mix"}):
+        return True
+    # A credit can precede "remix" or follow "remix by". Preserve every
+    # character of the credit and decline any extra version qualifier.
+    for first, second in ((left, right), (right, left)):
+        if first.endswith(' remix'):
+            credit = first[:-6].strip()
+            if credit and not QUALIFIER.search(credit) and second == 'remix by ' + credit:
+                return True
+    return False
+
+
+def compare_titles(tags, hints, placement, recording=None):
+    """Return the decision relation and the inputs responsible for version warnings."""
+    titles = tags.get('title') or []
+    tagged = titles[0] if titles else ''
+    hint = hints.get('title_hint') or ''
+    relation = title_relation(tagged or hint, placement, hints.get('fragment_hint'))
+    sources = []
+    if tagged and relation == 'version difference':
+        sources.append('tag')
+    if hint and title_relation(hint, placement) == 'version difference':
+        # An omitted suffix is not a competing mix. Keep the ordinary filename
+        # mismatch, including strict policy and explicit filename-review checks.
+        if (len(titles) == 1 and relation == 'same' and
+                filename_omits_version(hint, placement)):
+            sources.append('omission')
+        else:
+            sources.append('filename')
+    if recording and title_relation(placement, recording) == 'version difference':
+        sources.append('recording')
+    if any(source != 'omission' for source in sources):
+        relation = 'version difference'
+    return relation, sources
 
 
 # Never strip arbitrary parentheticals. Only full, terminal descriptions
@@ -292,10 +549,97 @@ def description_difference(field, left, right):
             and versions(left) == versions(right) and title_relation(left, right) != 'version difference')
 
 
-def version_conflict(tags,title):
-    flags={normalize(v) for v in tags.get('edition_version',[])}
-    descriptors=set(versions(title))
-    for pair in ({'clean','explicit'},{'live','studio'},{'mono','stereo'}):
-        if flags & pair and len((flags|descriptors) & pair)>1:
-            return True
-    return False
+# Match the characteristic of a version description, not every word in it.
+# For example "Live at Studio One" describes a live recording, not a studio cut.
+_VERSION_ATTRIBUTE = re.compile(
+    r'^(?:\d{4} )?(?:recorded )?(live|studio|mono|stereo|clean|explicit)'
+    r'(?=$| (?:at|from|in|on|edit|version|mix|remix|recording|remaster(?:ed)?|'
+    r'cut|session|take|performance|album|radio|audio|lyrics|edition|\d{4})\b)')
+_VERSION_PAIRS = ({'clean','explicit'}, {'live','studio'}, {'mono','stereo'})
+
+
+def _attributes(descriptions):
+    return {match[1] for item in descriptions if (match := _VERSION_ATTRIBUTE.match(item))}
+
+
+def version_conflict(tags, title, recording_title=''):
+    flags = _attributes(discovery_text(v) for v in tags.get('edition_version', []))
+    if not flags:
+        return False
+    # Only inspect recognized descriptors, never scan ordinary title words.
+    descriptors = set()
+    for name in {title, recording_title}:
+        if not name:
+            continue
+        descriptors.update(_attributes(versions(name)))
+        # Bare multiword suffixes need a version term to distinguish them
+        # from lyrics and ordinary words in the track name.
+        suffix = re.search(r'\s(live|studio|mono|stereo|clean|explicit) '
+                           r'(?:edit|version|mix|recording|remaster(?:ed)?)(?: \d{4})?$',
+                           discovery_text(name))
+        if suffix:
+            descriptors.add(suffix[1])
+    return any(flags & pair and pair <= (flags | descriptors) for pair in _VERSION_PAIRS)
+
+
+def arrangement_base(title):
+    """Discovery only. Keep every original version claim intact."""
+    if not isinstance(title,str) or len(title)>512:
+        return ''
+    base = title.strip()
+    qualifier = (r'from\s+.{2,180}|(?:piano|orchestral|acoustic|instrumental|guitar|'
+                 r'violin|symphonic|solo piano|string quartet) (?:rendition|version|arrangement|cover|adaptation)|'
+                 r'extended (?:edition|version|mix|cut)|(?:[0-9]{4} )?(?:digital )?remaster(?:ed)?|cover(?: version| rendition)?|'
+                 r'(?:piano|instrumental|orchestral) cover version|cover by .{2,80}')
+    for _ in range(4):
+        hit = re.fullmatch(r'(.+?)\s+(?:\(([^()]+)\)|\[([^\[\]]+)\])',base)
+        if hit and re.fullmatch(qualifier,hit[2] or hit[3],re.I):
+            base = hit[1].strip()
+            continue
+        tail = re.fullmatch(r'(.+?)\s+(' + qualifier.replace(r'from\s+.{2,180}|','') + r')',base,re.I)
+        if not tail:
+            break
+        base = re.sub(r'\s+[-–—]$', '',tail[1].strip())
+    return base if base != title.strip() and len(discovery_text(base)) >= 4 else ''
+
+
+def mix_difference(placement, recording):
+    """A missing credit is a review lead only. Do not infer who made a mix."""
+    def parse(value):
+        if isinstance(value,str) and len(value)<=768:
+            return re.fullmatch(r'([^()]{1,512})\s+\(([^()]{1,200}) (dub|mix|remix)\)',value.casefold())
+    a,b = parse(placement),parse(recording)
+    if not a or not b or a[1]!=b[1]:
+        return ''
+    if a[3]!=b[3]:
+        return 'mix_type'
+    if a[2].endswith(' '+b[2]) or b[2].endswith(' '+a[2]):
+        return 'extra_credit'
+    return 'mix_name' if a[2]!=b[2] else ''
+
+
+def expanded_mix(placement, recording, remixers):
+    """Compare a literal named mix or dub with a separately tagged prefix."""
+    if not isinstance(remixers,(tuple,list)) or len(remixers)!=1 or not isinstance(remixers[0],str):
+        return ''
+    credit = ' '.join(remixers[0].casefold().split())
+    if not credit or len(credit)>120 or QUALIFIER.search(credit):
+        return ''
+    def parts(value):
+        if isinstance(value,str) and len(value)<=768:
+            return re.fullmatch(r'([^()\[\]]{1,512})\s+\(([^()\[\]]{1,200})\)',value.casefold())
+    a,b = parts(placement),parts(recording)
+    if not a or not b or a[1]!=b[1] or versions(a[1]) or _MEDLEY.search(a[1]):
+        return ''
+    for short, long in ((a[2],b[2]),(b[2],a[2])):
+        # Accept a printed separator only between the exact embedded
+        # remixer name and an otherwise identical full mix designation.
+        if (long in (credit+' '+short,credit+' - '+short,credit+' – '+short) and re.fullmatch(r'[a-z]{3,32} (?:dub|mix|remix)',short)
+                and not QUALIFIER.search(short.split()[0])):
+            return 'expanded credit'
+        words = credit.split()
+        if (3<=len(words)<=6 and all(re.fullmatch('[a-z]+',w) for w in words)
+                and long == credit+' remix' and short.endswith(' remix')
+                and mix_credit_key(short[:-6]) == ''.join(w[0] for w in words)):
+            return 'expanded initials'
+    return ''

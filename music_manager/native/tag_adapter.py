@@ -514,7 +514,7 @@ def identification_tags(audio, family):
     if tags is not None:
         if family in ('id3','id3-readonly'):
             for name,frame in [('composer','TCOM'),('discsubtitle','TSST'),('media','TMED'),
-                               ('compilation','TCMP'),('language','TLAN'),('work','TIT1')]:
+                               ('compilation','TCMP'),('language','TLAN'),('work','TIT1'),('copyright','TCOP'),('remixer','TPE4')]:
                 if items:=_id3_text(tags,frame):
                     values[name]=items
         # Collect explicit aliases separately so a legacy alias cannot overwrite
@@ -532,6 +532,11 @@ def identification_tags(audio, family):
             'acoustid_id': ('ACOUSTID_ID','Acoustid Id'),
             'work_id': ('MUSICBRAINZ_WORKID','MusicBrainz Work Id'),
             'composer': ('COMPOSER','Composer'),
+            'copyright': ('COPYRIGHT','Copyright','cprt'),
+            'phonographiccopyright': ('PHONOGRAPHICCOPYRIGHT','Phonographic Copyright'),
+            'remixer': ('REMIXER','Remixer','WM/ModifiedBy'),
+            'producer': ('PRODUCER','Producer'),
+            'publisher': ('PUBLISHER','Publisher'),
             'alternatealbum': ('ALBUMSORT','Original Album'),
             'musicbrainz_recordingid': ('MUSICBRAINZ_RECORDINGID','MusicBrainz Recording Id'),
             'musicbrainz_releasetrackid': ('MUSICBRAINZ_RELEASETRACKID','MusicBrainz Release Track Id'),
@@ -883,3 +888,4 @@ def has_conflicting_aliases(path,desired):
         extra={'musicbrainz recording id','musicbrainz_recordingid','musicbrainz release track id','musicbrainz_trackid','tracktotal','disctotal','musicbrainz_releasetrackid'}
         return any(frame.desc.casefold() in extra for frame in tags.getall('TXXX'))
     return False
+

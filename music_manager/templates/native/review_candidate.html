@@ -1,17 +1,127 @@
 <div class="rd-comparison" id="compare-{{ candidate.pk }}" data-way-row="candidate-{{ candidate.pk }}" tabindex="-1" role="region" aria-labelledby="placement-{{ candidate.pk }}">
   <div class="section-head flex-wrap">
-    <h3 class="h6 m-0" id="placement-{{ candidate.pk }}">{{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}</h3>
+    <h3 class="h6 m-0" id="placement-{{ candidate.pk }}">#{{ candidate.pk }} · {{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}</h3>
     {% if candidate.agreements %}<button hidden type="button" class="dashboard-button dashboard-button-small" data-fields="file" aria-expanded="false">Show all fields</button>{% endif %}
   </div>
   <p>{{ candidate.visible_text.albumartist|default:"Unknown album artist" }} · {{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
   {% include 'native/candidate_evidence.html' with candidate=candidate only %}
-  {% if candidate.version_warning %}<p class="text-warning-emphasis"><strong>Check the version.</strong> A fingerprint can match across arrangements. Compare the audio and version names before choosing.{% if candidate.evidence.version_penalty %} This conflict lowered the review score by {{ candidate.evidence.version_penalty }} points.{% endif %}</p>
+  {% if candidate.evidence.medley_agreement %}
+    <p class="detail-help">The filename and release use the same medley sections in the same order, including version descriptions.</p>
+  {% endif %}
+  {% with credit=candidate.evidence.credit_comparison %}
+  {% if credit %}
+    <details class="border rounded p-2 mb-2 text-break"{% if candidate.credit_status == 'partial' or candidate.credit_status == 'contradictory' or candidate.credit_status == 'ambiguous' or credit.incomplete_ids %} open{% endif %}>
+      <summary>Artist credits · {{ candidate.credit_status|capfirst }}</summary>
+      {% if candidate.credit_status == 'partial' %}
+        <p>The listed names and IDs agree with the beginning of the track credit. Acceptance also requires independent recording and placement evidence.</p>
+      {% elif candidate.credit_status == 'contradictory' %}
+        <p class="text-warning-emphasis">An artist name or identifier disagrees with the track credit. Compare the names and IDs below.</p>
+      {% elif candidate.credit_status == 'ambiguous' %}
+        <p>The available names and IDs do not establish a unique track credit. Check the original tags.</p>
+      {% elif candidate.credit_status == 'equivalent' %}
+        <p>The same contributors appear in the same order with different formatting.</p>
+      {% endif %}
+      <dl class="small mb-1">
+        <dt>File artist</dt><dd>{{ candidate.artist_source|join:" · "|default:"Unavailable or withheld" }}</dd>
+        <dt>Release track</dt><dd>{{ credit.track|default:"Unavailable" }}</dd>
+        <dt>Recording</dt><dd>{{ credit.recording|default:"Unavailable" }}</dd>
+        <dt>Album</dt><dd>{{ credit.album|default:"Unavailable" }}</dd>
+      </dl>
+      {% if credit.omitted %}<p>Absent from the file credit · {{ credit.omitted|join:", " }}</p>{% endif %}
+      {% if credit.recording_only %}<p>Additional recording credits · {{ credit.recording_only|join:", " }}</p>{% endif %}
+      {% if credit.absent_ids %}<p>Track artists without a corresponding file ID · {{ credit.absent_ids|join:", " }}</p>{% endif %}
+      {% if credit.extra_ids %}<p class="text-warning-emphasis">File IDs outside the track credit · {{ credit.extra_ids|join:", " }}</p>{% endif %}
+      {% if credit.members %}<details><summary>Compare artist IDs</summary>
+        <p>File · {{ credit.listed_ids|join:", "|default:"No valid artist IDs" }}</p>
+        {% for member in credit.members %}<p class="mb-1">{{ member.name }} · {{ member.id }}</p>{% endfor %}
+      </details>{% endif %}
+    </details>
+  {% endif %}
+  {% endwith %}
+  {% if candidate.evidence.excluded_by %}
+    <section class="border rounded p-2 mb-2 text-break">
+      <strong class="text-warning-emphasis">Release excluded from automatic placement</strong>
+      <p class="mb-1">{{ candidate.evidence.excluded_by|join:", " }}</p>
+      {% for row in candidate.evidence.exclusion_values %}
+        <p class="small mb-1"><strong>{{ row.field }}</strong> · File {{ row.source|join:" · "|default:"Unavailable" }} · Release {{ row.proposed|join:" · "|default:"Unavailable" }}</p>
+      {% endfor %}
+    </section>
+  {% endif %}
+  {% if candidate.source_codes %}
+    <details class="border rounded p-2 mb-2 text-break"{% if candidate.source_conflict %} open{% endif %}>
+      <summary{% if candidate.source_conflict %} class="text-warning-emphasis"{% endif %}>Compare catalog and MusicBrainz · ISRCs · {{ candidate.source_status }}</summary>
+      <p class="detail-help">Both records map to the same recording, edition and position · Disc {{ candidate.evidence.disc }} · Track {{ candidate.evidence.position }}. Each ISRC set is compared with the file tags.</p>
+      <div class="table-responsive"><table class="table table-sm mb-1"><thead><tr><th scope="col">Source</th><th scope="col">Saved ISRCs</th><th scope="col">Compared with tags</th></tr></thead>
+      <tbody>{% for source,values in candidate.source_codes.items %}<tr><th scope="row">{{ source }}{% if values.2 %} · Protected manual values{% endif %}</th><td>{{ values.0 }}</td><td>{{ values.1 }}</td></tr>{% endfor %}</tbody></table></div>
+      {% for source,delta in candidate.linked_sources.items %}<small class="d-block">{{ source }} · {% if delta != None %}{{ delta|floatformat:0 }} ms difference{% else %}Duration unknown{% endif %}</small>{% endfor %}
+    </details>
+  {% endif %}
+  {% if candidate.other_conflicts %}
+    <div class="border rounded p-2 mb-2 text-break{% if candidate.source_conflict %} border-warning{% endif %}">
+      <strong class="text-warning-emphasis">Other evidence to review</strong>
+      <p class="mb-1">{{ candidate.other_conflicts|join:", " }}</p>
+      {% if not browse.records or inspecting or browse.lookup or browse.country or browse.year or browse.position or browse.disc or browse.source %}
+        <a href="{% querystring browse records=candidate.pk lookup=None source=None year=None country=None disc=None position=None page=None %}#placements">View all evidence for this placement</a>
+        {% if browse.lookup or browse.country or browse.year or browse.position or browse.disc or browse.source %}<small class="d-block">Includes records outside the current search or filters.</small>{% endif %}
+      {% endif %}
+    </div>
+  {% endif %}
+  {% if candidate.version_notes %}
+    <section class="border rounded p-2 mb-2 text-break" aria-label="Version evidence">
+      {% if candidate.version_warning %}<strong class="text-warning-emphasis">Check the version</strong>
+      {% elif candidate.evidence.remix_exception %}<strong>Corroborated remix names</strong>
+      {% else %}<strong>Filename and version</strong>{% endif %}
+      {% for note in candidate.version_notes %}<p class="mb-1">{{ note }}</p>{% endfor %}
+      {% if candidate.mix_rows %}
+        <div class="table-responsive">
+          <table class="table table-sm small align-middle mb-1">
+            <caption class="caption-top">Version wording{% if candidate.mix_differences %} · Differences in {{ candidate.mix_differences|join:", " }}{% endif %}</caption>
+            <thead><tr><th scope="col">Source</th><th scope="col">Base title</th><th scope="col">Credit or wording</th><th scope="col">Quoted name</th><th scope="col">Type</th></tr></thead>
+            <tbody>{% for source,cells in candidate.mix_rows %}
+              <tr><th scope="row">{{ source }}</th>{% for value,changed in cells %}<td{% if changed %} class="table-warning fw-semibold"{% endif %}>{{ value }}</td>{% endfor %}</tr>
+            {% endfor %}</tbody>
+          </table>
+        </div>
+        {% if candidate.mix_hint == 'initials and terminology' %}<p>The initials agree after removing separators. The titles use “mix” and “remix” differently.</p>
+        {% elif candidate.mix_hint == 'initials' %}<p>The initials agree after removing separators.</p>
+        {% elif candidate.mix_hint == 'terminology' %}<p>The credit agrees. Check whether “mix” and “remix” describe the same audio.</p>{% endif %}
+        <details><summary>Original titles and version evidence</summary>
+      {% endif %}
+      <dl class="small mb-1">
+        {% for source,value in candidate.version_rows %}
+          <dt>{{ source }}</dt><dd class="mb-1">{{ value }}</dd>
+        {% endfor %}
+      </dl>
+      {% if candidate.mix_rows %}</details>{% endif %}
+      {% if candidate.version_warning %}<p class="detail-help mb-0">A fingerprint can match across arrangements. Compare the audio and version names before choosing.{% if candidate.evidence.version_penalty %} This conflict lowered the review score by {{ candidate.evidence.version_penalty }} points.{% endif %}</p>{% endif %}
+    </section>
   {% elif candidate.description_field %}<p>Possible {{ candidate.description_field }} subtitle difference. A subtitle alone cannot confirm the recording, edition or position.</p>{% endif %}
   {% if candidate.position_warning %}<p>Check disc and track order against the full tracklist. A recording ID alone cannot settle numbering.</p>{% endif %}
   {% with run=candidate.evidence.numbering_run %}{% if run %}<p>Disc {{ run.disc }} · {{ run.count }} consecutive files numbered {{ run.first }}–{{ run.last }} align with positions {{ run.start }}–{{ run.end }}. Check the edition before accepting this shift.</p>{% endif %}{% endwith %}
+  {% if candidate.identifier_rows %}
+    <section class="border rounded p-2 mb-2 text-break" aria-label="Identifier evidence">
+      <strong>Identifier evidence</strong>
+      {% for note in candidate.identifier_notes %}<p class="mb-1">{{ note }}</p>{% endfor %}
+      <dl class="small mb-1">
+        {% for label,source,other,result in candidate.identifier_rows %}
+          <div class="border-top py-1">
+            <dt>{{ label }} · {{ result }}</dt>
+            <dd class="row gx-2 gy-1 mb-0">
+              <div class="col-12 col-md-6"><strong>File tags</strong><br>{{ source|join:" · "|default:"Unavailable" }}</div>
+              <div class="col-12 col-md-6"><strong>{{ candidate.identifier_source }}</strong><br>{{ other|join:" · "|default:"Unavailable" }}</div>
+            </dd>
+          </div>
+        {% endfor %}
+      </dl>
+      {% if candidate.label_pairs %}
+        <strong class="small">MusicBrainz label and catalog number pairs</strong>
+        <ul class="mb-0">{% for pair in candidate.label_pairs %}<li>{{ pair|join:" — " }}</li>{% endfor %}</ul>
+      {% endif %}
+    </section>
+  {% endif %}
   {% if candidate.edition_warning %}<p>Check the edition against the source tags and release identifiers. Another edition may share this recording.</p>{% endif %}
   {% if can_search and candidate.recording_search and not quality_case %}
-    <form method="post" action="{{ decision_url }}?inbox={{ inbox|urlencode }}" class="mb-2">{% csrf_token %}
+    <form method="post" action="{{ search_url }}" class="mb-2">{% csrf_token %}
       <input type="hidden" name="recording_id" value="{{ candidate.recording_search }}">
       <button class="dashboard-button dashboard-button-small" name="action" value="search">Find editions of this recording</button>
       <small>Search MusicBrainz and add suggestions only.</small>
@@ -24,14 +134,16 @@
       <thead><tr><th>Field</th><th>File tags</th><th>Placement</th><th>Result</th></tr></thead>
       <tbody>
         {% for label,values,proposed,status in candidate.comparison %}
-          <tr{% if status == 'Matches' %} data-match{% endif %}>
+          <tr{% if status == 'Matches' or status == 'Equivalent credit' %} data-match{% endif %}>
             <th scope="row">{{ label }}</th><td>{{ values|join:" · "|default:"—" }}</td><td>{{ proposed|default:"—" }}</td>
             <td class="{% if status == 'Different' %}text-warning-emphasis fw-bold{% elif status == 'Matches' %}text-success-emphasis{% else %}text-body-secondary{% endif %}">{{ status }}</td>
           </tr>
         {% endfor %}
-        {% for label in candidate.extra_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">Check the recorded evidence below</td><td class="text-warning-emphasis">Conflict</td></tr>{% endfor %}
+        {% for label in candidate.extra_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">{% if label == 'Version descriptions' or label == 'Embedded version' %}See version evidence above{% elif candidate.identifier_rows and label in candidate.identifier_checks %}See identifier evidence above{% else %}Check the recorded evidence below{% endif %}</td><td class="text-warning-emphasis">Conflict</td></tr>{% endfor %}
         {% for label in candidate.missing_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">No comparable evidence</td><td>Missing evidence</td></tr>{% endfor %}
-        {% if not candidate.differences and not candidate.gaps %}<tr hidden data-complete><td colspan="4">All compared fields match. Check the edition and identifiers separately.</td></tr>{% endif %}
+        {% if not candidate.differences and not candidate.gaps %}
+          <tr hidden data-complete><td colspan="4">{% if candidate.other_conflicts %}These fields match for this suggestion. Check the warnings from other records above.{% else %}All compared fields match. Check the edition and identifiers separately.{% endif %}</td></tr>
+        {% endif %}
       </tbody>
     </table>
   </div>
@@ -65,6 +177,7 @@
       <p>{{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
       <p class="detail-help">{% if candidate.evidence.local_track_id %}Local placement · {{ candidate.evidence.local_track_id }}{% else %}MusicBrainz release · {{ candidate.evidence.release_id }}{% endif %}</p>
       {% if candidate.conflicts %}<p class="alert alert-warning">Check before approval · {{ candidate.conflicts|join:", " }}</p>{% endif %}
+      {% if candidate.other_conflicts %}<p class="alert alert-warning">Check other evidence for this placement before approving · {{ candidate.other_conflicts|join:", " }}</p>{% endif %}
       {% if candidate.evidence.filename_conflicts %}<p>Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
       <p>{{ candidate.gaps }} field{{ candidate.gaps|pluralize }} with missing evidence. Approval returns this job to processing.</p>
       <form method="post" action="{{ decision_url }}?inbox={{ inbox|urlencode }}">{% csrf_token %}

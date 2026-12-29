@@ -4,7 +4,7 @@
 
 **Your music library, thoughtfully organized.** Self-hosted audio discovery, identity matching, quality assessment, review, library adoption and album preparation. Built for local music collections, not music downloads or streaming.
 
-[Installation](docs/INSTALL.md) · [How files are identified](docs/FILE_IDENTIFICATION.md) · [Alpha.3 changes](docs/ALPHA-3.md) · [Alpha.2 changes](docs/ALPHA-2.md) · [Upgrade guide](docs/UPGRADING.md) · [First public prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) · [Report an issue](https://github.com/Bidaboh/trackspindle/issues)
+[Installation](docs/INSTALL.md) · [How files are identified](docs/FILE_IDENTIFICATION.md) · [Alpha.4 changes](docs/ALPHA-4.md) · [Alpha.3 changes](docs/ALPHA-3.md) · [Alpha.2 changes](docs/ALPHA-2.md) · [Upgrade guide](docs/UPGRADING.md) · [First public prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) · [Report an issue](https://github.com/Bidaboh/trackspindle/issues)
 
 ## What it does
 
@@ -98,6 +98,6 @@ For ordinary support and bug reports, use the
 [issue tracker](https://github.com/Bidaboh/trackspindle/issues).
 Do not include private library data. Follow [security guidance](SECURITY.md) for vulnerabilities rather than using public issues.
 
-For Linux amd64, use the image digest from the matching prerelease manifest. The [alpha.2 prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.2) uses `ghcr.io/bidaboh/trackspindle@sha256:91da5236505f29ccea8b4b8fead8cf559347ec4b0261cf04c9e852b66fb30f12`. Later source changes require a newer image. The project is alpha software, not a stable release. See [versioning](docs/VERSIONING.md) and
+For Linux amd64, use the image digest from the matching prerelease manifest. See [published releases](https://github.com/Bidaboh/trackspindle/releases) for available versions. Alpha.4 source includes Engine 69 and requires database migrations through 0046. Read the upgrade guide before changing images. The project is alpha software, not a stable release. See [versioning](docs/VERSIONING.md) and
 [image release preparation](docs/RELEASING.md) for the release numbering, build and distribution policy.
 

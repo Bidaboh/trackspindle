@@ -1,5 +1,5 @@
 """Separate an exact recording match from its possibly many release placements."""
-from . import local_identity, matching, identification_routes
+from . import local_identity, matching, identification_routes, identifiers
 from .models import ExternalIdentity, Track
 
 
@@ -25,9 +25,9 @@ def mapped(kind,value):
     return str(ids[0]) if len(ids)==1 else None
 
 
-def authorized(rows,data,policy,recording_id):
+def authorized(rows,data,policy,recording_id, *, resolved=False):
     hits=identification_routes.recording_hits(policy,data)
-    if hits and hits!={recording_id}:
+    if hits and hits!={recording_id} and not (resolved and recording_id in hits):
         return False
     if any(v.casefold()!=recording_id for v in data['tags'].get('musicbrainz_recordingid',[])):
         return False
@@ -91,7 +91,7 @@ def reconcile(options,choice,data,policy):
     if not rows:
         return True
     rid=recording(rows)
-    if (not rid or rid!=choice['recording_id'] or not authorized(rows,data,policy,rid)
+    if (not rid or rid!=choice['recording_id'] or not authorized(rows,data,policy,rid, resolved=choice.get('shared_resolution'))
             or choice.get('recording_conflict') or choice.get('code_conflict')):
         return False
     same=[o for o in rows if choice['release_id'] in o['catalog_releases']]
@@ -184,13 +184,178 @@ def local_block(choice,data,policy):
     return ''
 
 
-def final_reason(choice,data,policy,summary):
-    from .identification_policy import review_reason
+def annotate_placements(options, data, policy):
+    """Batch local review projections. Keep local and provider decision IDs separate."""
+    from .models import MetadataFact
+    from . import edition_evidence
+    from collections import defaultdict
+    linked = [o for o in options if not o.get('local_state') and o.get('evidence_recording_id')
+              and len(o.get('catalog_tracks', [])) == len(o.get('catalog_releases', [])) == 1]
+    if not linked:
+        return
+    expected = [('edition','catalog_releases','edition_uuid'), ('track','catalog_tracks','local_track_id'),
+                ('recording','evidence_recording_id','recording_uuid')]
+    mappings = defaultdict(set)
+    for kind, field, key in expected:
+        ids = list({o[field] if kind == 'recording' else o[field][0] for o in linked})
+        for start in range(0, len(ids), 500):
+            pairs = ExternalIdentity.objects.filter(provider='musicbrainz', kind=kind,
+                external_id__in=ids[start:start+500], entity_id__isnull=False).values_list('external_id','entity_id')
+            for public, internal in pairs:
+                mappings[kind, public].add(str(internal))
+    verified = []
+    for o in linked:
+        rid, tid, mid = o['catalog_releases'][0], o['catalog_tracks'][0], o['evidence_recording_id']
+        if any(mappings[kind, public] != {o[key]} for (kind, field, key), public in zip(expected, (rid,tid,mid))):
+            continue
+        o['provider_link'] = dict(release_id=rid, track_id=tid, recording_id=mid)
+        verified.append(o)
+    hints = data.get('filename') or {}
+    if not policy.get('IDENTIFY_FILENAME_HINTS', True) or not hints.get('year_hint'):
+        return
+    facts = defaultdict(list)
+    ids = list({o['edition_uuid'] for o in verified})
+    for start in range(0, len(ids), 500):
+        rows = MetadataFact.objects.filter(album__edition__pk__in=ids[start:start+500],
+            field='originaldate', selected=True, source='musicbrainz', manual=False
+            ).values_list('album__edition__pk','source_entity','values')
+        for eid, group, values in rows:
+            if len(values) == 1 and group:
+                facts[str(eid)].append((group, values[0]))
+    for o in verified:
+        values = facts[o['edition_uuid']]
+        if len(values) != 1:
+            continue
+        group, original = values[0]
+        if [v.lower() for v in data['tags'].get('musicbrainz_releasegroupid', [])] != [group]:
+            continue
+        release = {'date':o['text']['date'], 'release-group':{'first-release-date':original}}
+        kind = edition_evidence.folder_year(hints, data['tags'], release)
+        if kind:
+            o.update(folder_year_match=kind, folder_year=hints['year_hint'])
+            o['filename_conflicts'] = [k for k in o.get('filename_conflicts', []) if k != 'date']
+
+
+def shared_catalog_safe(choice, data, policy, summary):
+    """Recheck the proposal before and under the catalog lock. Never merge mappings."""
+    from .models import Edition, Recording, MetadataFact
+    if not identification_routes.shared_placement(choice, summary, data['tags'], policy):
+        return False
+    proof = summary['acoustic_comparison']
+    hits = identification_routes.recording_hits(policy, data)
+    if set(proof['rows']) != hits or len(hits) < 2:
+        return False
+    mappings = {}
+    for kind in ('edition', 'recording', 'track'):
+        key = 'release_id' if kind == 'edition' else kind + '_id'
+        external = choice[key]
+        ids = set(ExternalIdentity.objects.filter(provider='musicbrainz', kind=kind,
+            external_id=external, entity_id__isnull=False).values_list('entity_id', flat=True).distinct()[:2])
+        if len(ids) > 1:
+            return False
+        mappings[kind] = next(iter(ids), None)
+    rid, eid, tid = (mappings[k] for k in ('recording','edition','track'))
+    rivals = hits - {choice['recording_id']}
+    known = {}
+    for external, pk in ExternalIdentity.objects.filter(provider='musicbrainz', kind='recording',
+            external_id__in=list(rivals), entity_id__isnull=False).values_list('external_id', 'entity_id'):
+        if pk == rid or known.setdefault(external, pk) != pk:
+            return False
+    if known:
+        facts = MetadataFact.objects.filter(recording_id__in=list(known.values()), selected=True,
+                                             field='isrc').values_list('values', flat=True)
+        wanted = identifiers.claimed(data['identifiers'], 'isrc')
+        if any(identifiers.recording_codes(wanted, codes) not in ('Missing', 'Disjoint') for codes in facts):
+            return False
+        if eid:
+            for mid,pk in known.items():
+                slots = set(Track.objects.filter(edition_id=eid,recording_id=pk).values_list('disc','position'))
+                if slots and (proof.get('basis') not in ('slot_disjoint','slot_mixed')
+                        or not proof['rows'].get(mid,{}).get('slot_excluded')
+                        or slots!={tuple(pair) for pair in proof['slots'].get(mid,[])}
+                        or (choice['disc'],choice['position']) in slots):
+                    return False
+    if rid:
+        recording = Recording.objects.select_related('artist').filter(pk=rid).first()
+        if (not recording or recording.manual_fields or recording.provenance.get('local_link')
+                or not recording.artist_id or matching.compare_tag(
+                    'artist', recording.artist.name, choice['text']['artist']) is not True
+                or (recording.duration_ms and abs(recording.duration_ms -
+                    (data['technical'].get('duration_ms') or 0)) > min(1000, policy['IDENTIFY_DURATION_MS']))
+                or (matching.title_relation(recording.title, choice['text']['title']) != 'same'
+                    and not (choice.get('remix_exception') and proof.get('title_equivalence')
+                        and recording.title == choice.get('version_recording_title')
+                        and matching.remix_relation(choice['text']['artist'],choice['text']['title'],
+                            recording.title,data['tags'].get('remixer')) == proof['title_equivalence']))
+                or ExternalIdentity.objects.filter(provider='musicbrainz', kind='recording',
+                    entity_id=rid).exclude(external_id=choice['recording_id']).exists()):
+            return False
+        for values in MetadataFact.objects.filter(recording_id=rid, field='isrc',
+                                                   selected=True).values_list('values', flat=True):
+            if identifiers.recording_codes(identifiers.claimed(data['identifiers'], 'isrc'), values) != 'Exact':
+                return False
+    if eid:
+        edition = Edition.objects.select_related('album').filter(pk=eid).first()
+        if (not edition or edition.local_state or edition.manual_fields or edition.album.manual_fields
+                or edition.album.merged_into_id or edition.date != choice['text']['date']
+                or edition.album_artist_credit != choice['text']['albumartist']
+                or edition.title != choice['text']['album'] or edition.country != choice['text']['releasecountry']):
+            return False
+        track = Track.objects.filter(edition_id=eid, disc=choice['disc'], position=choice['position']).first()
+        if track:
+            if (track.pk != tid or track.recording_id != rid or track.manual_fields
+                    or track.provenance.get('track_artist_credit', choice['text']['artist']) != choice['text']['artist']
+                    or track.title != choice['text']['title']):
+                return False
+        elif tid:
+            return False
+    elif tid:
+        return False
+    return True
+
+
+def prerequisite_reason(choice,data,policy,summary):
     if choice.get('local_track_id'):
         blocked=local_block(choice,data,policy)
         if blocked:
             return blocked
     elif (not choice.get('eligible') or not identification_routes.compatible(choice)
-          or data['identifiers']['multiple'] or data['identifiers']['invalid']):
+          or identifiers.unresolved(data['identifiers'], choice.get('identifiers', {}))
+          or data['identifiers']['invalid']):
         return 'Recording, edition or placement evidence needs comparison'
-    return review_reason(policy,choice,data,summary)
+    elif 'isrc' in data['identifiers'].get('multiple', []):
+        # Check the original claims again at the registration boundary. A
+        # catalog match or a saved status string cannot establish set equality.
+        raw = choice.get('identifier_values', {}).get('isrc', [])
+        known = {identifiers.canonical('isrc', v) for v in raw}
+        if (not choice.get('isrc_set_match') or '' in known or len(known) < 2
+                or known != identifiers.claimed(data['identifiers'], 'isrc')):
+            return 'The complete ISRC set needs confirmation on one recording'
+    if choice.get('structured_version_exception') and not identification_routes.verified_structured_version(
+            choice,data['tags'],summary,policy):
+        return 'Structured version evidence is incomplete'
+    if choice.get('short_track_exact'):
+        if not identification_routes.short_track_placement(choice,summary):
+            return 'Short-track placement proof is incomplete'
+        from .models import MetadataFact
+        # Existing selected catalog ISRCs must not contradict the new proof.
+        ids=list(ExternalIdentity.objects.filter(provider='musicbrainz',kind='recording',
+            external_id=choice['recording_id'],entity_id__isnull=False).values_list('entity_id',flat=True).distinct()[:2])
+        if len(ids)>1 or any(identifiers.recording_codes(identifiers.claimed(data['identifiers'],'isrc'),v)!='Exact'
+                for v in MetadataFact.objects.filter(recording_id__in=ids,selected=True,field='isrc').values_list('values',flat=True)):
+            return 'Short-track catalog recording evidence disagrees'
+    if choice.get('shared_resolution') and not shared_catalog_safe(choice, data, policy, summary):
+        return 'Shared acoustic evidence needs an unambiguous, unprotected catalog placement.'
+    return ''
+
+
+def final_reason(choice,data,policy,summary, *, observe=False):
+    from .identification_policy import review_reason
+    prerequisite = prerequisite_reason(choice,data,policy,summary)
+    block = prerequisite or review_reason(policy,choice,data,summary)
+    if observe:
+        from .diagnostics import position
+        summary['replay_stage'] = 'prerequisite' if prerequisite else 'profile' if block else 'passed'
+        summary['replay_position'] = position(choice)
+    return block
+

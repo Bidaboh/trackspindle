@@ -9,7 +9,8 @@
 <p class="detail-help">Preview checks the source and local evidence for pending identities. Estimates can change. A missing source starts the normal pending review scan. Only confirmation schedules identification with current settings.</p>
 {% if plan %}
 <section class="detail-panel">
-<h2>{{ plan.scope.kind|capfirst }} · {{ plan.state|capfirst }}</h2>
+<h2>{% if plan.scope.kind == 'discovery' %}Artist release search{% else %}{{ plan.scope.kind|capfirst }}{% endif %} · {{ plan.state|capfirst }}</h2>
+{% if plan.scope.kind == 'discovery' %}<p>Earlier raw reviews with no candidates or limited discovery results. The preview uses saved evidence. Confirmation starts normal identification. The artist lookup runs only if the main search still finds no releases and the tags support a search.</p>{% endif %}
 <p>{{ page.paginator.count }} examined · {{ plan.total }} initially in scope · {{ plan.policy.IDENTIFY_PROFILE }} profile</p>
 {% if plan.scope.filters %}<p>{{ plan.scope.filters.kind|default:"All types" }} · {{ plan.scope.filters.q|default:"All paths" }}{% if plan.scope.filters.topic %} · Review focus {{ plan.scope.filters.topic }}{% endif %}</p>{% endif %}
 <dl class="rd-facts">{% for key,n in plan.counts.items %}<dt>{{ key|capfirst }}</dt><dd>{{ n }}</dd>{% endfor %}</dl>

@@ -114,6 +114,30 @@ def collect(config,path,duration_ms):
                                  isinstance(exc,HTTPError) and exc.code in providers.TRANSIENT)}
 
 
+def competition(data, policy):
+    """Count recording UUIDs, never fingerprint rows. A lead only describes rank."""
+    enabled = policy.get('IDENTIFY_ACOUSTID', True)
+    minimum = policy.get('IDENTIFY_ACOUSTID_MIN', 80) / 100
+    scores = evidence(data)['scores']
+    hits = {mid: score for mid, score in scores.items() if enabled and score >= minimum}
+    best = max(hits.values(), default=0)
+    top = [mid for mid, score in hits.items() if score == best]
+    kind = 'Unavailable'
+    if hits:
+        kind = 'Unique'
+        if len(hits) > 1:
+            kind = 'Dominant' if best >= .95 and best >= list(hits.values())[1] + .10 else 'Shared'
+    return dict(enabled=enabled, minimum=minimum, hits=hits, top=top, kind=kind, best=best)
+
+
+def classification(result, mid):
+    if not mid or not result['hits']:
+        return 'Unavailable'
+    if mid not in result['hits']:
+        return 'Conflicting'
+    return result['kind'] if mid in result['top'] else 'Shared'
+
+
 def evidence(data):
     # A recording can have several fingerprints and appear on many editions.
     # Only display validated IDs and scores, never lookup inputs or payloads.

@@ -18,20 +18,37 @@
 </section>
 {% endif %}
 {% if not quality_case and analysis.album_context.focus %}
-<section class="detail-panel"><h2>What still needs a decision?</h2>
+<section class="detail-panel">
+{% for note in guidance %}<p class="mb-1">{{ note }}</p>{% endfor %}
 {% with group=analysis.album_context %}
+{% if group.check_album_tags %}
+  <p class="alert alert-warning">Check the embedded album and numbering. The recording ID and fingerprint agree, but the strongest file match places this recording on another album. Verify the edition before approving.</p>
+{% endif %}
+{% if search_added %}<p>Manual search added suggestions. The original decision is unchanged.</p>{% endif %}
+<details><summary>Original identification results · all initial candidates</summary>
+<p>{{ review.reason|default:"Check the available evidence before deciding." }}</p>
+{% if group.file_leaders %}
+  <strong>Strongest recording support for this file{% if group.file_leaders|length > 1 %} · tied{% endif %}</strong>
+  {% for leader in group.file_leaders %}
+    <p class="text-break mb-1">{{ leader.album }} · Disc {{ leader.disc }} · Track {{ leader.track }} · Album rank {{ leader.rank }}{% if leader.excluded %} · Excluded from automatic placement by {{ leader.excluded|join:", " }}{% endif %}</p>
+  {% endfor %}
+  <p class="detail-help">Based on the original assignments. Album rank also considers other files and release conflicts. Check the candidate details before choosing.</p>
+{% endif %}
 {% if group.supported_recording %}
   <p><strong>Recording supported · placement needs review</strong></p>
   <p class="text-break">MusicBrainz recording {{ group.supported_recording.recording }} · {{ group.supported_recording.editions }} edition{{ group.supported_recording.editions|pluralize }} with supporting evidence · closest duration difference {{ group.supported_recording.duration|floatformat:0 }} ms</p>
   {% if group.supported_recording.group %}<p class="text-break">Shared release group · {{ group.supported_recording.group }}</p>{% endif %}
   <p>{% if group.supported_recording.position %}The supported placements agree on disc and track.{% else %}Check the disc and track position.{% endif %} Verify the edition before approving.</p>
-{% elif not search_added %}<p>{{ group.focus }}</p>{% endif %}
-{% if search_added %}<p>Manual search added candidates after automatic processing. Compare them below. The original decision is unchanged.</p>{% endif %}
-{% if group.engine == 42 or group.engine == 43 %}
-<details><summary>Why automatic identification stopped</summary>
+{% elif not search_added and group.focus != review.reason %}<p>{{ group.focus }}</p>{% endif %}
+{% if group.engine >= 42 %}
+<strong>Why automatic identification stopped</strong>
+  <p class="detail-help">These totals include alternative placements. Each candidate can contribute several warnings. Filtering or inspecting a suggestion leaves the original totals unchanged.</p>
+  {% for edition in group.editions %}{% if edition.rank == 1 and edition.collisions %}
+    <p>{{ edition.collisions }} repeated position{{ edition.collisions|pluralize }} on the highest-ranked album. Expand Album comparison to see the files and their claims.</p>
+  {% endif %}{% endfor %}
   {% if group.diagnostics.missing %}<p>Missing tags · {{ group.diagnostics.missing|join:", " }}</p>{% endif %}
-  {% if group.diagnostics.differences %}<p>Across the original candidates{% for label,count in group.diagnostics.differences.items %} · {{ label }} ({{ count }}){% endfor %}</p>{% endif %}
-  <p>{{ group.profile|capfirst }} · {{ group.automatic_candidates }} initial candidate{{ group.automatic_candidates|pluralize }} · {{ group.decision }}</p>
+  {% if group.diagnostics.differences %}<p>Warnings across all original candidates{% for label,count in group.diagnostics.differences.items %} · {{ label }} ({{ count }}){% endfor %}</p>{% endif %}
+  <p>{{ group.profile|capfirst }} · {{ group.automatic_candidates }} initial candidate{{ group.automatic_candidates|pluralize }}{% if group.decision != review.reason and group.decision != group.focus %} · {{ group.decision }}{% endif %}</p>
   {% if group.type_alias %}<p>A release type confirmed a Single or EP suffix. The original album tag is preserved.</p>{% endif %}
   {% if group.album_difference %}<p>The supported recording appears under a different album title.</p>{% endif %}
   {% if group.filename_difference %}<p>Filename or folder hints disagree with tags. Check the source evidence for the affected fields.</p>{% endif %}
@@ -44,17 +61,67 @@
     <p>Profile checks for the same proposal, without repeating discovery</p>
     {% for label,reason in group.profile_preview.items %}<p>{{ label }} · {{ reason|default:"Passes profile checks only" }}</p>{% endfor %}
   {% else %}<p>No single placement reached the profile checks. Switching profiles alone cannot establish which edition is correct.</p>{% endif %}
-</details>
-{% endif %}{% endwith %}
-{% for note in analysis.album_context.special %}<p>{{ note }}</p>{% endfor %}
+{% endif %}</details>{% endwith %}
 {% if analysis.album_context.recording_support > 1 %}<p>Up to {{ analysis.album_context.recording_support }} distinct local audio sources support one recording. Verify its edition separately.</p>{% endif %}
 </section>{% endif %}
+{% if not quality_case and competition.rows|length > 1 %}
+<section class="detail-panel" aria-label="Acoustic competition">
+  <details{% if competition.rows|length <= 5 %} open{% endif %}>
+    <summary>Acoustic evidence · {{ competition.kind }} · {{ competition.rows|length }} recordings</summary>
+    <p class="detail-help">Best score per recording at or above {{ competition.minimum|floatformat:2 }}{% if not competition.threshold_known %} (display default, original threshold unavailable){% endif %}. The score describes the audio match. It cannot select an edition.</p>
+    <div class="table-responsive">
+      <table class="table table-sm align-middle small">
+        <thead><tr><th scope="col">Recording</th><th scope="col">AcoustID</th><th scope="col">Duration difference</th><th scope="col">Tagged ID</th><th scope="col">ISRC set</th><th scope="col">Tagged edition</th><th scope="col">Recording evidence</th></tr></thead>
+        <tbody>{% for hit in competition.rows %}
+          <tr data-acoustic-row="{{ hit.mid }}"{% if hit.mid == candidates.0.acoustic_mid %} class="rd-hit-selected"{% endif %}>
+            <th scope="row" class="text-break"><a href="https://musicbrainz.org/recording/{{ hit.mid }}" target="_blank" rel="noopener noreferrer" title="{{ hit.mid }}" aria-label="MusicBrainz recording {{ hit.mid }}">{{ hit.mid|slice:":8" }}…</a>
+              {% if hit.mapped %}<small class="d-block">In catalog</small>{% endif %}
+              <span{% if hit.mid != candidates.0.acoustic_mid %} hidden{% endif %} data-current-hit class="text-primary-emphasis">Viewing</span>
+              {% if hit.title %}<details><summary>Details</summary><small class="d-block">{{ hit.artist }} · {{ hit.title }}</small>
+              <small class="d-block">Title · {{ hit.title_match }} · Artist {% if hit.artist_match %}matches{% else %}unconfirmed{% endif %}</small><small>{{ hit.mid }}</small></details>{% endif %}
+            </th>
+            <td>{{ hit.score|floatformat:3 }}{% if hit.top %}<small class="d-block">Top score</small>{% endif %}</td>
+            <td>{% if hit.delta != None %}{{ hit.delta|floatformat:0 }} ms{% if hit.closest %}<strong class="d-block text-success-emphasis">Closest known</strong>{% endif %}{% else %}Unknown{% endif %}</td>
+            <td>{% if hit.embedded %}<span class="text-success-emphasis">✓ Matches</span>{% else %}No exact match{% endif %}</td>
+            <td>{{ hit.isrc|default:"Unknown" }}</td>
+            <td>{% for disc,track in hit.slots %}Disc {{ disc }} · Track {{ track }}<br>{% empty %}{% if hit.compared %}Absent{% else %}Unknown{% endif %}{% endfor %}</td>
+            <td>{% if hit.state %}<strong class="d-block">{{ hit.state }}</strong>{% endif %}{{ hit.assessment }}{% if hit.excluded %}<small class="d-block">Excluded for this placement</small>{% endif %}
+              {% if hit.advantage_ms != None %}<small class="d-block">Tagged recording advantage · {{ hit.advantage_ms|floatformat:0 }} ms</small>{% endif %}</td>
+          </tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    {% if analysis.album_context.acoustic_comparison.peer_count != None %}<p>Independently supported tracks on this disc · {{ analysis.album_context.acoustic_comparison.peer_count }}</p>{% endif %}
+    {% if analysis.album_context.acoustic_comparison.basis == 'album' %}<p>{% if analysis.album_context.acoustic_comparison.album_basis == 'exact_recording' %}Exact recording duration and at least 500 ms advantage over every rival without ISRCs.{% else %}Release track within 250 ms, recording within 1,000 ms and at least 1,000 ms recording advantage over rivals without ISRCs.{% endif %} Album assignment and catalog checks still apply.</p>
+    {% elif analysis.album_context.acoustic_comparison.basis == 'timing' %}<p>The tagged recording meets the 250 ms limit and is at least 1,000 ms closer than each competitor without ISRCs. Album assignment and catalog checks still apply.</p>
+    {% elif analysis.album_context.acoustic_comparison.resolved %}<p>Independent identifiers distinguish the tagged slot. The fingerprint is still shared.</p>
+    {% elif analysis.album_context.acoustic_comparison.delayed %}<p>The provider requested a delay. Comparison is incomplete.</p>
+    {% elif analysis.album_context.acoustic_comparison.issues %}{% for issue in analysis.album_context.acoustic_comparison.issues %}<p class="mb-1">{{ issue }}</p>{% endfor %}
+    {% else %}<p>Unknown values cannot exclude a competing recording.</p>{% endif %}
+  </details>
+</section>
+{% endif %}
 <section class="detail-panel" id="placements"  tabindex="-1">
   <div class="section-head flex-wrap">
-    <h2 class="m-0">{% if browse.records or inspecting %}Evidence records{% else %}Candidate placements{% endif %} · {{ candidates.paginator.count }}</h2>
+    <h2 class="m-0">{% if browse.records or inspecting %}Evidence records{% else %}Candidate placements{% endif %}</h2>
     {% if can_search %}<a class="dashboard-button dashboard-button-small" data-go="search" href="#search-placement">Find another placement</a>{% endif %}
   </div>
-  {% if lookup and not inspecting %}<p class="alert alert-info">Manual search found {{ lookup.data.found }} suggestion{{ lookup.data.found|pluralize }} and added {{ lookup.data.added }}. {% if lookup_rejections %}{{ lookup_rejections|length }} incomplete or unavailable release(s) rejected. {% endif %}{% if lookup.data.selected_candidate %}Showing evidence for the selected local track. <a class="dashboard-button dashboard-button-small" href="{% querystring browse lookup=None records=None page=None %}#placements">Show all placements</a>{% elif lookup.data.added %}Showing new candidates. <a class="dashboard-button dashboard-button-small" href="{% querystring browse lookup=None records=None page=None %}#placements">Show all placements</a>{% else %}Existing candidates are shown below.{% endif %}</p>{% endif %}
+  <div class="detail-help mt-2">
+    <div><strong>Entire review</strong> · {{ candidate_totals.records }} saved record{{ candidate_totals.records|pluralize }} · {{ candidate_totals.placements }} distinct placement{{ candidate_totals.placements|pluralize }}{% if candidate_totals.incomplete %} · {{ candidate_totals.incomplete }} incomplete record{{ candidate_totals.incomplete|pluralize }}{% endif %}</div>
+    {% if candidate_scope %}
+      <div><strong>{% if inspecting %}Inspected suggestion{% elif browse.records %}Selected placement{% elif lookup and lookup.data.selected_candidate %}Selected local track{% elif lookup and lookup.data.added %}New search results{% else %}Current results{% endif %}</strong> · {{ matching_counts.records }} matching record{{ matching_counts.records|pluralize }} · {{ matching_counts.placements }} distinct placement{{ matching_counts.placements|pluralize }}{% if matching_counts.incomplete %} · {{ matching_counts.incomplete }} incomplete record{{ matching_counts.incomplete|pluralize }}{% endif %}
+        {% if not inspecting %}<a href="{% querystring browse lookup=None records=None source=None year=None country=None disc=None position=None page=None %}#placements">Show all candidates</a>{% endif %}
+      </div>
+    {% endif %}
+    {% if candidate_totals.incomplete %}<div>Records missing a complete placement ID or position appear separately and do not count as distinct placements.</div>{% endif %}
+    {% if candidates %}<div>Showing {% if browse.records or inspecting %}records{% elif matching_counts.incomplete %}rows{% else %}placements{% endif %} {{ candidates.start_index }}–{{ candidates.end_index }} of {{ candidates.paginator.count }}</div>{% endif %}
+  </div>
+  {% if lookup and not inspecting %}
+    <p class="alert alert-info">Manual search found {{ lookup.data.found }} suggestion{{ lookup.data.found|pluralize }} and added {{ lookup.data.added }} new record{{ lookup.data.added|pluralize }}.
+      {% if lookup_rejections %}{{ lookup_rejections|length }} incomplete or unavailable release{{ lookup_rejections|pluralize }} rejected.{% endif %}
+      {% if lookup.data.selected_candidate %}Results are limited to the selected local track.{% elif lookup.data.added %}Results are limited to newly added records.{% else %}Existing records remain available.{% endif %}
+    </p>
+  {% endif %}
 {% if rejected_releases %}<details class="mb-2"><summary>Rejected MusicBrainz releases ({{ rejected_releases|length }})</summary><p>Incomplete or invalid release data cannot supply a placement. Remaining candidates require review; the original source remains unchanged.</p><ul>{% for rejected in rejected_releases %}<li><a href="https://musicbrainz.org/release/{{ rejected.release_id }}" target="_blank" rel="noopener">{{ rejected.release_id }}</a> — {{ rejected.reason }}</li>{% endfor %}</ul></details>{% endif %}
 {% if lookup_rejections %}<details class="mb-2"><summary>Releases rejected by this search ({{ lookup_rejections|length }})</summary><ul>{% for rejected in lookup_rejections %}<li><a href="https://musicbrainz.org/release/{{ rejected.release_id }}" target="_blank" rel="noopener">{{ rejected.release_id }}</a> — {{ rejected.reason }}</li>{% endfor %}</ul></details>{% endif %}
 
@@ -70,6 +137,7 @@
             <strong>{% cycle 'A' 'B' %} · {{ pick.visible_text.album|default:"Unknown album" }}</strong>
             <small class="d-block">{{ pick.visible_text.artist|default:"Unknown artist" }} — {{ pick.visible_text.title|default:"Untitled" }}</small>
             <small class="d-block">Disc {{ pick.evidence.disc|default:"—" }} · Track {{ pick.evidence.position|default:"—" }} · #{{ pick.pk }}</small>
+            {% if pick.other_conflicts %}<small class="d-block text-warning-emphasis">Other suggestions for this placement report conflicts.</small>{% endif %}
             <div class="dashboard-actions mt-2">
               <a class="dashboard-button dashboard-button-small" href="{% querystring browse inspect=pick.pk %}#placements">Inspect {% if forloop.first %}A{% else %}B{% endif %}</a>
               <a class="dashboard-button dashboard-button-small" href="{% if forloop.first %}{% querystring browse pick=None %}{% else %}{% querystring browse versus=None %}{% endif %}#placements">Remove {% if forloop.first %}A{% else %}B{% endif %}</a>
@@ -127,29 +195,55 @@
     </form>
   {% endif %}
   {% if candidates %}
-    <p class="detail-help mt-2">Scores rank results. They are not probabilities. Repeated placements show the highest-ranked matching suggestion. Open View evidence to see the others. Inspecting a candidate does not approve it.</p>
-    <div class="rd-options" role="region" aria-label="Candidate placements">
+    <p class="detail-help mt-2">Scores rank suggestions. They are not probabilities. {% if not browse.records and not inspecting %}Each placement shows its highest-ranked matching record. Use View evidence to compare repeated records. {% endif %}Inspecting a candidate does not approve it.</p>
+    <div class="rd-options{% if candidates|length <= 2 %} rd-short-list{% endif %}" role="region" aria-label="Candidate placements">
       {% for candidate in candidates %}
         <article class="rd-option"{% if candidate.edition_anchor %} id="mb-{{ candidate.edition_anchor }}"{% endif %}>
-          <div class="rd-row">
+          <div class="rd-row rd-compact">
             <div>
               <strong>{{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }}</strong>
               <small>{{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}</small>
+              {% if candidate.linked_sources %}
+                <small class="text-success-emphasis">✓ Same mapped placement · two sources</small>
+                {% if candidate.source_status %}<small{% if candidate.source_conflict %} class="text-warning-emphasis"{% endif %}>Catalog ISRCs · {{ candidate.source_status }}</small>{% endif %}
+                <small>Duration differences use each source’s own reference length.</small>
+                {% for source,delta in candidate.linked_sources.items %}<small>{{ source }} · {% if delta != None %}{{ delta|floatformat:0 }} ms difference{% else %}duration unknown{% endif %}</small>{% endfor %}
+              {% endif %}
               {% if candidate.suggestion_count > 1 %}
-                <a href="{% querystring browse records=candidate.pk page=None %}#placements">{{ candidate.suggestion_count }} matching suggestions · View evidence</a>
+                <a href="{% querystring browse records=candidate.pk page=None %}#placements">{{ candidate.suggestion_count }} matching records · View evidence</a>
               {% endif %}
               <small>Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</small>
+            </div>
+            <div>
+              <strong>Evidence</strong>
+              <small>{% if candidate.acoustic_score != None %}AcoustID {{ candidate.acoustic_score|floatformat:3 }} · {% endif %}{{ candidate.agreements }} matching fields</small>
+              {% if candidate.mb_matches or candidate.evidence.identifiers.isrc == 'match' %}<small>{% if candidate.mb_matches %}{{ candidate.mb_matches }} matching ID{{ candidate.mb_matches|pluralize }}{% endif %}{% if candidate.evidence.identifiers.isrc == 'match' %}{% if candidate.mb_matches %} · {% endif %}ISRC matches{% endif %}</small>{% endif %}
+              {% if candidate.evidence.album_rank %}<small>Album rank {{ candidate.evidence.album_rank }}{% if candidate.evidence.joint_assignment %} · assigned{% endif %}</small>{% endif %}
+              <details><summary>All evidence</summary>
+              {% if candidate.evidence.association %}<small>Prior approval #{{ candidate.evidence.association.decision }} · {% if candidate.evidence.association.scope == 'bytes' %}identical file{% elif candidate.evidence.association.scope == 'album' %}decoded audio and album tags{% elif candidate.evidence.association.scope == 'edition_alias' %}album alias and position{% elif candidate.evidence.association.scope == 'continuous' %}continuous album numbering{% else %}{{ candidate.evidence.association.scope }} rule{% endif %} at analysis time</small>{% endif %}
+              {% for name,value in candidate.evidence.assessment.items %}<small>{{ name|capfirst }} · {{ value }}</small>{% endfor %}
+              {% if candidate.credit_status %}<small>Artist credit · {{ candidate.credit_status }}</small>{% endif %}
+              {% if candidate.evidence.file_rank %}<strong>File rank {{ candidate.evidence.file_rank }} · original comparison</strong>{% endif %}
+              {% if candidate.evidence.excluded_by %}<small class="text-warning-emphasis">Excluded by {{ candidate.evidence.excluded_by|join:", " }}</small>{% endif %}
+              {% if candidate.evidence.album_rank %}<small>Album rank {{ candidate.evidence.album_rank }}{% if candidate.evidence.joint_assignment %} · assigned{% if candidate.evidence.assignment_tied %} · tied{% endif %}{% endif %}</small>{% endif %}
+              {% if candidate.evidence.title_relation %}<small>Title · {{ candidate.evidence.title_relation }}</small>{% endif %}
+              {% for key,value in candidate.identifier_statuses %}<small>{{ key }} · {{ value }}</small>{% endfor %}
+              </details>
             </div>
             <div>
               <strong>{{ candidate.differences }} difference{{ candidate.differences|pluralize }} · {{ candidate.gaps }} gap{{ candidate.gaps|pluralize }}</strong>
               <small>#{{ candidate.pk }} · {{ candidate.origin }}{% if candidate.evidence.manual_lookup %} search{% endif %}{% if candidate.score != None %} · {{ candidate.score|floatformat:1 }}{% endif %}</small>
               {% if candidate.catalog_edition_id %}<small>In catalog</small>{% endif %}
-              {% if candidate.evidence.association %}<small>Prior approval #{{ candidate.evidence.association.decision }} · {% if candidate.evidence.association.scope == 'bytes' %}identical file{% elif candidate.evidence.association.scope == 'album' %}decoded audio and album tags{% elif candidate.evidence.association.scope == 'edition_alias' %}album alias and position{% elif candidate.evidence.association.scope == 'continuous' %}continuous album numbering{% else %}{{ candidate.evidence.association.scope }} rule{% endif %} at analysis time</small>{% endif %}
-              {% for name,value in candidate.evidence.assessment.items %}<small>{{ name|capfirst }} · {{ value }}</small>{% endfor %}
-              {% if candidate.evidence.album_rank %}<small>Album rank {{ candidate.evidence.album_rank }}{% if candidate.evidence.joint_assignment %} · assigned{% if candidate.evidence.assignment_tied %} · tied{% endif %}{% endif %}</small>{% endif %}
-              {% if candidate.evidence.title_relation %}<small>Title · {{ candidate.evidence.title_relation }}</small>{% endif %}
-              {% for key,value in candidate.evidence.identifiers.items %}<small>{{ key|capfirst }} · {{ value }}</small>{% endfor %}
-              {% if candidate.conflicts or candidate.evidence.filename_conflicts %}<small class="text-warning-emphasis">Check conflicts</small>{% endif %}
+              {% if candidate.delta != None %}<small>Duration difference {{ candidate.delta|floatformat:0 }} ms</small>{% endif %}
+              {% if candidate.blockers %}
+                <details><summary class="text-warning-emphasis">⚠ {{ candidate.blockers|length }} automatic blocker{{ candidate.blockers|length|pluralize }}</summary>
+                  {% for blocker in candidate.blockers %}<small>{{ blocker }}</small>{% endfor %}
+                </details>
+              {% elif candidate.evidence.shared_resolution %}<small class="text-success-emphasis">✓ Shared match resolved</small>{% endif %}
+              {% if candidate.conflicts %}<small class="{% if candidate.evidence.id_conflict or candidate.evidence.recording_conflict %}text-danger-emphasis{% else %}text-warning-emphasis{% endif %}">{{ candidate.conflicts|join:", " }}</small>{% endif %}
+              {% if candidate.evidence.excluded_by %}<small class="text-warning-emphasis">Excluded from automatic placement</small>{% endif %}
+              {% if candidate.evidence.filename_conflicts %}<small class="text-warning-emphasis">Check filename or folder</small>{% endif %}
+              {% if candidate.other_conflicts %}<small class="d-block text-warning-emphasis">Other suggestions for this placement report conflicts.</small>{% endif %}
             </div>
             <div class="rd-choose">
               {% if candidate.pk == picks.0.pk %}<strong>Selected A</strong>
@@ -171,10 +265,10 @@
         {% if candidates.has_next %}<a class="dashboard-button dashboard-button-small" href="{% querystring browse page=candidates.next_page_number %}#placements">Next Page</a>{% endif %}
       </nav>
     {% endif %}
-  {% elif browse.source or browse.year or browse.country or browse.disc or browse.position or browse.records %}
-    <p role="status">No matching suggestions. Reset filters or return to the grouped list.</p>
+  {% elif candidate_totals.records %}
+    <p role="status">No saved records match this view. Choose Show all candidates to see the full review.</p>
   {% else %}
-    <p class="mt-3">No candidate placements are recorded for this review.</p>
+    <p class="mt-3">No candidate records are saved for this review.</p>
     {% if can_search and not quality_case %}<p>Try the local catalog first if the album already exists. A missing provider entry does not rule out an extra track.</p>
       <div class="dashboard-actions">
         {% if can_manual %}<a class="dashboard-button dashboard-button-primary" href="{% url 'manual-placement' review.pk %}?inbox={{ browse.inbox|urlencode }}">Identify manually</a>{% endif %}

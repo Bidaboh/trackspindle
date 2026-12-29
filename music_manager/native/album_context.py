@@ -6,6 +6,7 @@ import uuid
 from django.db import transaction
 from django.db.models import F, Q, Case, When, Value, IntegerField
 from . import matching as m, queue
+from .metadata_fields import safe_display
 from .models import AlbumObservation, MetadataCopy
 from .path_hints import album_directory
 
@@ -97,7 +98,16 @@ def describe(job, asset, data, local, policy):
     if policy['IDENTIFY_ACOUSTID']:
         seeds.update(v['recording_id'] for v in data.get('acoustid',{}).get('matches',[])
                      if v['score']*100>=policy['IDENTIFY_ACOUSTID_MIN'])
+    acoustic_ids = sorted(seeds)
     seeds.update(key for key,value in recordings.items() if value>=3)
+    # Preserve the distinction between embedded IDs, inferred catalog
+    # anchors and independent acoustic evidence for later peer decisions.
+    row.update(tag_release=tagged, acoustic_ids=acoustic_ids,
+        tag_albumartist=(tags.get('albumartist') or [''])[0] if len(tags.get('albumartist') or [])==1 else '',
+        acoustic_complete=(data.get('acoustid') or {}).get('status') == 'complete',
+        legacy_ids=sorted({mbid(v) for v in tags.get('musicbrainz_trackid', [])}),
+        conflicting_totals=any(len(tags.get(k) or []) > 1 for k in ('tracktotal','disctotal')),
+        version_tags=tags.get('edition_version', []))
     row.update(path_title=hints.get('title_hint',''),tag_artist=single('artist'),tag_recording=single('musicbrainz_recordingid'),
                compilation=m.discovery_text(single('albumartist')) in ('various','various artists','va') or
                    single('compilation').lower() in ('1','yes','true'),
@@ -128,9 +138,15 @@ def collect(job, asset, data, local, policy):
         job__state__in=('failed','cancelled','superseded')).filter(
             evidence__path_enabled=focus['path_enabled'],evidence__sidecars=focus['sidecars'],
             evidence__acoustic_policy=focus['acoustic_policy']).order_by(priority,'job_id').values(
-            *keys, 'evidence','job__location__asset__sha256')[:WINDOW*3+1]
+            *keys, 'evidence','job__location__asset__sha256','job__location__relative_path')[:WINDOW*3+1]
     rows = [focus]
     summary = dict(duplicates=0, excluded=0, incomplete=False, bases={}, conflicts=[])
+    summary['inputs'] = []
+    def describe_input(row, path, bases, kind):
+        name = safe_display(path.rsplit('/', 1)[-1]) if path else None
+        summary['inputs'].append(dict(job=row['job'], name=name or 'Filename withheld',
+            disc=row['disc'], number=row['position'], bases=bases, kind=kind))
+    describe_input(focus, job.location.relative_path, [], 'This file')
     seen = set(focus['roots'])
     for i, entry in enumerate(peers):
         if i==WINDOW*3:
@@ -157,6 +173,9 @@ def collect(job, asset, data, local, policy):
             summary['context_limited']=True
             break
         seen.update(other.get('roots',[other['audio'],other['file']]))
+        kind = ('Shared release' if 'release' in bases else 'Shared barcode' if anchored
+                else 'Shared folder' if 'folder' in bases else 'Album and artist only')
+        describe_input(other, entry['job__location__relative_path'], bases, kind)
         rows.append(other)
         summary['bases'][other['job']] = bases
     if focus['ambiguous']:

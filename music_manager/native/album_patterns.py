@@ -73,7 +73,7 @@ def matrix(rows,release,slots,tolerance,edge):
     # Same album, different worker focus. Reuse only identical evidence
     # snapshots. Restore focus order before solving or comparing margins.
     keys=[digest(row) for row in rows]
-    key=digest('album-edges-v1',sorted(keys),release,tolerance)
+    key=digest('album-edges-v4',sorted(keys),release,tolerance)
     cached=ProviderCache.objects.filter(pk=key,provider='album-local',
         expires_at__gt=timezone.now()).values_list('response',flat=True).first()
     if cached and all(k in cached and len(cached[k])==len(slots) for k in keys):

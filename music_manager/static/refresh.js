@@ -38,7 +38,7 @@
       }
     };
   }
-  function mount({target, read, interval, adaptive=false, holdable=true, block=()=>'', first=interval, timeoutMs=20000}) {
+  function mount({target, read, interval, topics=null, adaptive=false, holdable=true, block=()=>'', first=interval, timeoutMs=20000}) {
     const box = document.createElement('div');
     box.className = 'lr-strip';
     box.innerHTML = '<div><strong></strong><span class="visually-hidden" role="status" aria-atomic="true"></span><small aria-live="off"></small></div>';
@@ -67,6 +67,10 @@
     const check = button('Check now', () => run(true));
     const hold = holdable && button('Hold view', () => {
       held = !held;
+      dirty=false;
+      streaming=false;
+      box.toggleAttribute('data-counts-held', held);
+      document.dispatchEvent(new Event('trackspindle:count-hold'));
       hold.textContent = held ? 'Resume view' : 'Hold view';
       invalidate();
       wake();
@@ -96,10 +100,33 @@
         if (hold) hold.hidden=true;
       }
     }
+    let streaming=false, dirty=false, nextRead=0, revoked=false;
     function schedule(ms) {
       clearTimeout(timer);
-      if (!document.hidden && !stopped && !held) timer=setTimeout(run,ms);
+      if (document.hidden || stopped || held || revoked) return;
+      if (streaming && !dirty && !failed && ms>0) return;
+      timer=setTimeout(run,ms);
     }
+    if (topics) document.addEventListener('trackspindle:push',event=>{
+      const update=event.detail;
+      if (update.topics.includes('session')) {
+        revoked=true;
+        invalidate();
+        failed=true;
+        render();
+        return;
+      }
+      const first=!streaming;
+      streaming=update.connected;
+      if (!streaming) {
+        if (!active) schedule(interval);
+        return;
+      }
+      if (!first && !update.topics.includes('resync') && !update.topics.some(t=>topics.includes(t))) return;
+      if (dirty) return;
+      dirty=true;
+      if (!active) schedule(Math.max(0,nextRead-performance.now()));
+    });
     function invalidate() {
       generation++;
       clearTimeout(timer);
@@ -111,9 +138,11 @@
       else schedule(0);
     }
     async function run(user=false, force=false) {
-      if (active || stopped || document.hidden) return;
-      if (reason()) {render();schedule(Math.min(2500,interval));return;}
+      if (active || stopped || document.hidden || revoked) return;
+      if (reason()) {dirty=true;render();schedule(Math.min(2500,interval));return;}
       again=false;
+      dirty=false;
+      nextRead=performance.now()+Math.min(interval,2500);
       clearTimeout(timer);
       const epoch=generation, url=location.pathname+location.search;
       const controller = active = new AbortController();
@@ -124,7 +153,7 @@
         const commit = await read(controller.signal, force, user);
         if (epoch!==generation || document.hidden || location.pathname+location.search!==url) return;
         if (controller.signal.aborted) throw Error();
-        if (reason()) {delay=Math.min(2500,interval);return;}
+        if (reason()) {dirty=true;delay=Math.min(2500,interval);return;}
         const result=commit();
         checked=stamp();
         pending=result.pending || '';
@@ -143,12 +172,15 @@
         active=null;
         manual=false;
         render();
-        schedule(again ? 0 : delay);
+        schedule(again ? 0 : streaming && dirty && !failed ? Math.max(0,nextRead-performance.now()) : delay);
         again=false;
       }
     }
-    document.addEventListener('visibilitychange',()=>document.hidden ? invalidate() : wake());
-    window.addEventListener('pagehide',invalidate);
+    document.addEventListener('visibilitychange',()=>{
+      streaming=dirty=false;
+      if (document.hidden) invalidate(); else wake();
+    });
+    window.addEventListener('pagehide',()=>{streaming=dirty=false;invalidate();});
     window.addEventListener('pageshow',event=>{if(event.persisted) wake();});
     document.addEventListener('close',()=>{if(!protectedView() && !active) wake();},true);
     window.addEventListener('online',()=>{delay=interval;wake();});
@@ -182,6 +214,6 @@
       return {done,changed};
     };
   }
-  mount({target:document.querySelector('[data-sf-connection]'),read,interval:5000,holdable:false,
+  mount({target:document.querySelector('[data-sf-connection]'),read,interval:5000,topics:['retry'],holdable:false,
     block:()=>reading(panel)?'Updates on hold while inspecting retry progress':''});
 })();

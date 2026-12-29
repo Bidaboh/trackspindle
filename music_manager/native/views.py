@@ -23,7 +23,7 @@ from .confirmations import problem as confirmation_problem
 def display_timezone(get_response):
     def middleware(request):
         try:
-            if request.path!='/healthz/':
+            if request.path!='/healthz/' and not (request.method in ('GET','HEAD') and request.path=='/workers/counts/'):
                 import os
                 saved=Setting.objects.filter(pk='TIMEZONE').values_list('value',flat=True).first()
                 timezone.activate(ZoneInfo(validate('TIMEZONE',saved if saved is not None else os.environ.get('TIMEZONE',DEFAULTS['TIMEZONE']))))
@@ -61,15 +61,14 @@ def dashboard(request):
     workers = list(workers)
     for worker in workers:worker.display_name=worker_runtime.display_name(worker.name)
     show_activity(worker.job for worker in workers)
-    ops, runtime, _ = operations.readings()
-    estimate = operations.summary(config,control,ops,runtime)
+    ops, runtime, snapshot = operations.readings()
+    estimate = operations.summary(config,control,ops,runtime,read_missing=False)
     active=control.paused and Job.objects.filter(state='running').exists()
     adoption_pending = processing_display.initial_adoption_pending(control)
     processing = processing_display.processing_status(
         control, runtime.get('target'), running=active, adoption_pending=adoption_pending)
     from .models import Statistics
-    readings=Statistics.objects.in_bulk(['library'] if control.adoption_scanned else ['library','permanent_inventory'])
-    snapshot=readings.get('library')
+    readings = {} if control.adoption_scanned else Statistics.objects.in_bulk(['permanent_inventory'])
     from .models import MaintenanceEvent
     scan=MaintenanceEvent.objects.filter(kind='permanent_reconcile').order_by('-pk').first()
     # Job cards use the completed, paced library snapshot. A missing or older
@@ -78,11 +77,10 @@ def dashboard(request):
     jobs_available = isinstance(job_rows, list)
     counts = {row['state']: row['count'] for row in job_rows} if jobs_available else {}
     primary_states = (
-        ('running', 'Running', 'good'), ('queued', 'Queued', 'neutral'),
         ('review', 'Review', 'warning'), ('blocked', 'Blocked', 'warning'),
         ('failed', 'Failed', 'danger'), ('succeeded', 'Succeeded', 'good'),
     )
-    primary_keys = {state for state, _, _ in primary_states}
+    primary_keys = {'queued', 'running'} | {state for state, _, _ in primary_states}
     job_cards = [{'state': state, 'label': label, 'tone': tone, 'count': counts.get(state, 0)}
                  for state, label, tone in primary_states]
     other_states = [{'state': state, 'count': count} for state, count in sorted(counts.items())
@@ -94,6 +92,8 @@ def dashboard(request):
     context = {'control': control, 'workers': workers,
         'assigned_workers': assigned_workers, 'unassigned_workers': unassigned_workers,
         'recurring': recovery.recurring(snapshot.data) if snapshot else None,
+        'live_navigation': operations.navigation(request, ops, snapshot, control, processing['label'],
+            sum(worker.state == 'working' for worker in workers)),
         'dashboard_jobs_available': jobs_available, 'dashboard_jobs_delayed': snapshot_delayed,
         'dashboard_job_states': job_cards, 'dashboard_other_states': other_states,
         'dashboard_job_total': sum(counts.values()), 'dashboard_cancelled': counts.get('cancelled', 0),
@@ -101,7 +101,7 @@ def dashboard(request):
         'section': 'dashboard','estimate':estimate,'runtime':runtime,'inventory':readings.get('permanent_inventory'),'online_scan':scan,'writes':config['MEDIA_WRITE_ENABLED'],'worker_target':runtime.get('target',config['NUMBER_OF_WORKERS']) if control.setup_phase == 'ready' else 0,'worker_ceiling':config['NUMBER_OF_WORKERS'],'adaptive_workers':config['ADAPTIVE_WORKERS'],'active_jobs':active,'automatic_publication':config['AUTOMATIC_ALBUM_COMPLETION'],'stats':snapshot.data if snapshot else {},'stats_time':snapshot.refreshed_at if snapshot else None}
     if live_status.requested(request):
         return live_status.response(request, [(name, f'native/live_dashboard_{name}.html', context, None)
-            for name in ('processing','estimate','overview','workers','inventory')])
+            for name in ('processing','estimate','overview','workers','inventory')], navigation=context['live_navigation'])
     if request.user.is_staff:
         context['processing_receipt'] = request.session.pop('processing_receipt', '')
     return render(request, 'native/dashboard.html', context)

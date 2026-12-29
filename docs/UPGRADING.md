@@ -1,5 +1,14 @@
 # Upgrading TrackSpindle
 
+## From alpha.3 to alpha.4
+
+1. Pause processing and wait for running jobs to finish. Record the current app digest, database schema and Compose project. Preserve the Compose configuration, environment, keys and mount permissions. Take a fresh PostgreSQL backup and back up media separately.
+2. Use the alpha.4 digest from the matching published manifest. Pull the pinned image and recreate only the application service in the existing project. Keep the PostgreSQL 17 container and volumes in place. Use your existing service name and project name, including on shared Compose installations.
+3. Allow startup to apply 0041 through 0046. These cover live counts and notifications, identification diagnostics, search progress, hypotheses and reusable comparisons. Allow time for initial counts. If startup times out, inspect private logs and migration state before taking action.
+4. Confirm health, About version 0.1.0-alpha.4, schema `0046_frontier_comparison`, saved pause, media access and provider settings. Review pending file operations before resuming. If using a reverse proxy, check live updates through it. No bulk retry is required.
+
+**Recovery after migration.** Keep processing paused. Do not point the older application at the upgraded database. Pair the previous image and configuration with the pre-upgrade database restored separately and reconcile any changes to media. Protect the original backup and keys.
+
 ## From alpha.2 to alpha.3
 
 1. Pause processing and wait for active jobs to drain. Save a fresh PostgreSQL backup, configuration, keys and the current image digest. Back up media separately.
