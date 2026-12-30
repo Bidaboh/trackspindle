@@ -25,7 +25,10 @@
   const starter = find('#starter');
   const modeButtons = editor.querySelectorAll('[data-mode]');
   const modes = {text: find('[data-text]'), levels: find('[data-builder]')};
-  const canReview = window.HTMLDialogElement && window.fetch && window.AbortController;
+  const session = window.TrackSession;
+  const canReview = window.HTMLDialogElement && window.fetch && window.AbortController && session?.preview;
+  const attached = () => !session?.ended && root.isConnected && root.contains(editor) &&
+    root.contains(profile) && root.contains(progress);
   const custom = () => preset.value === 'custom';
   let mode = 'text', selected = 0, dirty = false, timer, controller, dialog;
   let revision = 0;
@@ -57,6 +60,10 @@
     controller?.abort();
     if (dialog?.open) dialog.close();
   }
+  document.addEventListener('trackspindle:push', () => {
+    if (session?.ended) invalidate();
+  });
+  window.addEventListener('pagehide', invalidate);
 
   function changed() {
     invalidate();
@@ -88,13 +95,13 @@
     box.addEventListener('close', () => {
       box.remove();
       if (dialog === box) dialog = null;
-      trigger?.focus();
+      if (attached() && trigger?.isConnected) trigger.focus();
     }, {once: true});
     box.querySelector('form').addEventListener('submit', event => {
-      if (event.submitter?.value !== 'save' || snapshot() !== draft) {
+      if (!attached() || dialog !== box || event.submitter?.value !== 'save' || snapshot() !== draft) {
         event.preventDefault();
         box.close();
-        progress.textContent = 'Return to the editor and review the current draft.';
+        if (attached()) progress.textContent = 'Return to the editor and review the current draft.';
         return;
       }
       dirty = false;
@@ -106,19 +113,24 @@
   }
 
   async function request(action, trigger) {
+    if (!attached()) return;
     const preview = action === 'illustrate';
     const draft = snapshot(), generation = revision;
+    const old = find('[data-paths]');
     const data = new FormData(editor);
     data.set('action', action);
-    controller = new AbortController();
+    controller?.abort();
+    const pending = controller = new AbortController();
+    const current = () => controller === pending && !pending.signal.aborted && attached() &&
+      generation === revision && draft === snapshot() && old?.isConnected &&
+      old === find('[data-paths]') && (!trigger || trigger.form === editor);
     if (!preview) progress.textContent = 'Preparing the exact layout for review…';
     try {
-      const response = await fetch(editor.getAttribute('action'), {
-        method: 'POST', body: data, credentials: 'same-origin', signal: controller.signal
-      });
-      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
-      if (generation !== revision || draft !== snapshot()) return;
+      const response = await session.preview(editor.getAttribute('action'), {body: data, signal: pending.signal});
+      const html = await response.text();
+      if (!current()) return;
       if (!response.ok || response.redirected) throw Error();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
       const panel = doc.querySelector('[data-naming-review]');
       progress.textContent = '';
       if (!preview && panel) {
@@ -129,7 +141,6 @@
       }
       const result = doc.querySelector('[data-paths]');
       if (!result) throw Error();
-      const old = find('[data-paths]');
       const expanded = old.querySelector('[data-compare]')?.open;
       const updated = document.importNode(result, true);
       old.querySelectorAll('[data-example] .dn-tree[open]').forEach(tree => {
@@ -145,7 +156,7 @@
         if (message) { message.tabIndex = -1; message.focus(); }
       }
     } catch (error) {
-      if (generation !== revision || error.name === 'AbortError') return;
+      if (!current() || error.name === 'AbortError') return;
       progress.textContent = 'Could not retrieve the preview. Check your connection and sign-in, then review again.';
       if (!preview && trigger) {
         // A regular POST only prepares the signed review page. It cannot save.
@@ -262,9 +273,10 @@
   if (canReview) editor.addEventListener('submit', review);
   else editor.addEventListener('submit', () => { dirty = false; });
   window.addEventListener('beforeunload', event => {
-    if (dirty) { event.preventDefault(); event.returnValue = true; }
+    if (dirty && attached()) { event.preventDefault(); event.returnValue = true; }
   });
   window.addEventListener('pageshow', event => {
+    if (!attached()) return;
     if (event.persisted || [preset, profile].some(select =>
         select.selectedIndex !== Array.from(select.options).findIndex(o => o.defaultSelected)) ||
         folder.value !== folder.defaultValue || file.value !== file.defaultValue) {

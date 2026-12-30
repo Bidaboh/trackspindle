@@ -8,6 +8,7 @@
     {% if user.is_staff and control.setup_phase == 'ready' %}
       <form action="{% url 'pause' %}" method="post">
         {% csrf_token %}
+        <input type="hidden" name="revision" value="{{ processing_revision }}">
         <button type="submit" class="dashboard-button {% if control.paused %}dashboard-button-primary{% else %}dashboard-button-caution{% endif %}" name="action" value="{% if control.paused %}resume{% else %}pause{% endif %}">{% if control.paused %}Resume processing{% else %}Pause processing{% endif %}</button>
       </form>
     {% endif %}
@@ -15,11 +16,17 @@
   </div>
   <dl class="dashboard-control-facts">
     <div><dt>Media mode</dt><dd>{% if writes %}Media writes enabled{% else %}Read-only media{% endif %}</dd></div>
-    <div><dt>Target workers</dt><dd>{{ worker_target }} · {% if adaptive_workers %}Adaptive (max {{ worker_ceiling }}){% else %}Manual{% endif %}</dd></div>
+    <div><dt>Supervisor target</dt><dd>{{ worker_target|default_if_none:"Unavailable" }}</dd></div>
+    <div><dt>Configured {% if adaptive_workers %}maximum{% else %}count{% endif %}</dt><dd>{{ worker_ceiling }} · {{ adaptive_workers|yesno:"Adaptive,Manual" }}</dd></div>
     <div><dt>Automatic publication</dt><dd>{{ automatic_publication|yesno:'On,Off' }}</dd></div>
   </dl>
+  {% if control.setup_phase == 'ready' and not job_policy.allowed %}
+    <p class="dashboard-notice">All job types are paused. No new jobs can be claimed. <a href="{% url 'workers' %}">Review job types in Worker Manager</a></p>
+  {% endif %}
   {% if control.setup_phase == 'ready' and control.paused and active_jobs %}
     {% include 'native/status_notice.html' with level="progress" title="Active jobs are finishing" body="Wait until drained before changing paths, restoring or manually scanning." watch="drain" only %}
+  {% elif control.setup_phase == 'ready' and not control.paused and worker_target == None %}
+    <p class="detail-help">Waiting for a current supervisor sample. The configured count alone cannot show available capacity.</p>
   {% elif control.setup_phase == 'ready' and not control.paused and worker_target == 0 %}
     {% url 'workers' as worker_url %}{% include 'native/status_notice.html' with level="warning" title="No worker slots available" body="Queued jobs must wait for capacity." href=worker_url link="Inspect workers" watch="capacity" only %}
   {% endif %}

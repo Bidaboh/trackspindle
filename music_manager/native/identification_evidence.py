@@ -7,7 +7,7 @@ import hashlib
 import json
 
 VERSION = 1
-ENGINE = 69
+ENGINE = 71
 AXES = ('recording', 'edition', 'position')
 STATES = ('supported', 'text only', 'suggested', 'missing', 'different', 'unknown')
 SCOPES = ('recording_audio', 'recording_comparison', 'recording_claim',
@@ -64,7 +64,8 @@ def dimensions(choice, summary):
                                                    'recording_fallback','arrangement_suggestion','remix_exception','dateless_exact'))
                      or choice.get('shared_basis') in ('slot_disjoint','slot_mixed')
                      or summary.get('frontier_exclusions') or summary.get('frontier_comparisons')
-                     or choice.get('structured_version_exception') or choice.get('release_event_date'))
+                     or choice.get('structured_version_exception') or choice.get('release_event_date')
+                     or choice.get('album_member_exception') or choice.get('album_hint_colon'))
     basis = ('comparison' if 'recording_comparison' in scopes else
              'audio' if 'recording_audio' in scopes else
              'claim' if 'recording_claim' in scopes else 'unknown')
@@ -95,13 +96,27 @@ def bind(choice, data, summary):
         'joint_assignment','assignment_margin',
         'assignment_tied','eligible','version_conflict','recording_conflict',
         'id_conflict','code_conflict','acoustic_block','automatic_block')}
+    if 'catalog_proof' in choice:
+        # An empty lookup is material to revalidation, but it did not lend
+        # an independent recording vote or create a placement dependency.
+        selected['catalog_proof'] = choice['catalog_proof']
+        selected['catalog_basis'] = choice.get('catalog_basis')
     if choice.get('structured_version_exception'):
         selected['structured_version'] = {k:choice.get(k) for k in (
             'structured_version_exception','structured_version_proof','structured_high_confidence')}
     if choice.get('release_event_date'):
         selected['release_event_date']=choice.get('date_evidence')
+    if choice.get('album_member_exception') or choice.get('album_hint_colon'):
+        selected['album_comparison'] = {k:choice.get(k) for k in (
+            'album_member_exception','album_member','album_hint_colon','description_field',
+            'original_mismatches','unique_acoustic','filename_conflicts')}
+        selected['path_claims'] = data.get('filename')
     if choice.get('comparison_certificates'):
         selected['comparison_certificates'] = choice['comparison_certificates']
+    if summary.get('discovery_inputs'):
+        selected['discovery_inputs'] = summary['discovery_inputs']
+    if summary.get('assignment_revision'):
+        selected['assignment_revision'] = summary['assignment_revision']
     return dict(version=VERSION, route=route, **dimensions(choice,summary),
                 dependency_counts={key:len(value) for key,value in dependencies.items()},
                 acoustic_complete=(data.get('acoustid') or {}).get('status')=='complete',

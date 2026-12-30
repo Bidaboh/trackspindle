@@ -5,9 +5,9 @@ import os
 import re
 import uuid
 
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, connections, transaction
 
-from . import backups
+from . import archive_io, backups
 from .models import ArchiveEntry, Control, MaintenanceEvent, Statistics
 
 KEY = 'archive_index'
@@ -25,8 +25,9 @@ def current(config):
 
 @transaction.atomic
 def request(actor=None):
+    from .restore_dispatch import staff_allowed
     Control.objects.select_for_update().get(pk=1)
-    if backups.busy():
+    if (actor is not None and not staff_allowed(actor)) or backups.busy():
         return False
     MaintenanceEvent.objects.create(kind='archive_scan', state='queued',
         details={'actor': actor, 'phase': 'Waiting to scan stored backups'})
@@ -50,6 +51,15 @@ def record(config, data, event):
             ArchiveEntry.objects.update_or_create(generation=row.generation, name=row.name,
                 defaults={'created': row.created, 'details': row.details, 'available': True})
             return
+        # A fresh installation can start without a backup directory. Its
+        # first writer creates the folder, then a real scan must establish
+        # the complete index (the new pair might not be the only one).
+        with transaction.atomic():
+            Control.objects.select_for_update().get(pk=1)
+            if not MaintenanceEvent.objects.filter(kind='archive_scan',state__in=['queued','running']).exists():
+                MaintenanceEvent.objects.create(kind='archive_scan',state='queued',
+                    details={'phase':'Waiting to scan stored backups','after_storage':event.pk})
+        return
     except DatabaseError:
         logging.getLogger(__name__).exception('Cannot update the backup directory index')
     event.details['index_warning'] = 'Backup stored. Rescan the directory to refresh the index.'
@@ -76,11 +86,14 @@ def inspect(config, folder, name, generation):
 
 
 def scan(config, event, stop):
+    # The claim and settings snapshot have committed. Even resolving roots
+    # and advancing scandir can block on slow storage.
+    connections.close_all()
     folder = backups.root(config)
     generation = uuid.uuid4()
     batch = []
     count = issues = 0
-    with os.scandir(folder) as files:
+    with archive_io.private_directory(folder) as parent, os.scandir(parent) as files:
         for item in files:
             if stop.is_set():
                 return False
@@ -91,20 +104,33 @@ def scan(config, event, stop):
             count += 1
             issues += int(not row.available)
             if len(batch) >= 200:
-                ArchiveEntry.objects.bulk_create(batch)
+                try:
+                    ArchiveEntry.objects.bulk_create(batch)
+                    event.details.update(phase='Inspecting stored archives', examined=count, issues=issues)
+                    event.save(update_fields=['details', 'updated_at'])
+                finally:
+                    connections.close_all()
                 batch.clear()
-                event.details.update(phase='Inspecting stored archives', examined=count, issues=issues)
-                event.save(update_fields=['details', 'updated_at'])
+        with archive_io.private_directory(folder) as current_folder:
+            if not os.path.samestat(os.fstat(parent), os.fstat(current_folder)):
+                raise ValueError('Backup directory changed during the scan. Rescan the directory.')
     if batch:
         ArchiveEntry.objects.bulk_create(batch)
-    Statistics.objects.update_or_create(pk=KEY, defaults={'data': {
-        'scope': scope(config), 'generation': str(generation)}})
+    with transaction.atomic():
+        if event.details.get('actor') is not None:
+            backups.authorize_archive_write(event,config)
+        Statistics.objects.update_or_create(pk=KEY, defaults={'data': {
+            'scope': scope(config), 'generation': str(generation)}})
+    connections.close_all()
     event.details.update(phase='Inventory complete', examined=count, issues=issues)
     # Only superseded cache rows are disposable. Never remove files or event history.
     old = ArchiveEntry.objects.exclude(generation=generation)
     while not stop.is_set():
-        ids = list(old.values_list('pk', flat=True)[:1000])
-        if not ids:
-            break
-        ArchiveEntry.objects.filter(pk__in=ids).delete()
+        try:
+            ids = list(old.values_list('pk', flat=True)[:1000])
+            if not ids:
+                break
+            ArchiveEntry.objects.filter(pk__in=ids).delete()
+        finally:
+            connections.close_all()
     return True

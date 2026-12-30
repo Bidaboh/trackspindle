@@ -9,7 +9,7 @@
 </div>
 {% if clearing %}<p class="dn-warning">This removes the saved policy. Unsaved editor changes will be discarded.</p>{% endif %}
 {% include 'native/naming_impact.html' %}
-<p class="small">Fictional examples only. These do not check existing files, collisions or publication eligibility. {% if role == 'share' %}Example profile · {{ profile }}. This layout applies across Share profiles.{% endif %}</p>
+<p class="small">These fictional examples use the current discovery exclusions. The manager blocks new audio paths that discovery would skip. Examples do not check existing files, collisions or publication eligibility. {% if role == 'share' %}Example profile · {{ profile }}. This layout applies across Share profiles.{% endif %}</p>
 {% include 'native/naming_paths.html' %}
 <p>Confirmation expires after 15 minutes. Processing and settings are checked again at save.</p>
 {% if blockers %}<p role="alert" class="dn-warning">{{ blockers|join:" " }}</p>{% endif %}

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 import math
 import ipaddress
+import json
 import re
 import uuid
 from urllib.parse import unquote, urlsplit
@@ -216,6 +217,20 @@ def normalized_value(kind, value):
     raise ValueError('Unknown metadata value type')
 
 
+def isrc(value):
+    from .identifiers import canonical
+    code = canonical('isrc', safe_text(value))
+    if not code:
+        raise ValueError('Invalid ISRC')
+    return code
+
+
+def original_year(value):
+    if type(value) is not int or not date.min.year <= value <= date.max.year:
+        raise ValueError('Enter a calendar year from 1 to 9999.')
+    return value
+
+
 def normalize(field, scope, values):
     spec = FIELDS[field]
     if scope not in spec.scopes or not isinstance(values, (list, tuple)) or not values:
@@ -225,6 +240,10 @@ def normalize(field, scope, values):
     result = []
     for value in values:
         clean = normalized_value(spec.kind, value)
+        if field == 'isrc':
+            clean = isrc(clean)
+        elif field == 'originalyear':
+            clean = original_year(clean)
         if field in ('movementnumber','movementtotal') and clean < 1:
             raise ValueError('Movement numbers and totals must be positive')
         # Repeated artists can be meaningful in an ordered credit.
@@ -233,7 +252,7 @@ def normalize(field, scope, values):
     return result
 
 
-def display_values(field, values):
+def display_values(field, values, *, credit_members=False):
     spec = FIELDS[field]
     if spec.kind=='performer_credit':
         return [v['name']+' ('+v['role']+')' for v in values]
@@ -243,5 +262,12 @@ def display_values(field, values):
         return [v['lang']+(' · '+v['description'] if v['description'] else '')+'\n'+'\n'.join(
             f"{e['ms']//60000:02d}:{(e['ms']//1000)%60:02d}.{e['ms']%1000:03d} {e['text']}" for e in v['entries']) for v in values]
     if spec.kind == 'credit':
-        return [''.join(v['name'] + v['joinphrase'] for v in values)]
+        lines = [''.join(v['name'] + v['joinphrase'] for v in values)]
+        if credit_members:
+            # Quote joins so an empty string and a single space stay distinct.
+            for index, item in enumerate(values, 1):
+                name = json.dumps(item['name'], ensure_ascii=False)
+                join = json.dumps(item['joinphrase'], ensure_ascii=False)
+                lines.append(f"{index}. {name} · Join phrase {join} · MusicBrainz artist ID {item['artist_id']}")
+        return lines
     return [str(v) if type(v) is not bool else ('Yes' if v else 'No') for v in values]

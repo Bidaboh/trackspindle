@@ -34,7 +34,7 @@
     let timer;
     function follow() {
       clearTimeout(timer);
-      if (document.hidden) return;
+      if (document.hidden || window.TrackSession.ended) return;
       if (window.TrackRefresh.protectedView() || window.TrackRefresh.reading(root)) {
         timer=setTimeout(follow,4000);
         return;
@@ -140,7 +140,7 @@
   async function readPage(poll,signal) {
     const url = new URL(location.href);
     if (!poll) url.searchParams.set('recount', '1');
-    const response = await fetch(url, {signal,cache: 'no-store', redirect: 'error',
+    const response = await window.TrackSession.read(url, {signal,cache: 'no-store', redirect: 'error',
       headers: poll ? {'X-Database-Poll': '1'} : {}});
     if (!response.ok) throw Error('Database unavailable');
     const doc = new DOMParser().parseFromString(await response.text(), 'text/html');

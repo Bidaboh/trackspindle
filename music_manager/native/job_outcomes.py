@@ -122,6 +122,11 @@ BLOCKED = {
         'Publication writes disabled',
         'Publication could not proceed because media writes were disabled.',
         'Retry only after the intended authorized write prerequisite is satisfied.'),
+    'publication_resume_review': Outcome(
+        'Publication needs a recovery decision',
+        'At startup, competing work or an outstanding file operation prevented automatic publication recovery.',
+        'Check this edition’s jobs and System recovery. Resolve competing work before retrying the intended job.',
+        'system'),
     'unconfirmed_tracklist': Outcome(
         'Expected tracklist not confirmed',
         'Publication requires a confirmed local edition tracklist.',
@@ -178,6 +183,10 @@ METADATA_ERROR_STEPS = frozenset(('metadata_original_preserved','metadata_operat
 def describe(state, step, error='', *, metadata_error=None, kind=None):
     """Interpret the durable current outcome; never override a newer error."""
     if state == 'blocked':
+        # A deferral follows the failure and preserves its text for inspection.
+        # A retry leaves this step before another attempt can report an error.
+        if kind == 'adopt' and step == 'adoption_deferred':
+            return BLOCKED[step]
         if error and not (
             error == step or error == EXPLICIT_ERRORS.get(step) or
             (kind == 'metadata_update' and step in METADATA_ERROR_STEPS and error == metadata_error)

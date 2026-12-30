@@ -6,11 +6,12 @@ from time import monotonic
 from types import SimpleNamespace
 import json
 
-from django.db.models import Count, F, Q
+from django.db.models import Count, Q
 from heapq import heappush, heapreplace
 from django.db.models.fields.json import KeyTextTransform
 
 from .models import AudioAsset, Location, MetadataCopy, Track
+from .collection_stats import SOURCE_CRITERIA
 from .pcm import LOSSY_FAMILIES
 from .quality import LOSSLESS_FORMATS
 
@@ -26,7 +27,8 @@ PAGE = 2048
 
 
 def scope(config):
-    return sha256(json.dumps([config[key] for key in STORAGE_ROOTS.values()]).encode()).hexdigest()
+    roots = [config[key] for key in STORAGE_ROOTS.values()]
+    return sha256(json.dumps([SOURCE_CRITERIA, *roots]).encode()).hexdigest()
 
 
 def positive(value):
@@ -145,7 +147,7 @@ class AudioPass:
         return len(rows) == PAGE
 
     def tracks(self):
-        from .publication import catalog_source_choice, source_eligibility_issue
+        from .publication import catalog_source_choice, eligible_sources
 
         rows = list(self.page(Track).exclude(edition__local_state='draft').annotate(
             preference=KeyTextTransform('preferred_pre_share_asset', 'provenance')
@@ -153,26 +155,20 @@ class AudioPass:
         if not rows:
             return False
         masters, playback = defaultdict(dict), defaultdict(dict)
-        locations = Location.objects.filter(
-            Q(role='pre-share', root=self.config[ROOTS['pre-share']]) |
-            Q(role='jellyfin', root=self.config[ROOTS['jellyfin']]),
-            present=True, asset__isnull=False, track_id__in=[pk for pk, _ in rows]
-        ).annotate(
-            lossless_data=F('asset__quality__lossless'),
-            derived=F('asset__quality__publication_derivative'),
+        fallback = Location.objects.filter(role='jellyfin', root=self.config[ROOTS['jellyfin']],
+                                           present=True, asset__isnull=False)
+        # Screen pre-share in SQL before grouping. Keep the quality object
+        # intact for comparisons, including precision and absent JSON keys.
+        locations = (eligible_sources(self.config) | fallback).filter(
+            track_id__in=[pk for pk, _ in rows]
         ).order_by('track_id', 'pk').values_list(
-            'track_id', 'role', 'asset_id', 'asset__technical', 'asset__pcm_sha256',
-            'lossless_data', 'derived')
-        for tid, role, aid, technical, pcm, lossless, derivative in locations.iterator():
+            'track_id', 'role', 'asset_id', 'asset__technical', 'asset__pcm_sha256', 'asset__quality')
+        for tid, role, aid, technical, pcm, quality in locations.iterator(chunk_size=128):
             if role == 'jellyfin':
                 playback[tid][aid] = technical
                 continue
-            if not isinstance(lossless, dict) or not isinstance(technical, dict):
-                continue
-            asset = SimpleNamespace(pk=aid, technical=technical, pcm_sha256=pcm,
-                                    quality={'lossless': lossless or {}, 'publication_derivative': derivative})
-            if not source_eligibility_issue(asset):
-                masters[tid].setdefault(aid, SimpleNamespace(asset_id=aid, asset=asset))
+            asset = SimpleNamespace(pk=aid, technical=technical, pcm_sha256=pcm, quality=quality)
+            masters[tid].setdefault(aid, SimpleNamespace(asset_id=aid, asset=asset))
         parents = defaultdict(set)
         competing = [tid for tid, options in masters.items() if len(options) > 1]
         if competing:

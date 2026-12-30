@@ -1,7 +1,7 @@
 <div class="queue-pager">
   <div><strong>Page {{ page.number }}{% if counted and total_pages != None %}{% if page.number > total_pages %} · sampled total {{ total_pages }} changed{% else %} of {{ total_pages }}{% endif %}{% endif %}</strong>
     <p class="detail-help mb-0">{{ page|length }} results on this page{% if counted and total != None %} · {{ total }} matching records (sampled){% endif %}</p>
-    {% if counted %}<p class="detail-help mb-0">Count sampled {{ sampled_at|date:'M j, H:i:s T' }}. <a href="{{ recount_url }}">Refresh count</a></p>{% else %}<p class="detail-help mb-0">Evidence groups are not counted; use the adjacent pages.</p>{% endif %}
+    {% if counted %}<p class="detail-help mb-0">Count sampled {{ sampled_at|date:'M j, H:i:s T' }}. <a href="{{ recount_url }}">Refresh count</a></p>{% else %}<p class="detail-help mb-0">{% if deferred_summary %}Use the adjacent pages or open the full summary for counts.{% else %}Use the adjacent pages to browse evidence groups.{% endif %}</p>{% endif %}
   </div>
   <div role="navigation" aria-label="Results pagination" class="dashboard-actions queue-page-links library-page-links">
     {% if page.previous_url %}<a class="dashboard-button dashboard-button-small" href="{{ page.previous_url }}">Previous Page</a>{% else %}<button class="dashboard-button dashboard-button-small" disabled type="button">Previous Page</button>{% endif %}

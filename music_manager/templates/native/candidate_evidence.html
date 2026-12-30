@@ -8,5 +8,15 @@
 {% if candidate.evidence.acoustic_suggestion %}<p>Local audio similarity also suggested this catalog placement. Similarity alone cannot confirm the edition.</p>{% endif %}
 {% if candidate.delta == None and candidate.evidence.missing_duration_penalty %}<p>Missing duration reduced the rank score by {{ candidate.evidence.missing_duration_penalty }} points. Automatic MusicBrainz placement requires a duration comparison.</p>{% endif %}
 {% if candidate.identifier_matches %}<p>Matching IDs · {{ candidate.identifier_matches|join:", " }}</p>{% endif %}
+{% if candidate.evidence.track_isrc and not detailed %}
+  {% for label,source,other,result,origin in candidate.identifier_rows %}
+    {% if label == 'Recording ISRC' or label == 'Track ISRC' %}
+      <p><strong>{{ label }}</strong> · {{ result }}<br>File · {{ source|join:", "|default:"Unavailable" }}<br>{{ origin }} · {{ other|join:", "|default:"Unavailable" }}</p>
+    {% endif %}
+  {% endfor %}
+  {% if candidate.evidence.track_isrc.effective %}<p>The track ISRC takes priority over the recording ISRC for tag output.</p>{% endif %}
+{% endif %}
 {% if candidate.conflicts %}<p class="text-warning-emphasis"><strong>Check before approving</strong> · {{ candidate.conflicts|join:", " }}</p>{% endif %}
+{% if candidate.unverified_fields %}<p><strong>Unverified</strong> · {{ candidate.unverified_fields|join:", " }}</p>{% endif %}
+{% if candidate.missing_fields %}<p><strong>Missing evidence</strong> · {{ candidate.missing_fields|join:", " }}</p>{% endif %}
 {% if candidate.acoustic_score != None %}<p>AcoustID recording score {{ candidate.acoustic_score|floatformat:3 }} · The same recording can appear on several editions.</p>{% endif %}

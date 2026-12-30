@@ -1,13 +1,13 @@
-<section class="detail-panel dashboard-panel" id="queue-estimate" data-live-key="estimate">
+<section class="detail-panel dashboard-panel" id="queue-estimate" data-live-key="estimate" data-estimate-workload="{{ estimate.workload }}">
   <div class="dashboard-panel-heading">
     <h2>Estimated queue time</h2>
-    {% if estimate.eta and estimate.fresh %}<span class="album-status album-status-info">Sampled estimate</span>{% else %}<span class="album-status album-status-neutral">Unavailable</span>{% endif %}
+    <span data-estimate-value>{% if estimate.eta and estimate.fresh %}<span class="album-status album-status-info">Sampled estimate</span>{% else %}<span class="album-status album-status-neutral">Unavailable</span>{% endif %}</span>
   </div>
-  <strong class="dashboard-estimate-value">{{ estimate.eta|default:'Unavailable' }}</strong>
-  <p class="detail-help">{{ estimate.reason }}</p>
+  <strong class="dashboard-estimate-value"><span data-estimate-value>{{ estimate.eta|default:'Unavailable' }}</span><span data-estimate-pending hidden>Pending</span></strong>
+  <p class="detail-help"><span data-estimate-value>{{ estimate.reason }}</span><span data-estimate-pending hidden>Waiting for a timing sample that matches current job counts.</span></p>
   <dl class="dashboard-control-facts">
     <div><dt>Queued / running</dt><dd><span data-active-count="queued">{% if estimate.counts_available %}{{ estimate.queued }}{% else %}—{% endif %}</span> / <span data-active-count="running">{% if estimate.counts_available %}{{ estimate.running }}{% else %}—{% endif %}</span></dd></div>
-    <div><dt>Sampled paused / delayed</dt><dd>{% if estimate.counts_available %}{{ estimate.held }} / {{ estimate.delayed }}{% else %}—{% endif %}</dd></div>
+    <div><dt>Sampled paused / delayed</dt><dd><span data-estimate-value>{% if estimate.counts_available %}{{ estimate.held }} / {{ estimate.delayed }}{% else %}—{% endif %}</span><span data-estimate-pending hidden>—</span></dd></div>
     <div><dt>Estimate sample</dt><dd>{% if estimate.sampled_at %}<time datetime="{{ estimate.sampled_at|date:'c' }}">{{ estimate.sampled_at|date:'M j, H:i:s T' }}</time>{% else %}Not collected yet{% endif %}</dd></div>
   </dl>
   {% if estimate.sampled_at and not estimate.fresh %}<p class="dashboard-notice">The last queue sample is stale. Counts may have changed; no elapsed estimate is available.</p>{% endif %}

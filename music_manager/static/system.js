@@ -54,7 +54,7 @@
   async function read(signal,force) {
     const url=new URL(location.href);
     url.searchParams.set('tab',tab);
-    const response=await fetch(url,{cache:'no-store',redirect:'error',headers:{'X-System-Live':'1'},signal});
+    const response=await window.TrackSession.read(url,{cache:'no-store',redirect:'error',headers:{'X-System-Live':'1'},signal});
     if (!response.ok) throw Error();
     const doc=new DOMParser().parseFromString(await response.text(),'text/html');
     const fresh=doc.getElementById('system-summary');

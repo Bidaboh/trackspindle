@@ -6,7 +6,7 @@ from uuid import UUID
 
 from django.contrib.auth.decorators import login_required
 from django.core import signing
-from django.db import transaction
+from django.db import connections, transaction
 from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Subquery, TextField, Value
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast, Coalesce, Lower, NullIf
@@ -19,9 +19,11 @@ from django.views.decorators.http import require_POST, require_safe
 
 from .configuration import effective
 from .library_browse import library_page, page_size
-from .models import AudioAsset, Edition, Event, Location, MetadataCopy, Track
-from . import upgrades, retention, metadata, conversion
-from .discovery import checked_path, observation_matches
+from .models import AudioAsset, Control, Edition, Event, Location, MaintenanceEvent, MetadataCopy, Track
+from . import upgrades, retention, metadata, conversion, restore_dispatch
+from .discovery import checked_path
+from .identification_evidence import digest
+from .preview import CheckedAudio, observation_current
 
 SORTS = {'track': 'Track title', 'artist': 'Album artist', 'album': 'Edition title',
          'versions': 'Number of versions', 'id': 'Track ID'}
@@ -324,10 +326,76 @@ def detail(request,pk):
 
 
 def snapshot(track,selected,actor,return_query):
+    asset=selected.asset
     return {'actor':actor,'track':str(track.pk),'edition':str(track.edition_id),'location':str(selected.pk),
+        'placement':digest([str(track.recording_id),track.disc,track.position,track.title,track.edition.title]),
         'asset':str(selected.asset_id),'generation':selected.generation,'signature':selected.signature,
-        'root':selected.root,'relative_path':selected.relative_path,
+        'evidence':digest([asset.sha256,asset.size,asset.pcm_sha256,asset.technical,asset.quality]),
+        'portable':selected.portable_signature,'managed':selected.managed,'path_key':selected.path_key,
+        'role':selected.role,'root':selected.root,'relative_path':selected.relative_path,
         'preference':track.provenance.get('preferred_pre_share_asset'),'return':return_query}
+
+
+def preference_access(actor,config):
+    """Run in a short transaction before file work and again at commit."""
+    Control.objects.select_for_update().get(pk=1)
+    if not restore_dispatch.staff_allowed(actor,config):
+        raise ValueError('Staff access, settings or database restore status changed. Reopen the comparison.')
+    if MaintenanceEvent.objects.filter(kind__in=['source_check','hold_cleanup','recovery_cleanup',
+            'catalog_merge','operation_recovery'],state__in=['queued','running']).exists():
+        raise ValueError('Wait for maintenance to finish before choosing a preference.')
+
+
+@transaction.atomic
+def save_preference(actor,config,track,selected,source,changed_at,raw,salt,return_query):
+    preference_access(actor,config)
+    # Analysis can revise an asset even when the location is unchanged.
+    # Lock the competing assets in ID order before edition and location
+    # rows, matching analysis writers. Include an absent former preference.
+    rows=Location.objects.filter(role='pre-share',root=selected.root,track_id=track.pk,
+                                 present=True,asset__isnull=False)
+    old_id=track.provenance.get('preferred_pre_share_asset')
+    previous=exact_uuid(old_id)
+    scope=rows.values('asset_id')
+    if previous:
+        scope=scope.union(AudioAsset.objects.filter(pk=previous).values('pk'),all=True)
+    options=AudioAsset.objects.filter(pk__in=Subquery(scope)).select_for_update().order_by('pk')
+    assets={item.pk:item for item in options.iterator()}
+    edition=Edition.objects.select_for_update().only('pk','title').get(pk=track.edition_id)
+    row=Track.objects.select_for_update().filter(pk=track.pk,edition=edition).first()
+    if not row:
+        raise ValueError('Placement changed. Reopen the comparison.')
+    row.edition=edition
+    ids=set(rows.select_for_update().order_by('pk').values_list('asset_id',flat=True).iterator())
+    current=rows.select_for_update().filter(pk=selected.pk,asset_id=selected.asset_id).defer('observed_tags').first()
+    if not current or current.asset_id not in ids or not ids.issubset(assets):
+        raise ValueError('The competing sources changed. Reopen the comparison.')
+    current.asset=assets[current.asset_id]
+    if not upgrades.eligible_lossless(current.asset):
+        raise ValueError('The selected audio no longer has validated lossless evidence.')
+    if old_id and old_id!=str(current.asset_id):
+        old=assets.get(previous)
+        if not old or str(old.pk)!=old_id:
+            raise ValueError('Prior preference evidence is missing.')
+        if issue:=upgrades.preference_issue(current.asset,old,row.pk):
+            raise ValueError('Cannot replace the preferred source. '+issue)
+    for key in ids:
+        other=assets[key]
+        if (key!=current.asset_id and (other.quality.get('lossless') or {}).get('album_eligible') is True
+                and upgrades.better(other,current.asset)):
+            raise ValueError('A better eligible competing source exists. Select that version instead.')
+    # Check the same open file and the live name after the last lock wait.
+    # The full read took place before this transaction.
+    source.check_current()
+    if (source.path.lstat().st_ctime_ns!=changed_at
+            or signing.loads(raw,salt=salt,max_age=600)!=snapshot(row,current,actor,return_query)):
+        raise ValueError('Source or preference changed. Reopen the comparison.')
+    row.provenance={**row.provenance,'preferred_pre_share_asset':str(current.asset_id),'preferred_by':actor}
+    row.manual_fields=sorted(set(row.manual_fields)|{'preferred_pre_share_asset'})
+    row.save(update_fields=['provenance','manual_fields'])
+    Edition.objects.filter(pk=edition.pk).update(publication_dirty=True)
+    Event.objects.create(kind='preferred_source',message='Preferred lossless source selected',
+                         data={'track':str(row.pk),'asset':str(current.asset_id),'actor':actor})
 
 
 def conflict(request,track,return_query,message):
@@ -343,6 +411,7 @@ def choose(request,pk):
         return HttpResponseForbidden()
     config=effective()
     track=get_object_or_404(Track.objects.select_related('edition'),pk=pk)
+    salt=f'{CONFIRM_SALT}.{request.user.pk}.{request.session.session_key}'
     raw=request.POST.get('confirmation','')
     if not raw:
         # Prepare only, no file work or mutation. Native POST fallback shows
@@ -355,58 +424,39 @@ def choose(request,pk):
                 or request.POST.get('expected_signature')!=selected.signature
                 or request.POST.get('expected_preference','')!=(track.provenance.get('preferred_pre_share_asset') or '')):
             return conflict(request,track,return_query,'Source or preference changed. Reload the comparison.')
-        token=signing.dumps(snapshot(track,selected,request.user.pk,return_query),salt=CONFIRM_SALT,compress=True)
+        token=signing.dumps(snapshot(track,selected,request.user.pk,return_query),salt=salt,compress=True)
         return render(request,'native/duplicate_confirm.html',{'track':track,'selected':selected,'confirmation':token,
             'back_url':reverse('duplicate',args=[pk])+'?'+return_query,'section':'duplicates'})
     try:
-        payload=signing.loads(raw,salt=CONFIRM_SALT,max_age=600)
+        payload=signing.loads(raw,salt=salt,max_age=600)
         if payload['actor']!=request.user.pk or payload['track']!=str(pk):
             raise ValueError
         return_query=detail_back(payload['return'])
     except (signing.BadSignature,KeyError,TypeError,ValueError):
         return conflict(request,track,detail_back(''),'Confirmation expired or invalid. Reopen the comparison.')
+    connections.close_all()
     with retention.resource_lock('native-edition:'+str(track.edition_id)),retention.resource_lock('native-track:'+str(track.pk)):
         track.refresh_from_db()
         selected=eligible(config).select_related('asset').filter(pk=exact_uuid(payload.get('location')),track=track).first()
         if selected is None or snapshot(track,selected,request.user.pk,return_query)!=payload:
             return conflict(request,track,return_query,'Source or preference changed. Reload the comparison.')
-        options=eligible(config).filter(track=track).select_related('asset')
         try:
+            with transaction.atomic():
+                preference_access(request.user.pk,config)
             if not upgrades.eligible_lossless(selected.asset):
                 raise ValueError('The selected audio no longer has validated lossless evidence')
-            source=checked_path(selected,config)
-            if (not observation_matches(source.stat(),selected.signature,selected.portable_signature)
-                    or retention.digest(source)!=selected.asset.sha256
-                    or checked_path(selected,config)!=source
-                    or not observation_matches(source.stat(),selected.signature,selected.portable_signature)):
-                raise ValueError('Selected source changed; reconcile before choosing a preference')
-            # Existing policy remains authoritative even for off-page candidates.
-            old_id=track.provenance.get('preferred_pre_share_asset')
-            if old_id and old_id!=str(selected.asset_id):
-                old=AudioAsset.objects.filter(pk=exact_uuid(old_id)).first()
-                if not old or str(old.pk)!=old_id:
-                    raise ValueError('Prior preference evidence is missing')
-                if issue:=upgrades.preference_issue(selected.asset,old,track.pk):
-                    raise ValueError('Cannot replace the preferred source. '+issue)
-            for loc in options.iterator():
-                if loc.asset_id!=selected.asset_id and upgrades.better(loc.asset,selected.asset):
-                    raise ValueError('A better eligible competing source exists; select that version instead')
+            from .naming import require_discoverable
+            require_discoverable(selected.relative_path,config)
+            # The dedicated advisory session still owns the resource locks.
+            connections.close_all()
+            path=checked_path(selected,config)
+            changed_at=path.lstat().st_ctime_ns
+            with CheckedAudio(path,selected.asset.sha256,location=selected) as source:
+                save_preference(request.user.pk,config,track,selected,source,changed_at,raw,salt,return_query)
+        except signing.BadSignature:
+            return conflict(request,track,return_query,'Confirmation expired. Reopen the comparison.')
         except (OSError,ValueError) as exc:
             return conflict(request,track,return_query,str(exc))
-        with transaction.atomic():
-            row=Track.objects.select_for_update().get(pk=pk)
-            if row.edition_id!=track.edition_id or row.provenance.get('preferred_pre_share_asset')!=old_id:
-                return conflict(request,track,return_query,'Placement or preference changed. Reload the comparison.')
-            if not Location.objects.select_for_update().filter(pk=selected.pk,present=True,generation=selected.generation,
-                    signature=selected.signature,track=row,asset_id=selected.asset_id,root=selected.root,
-                    relative_path=selected.relative_path,role='pre-share').exists():
-                return conflict(request,track,return_query,'Source changed. Reload the comparison.')
-            row.provenance={**row.provenance,'preferred_pre_share_asset':str(selected.asset_id),'preferred_by':request.user.pk}
-            row.manual_fields=sorted(set(row.manual_fields)|{'preferred_pre_share_asset'})
-            row.save(update_fields=['provenance','manual_fields'])
-            Edition.objects.filter(pk=row.edition_id).update(publication_dirty=True)
-            Event.objects.create(kind='preferred_source',message='Preferred lossless source selected',
-                                 data={'track':str(row.pk),'asset':str(selected.asset_id),'actor':request.user.pk})
     return redirect(reverse('duplicate',args=[pk])+'?'+return_query)
 
 
@@ -418,16 +468,11 @@ def preview(request,pk,location):
     loc=get_object_or_404(eligible(config).select_related('asset'),pk=location,track_id=pk)
     if (request.GET.get('generation')!=str(loc.generation) or request.GET.get('asset')!=str(loc.asset_id)):
         return HttpResponse('Catalog observation changed. Reopen the source.',status=409)
-    try:
-        source=checked_path(loc,config)
-        if not observation_matches(source.stat(),loc.signature,loc.portable_signature) or retention.digest(source)!=loc.asset.sha256:
-            raise ValueError('Source changed')
-        if checked_path(loc,config)!=source or not observation_matches(source.stat(),loc.signature,loc.portable_signature):
-            raise ValueError('Source changed during preview')
-        if not eligible(config).filter(pk=loc.pk,track_id=pk,generation=loc.generation,asset_id=loc.asset_id,
-                root=loc.root,relative_path=loc.relative_path,signature=loc.signature).exists():
+    def recheck():
+        if not observation_current(eligible(effective()),loc):
             raise ValueError('Catalog changed')
-        from .preview import audio,fallback
-        return fallback(request,source,config) if request.GET.get('compatible')=='1' else audio(request,source)
+    try:
+        with CheckedAudio.from_location(loc,config,loc.asset.sha256) as source:
+            return source.response(request,config,recheck=recheck)
     except (OSError,ValueError):
         return HttpResponse('Permanent audio unavailable or changed; reconcile before preview.',status=409)

@@ -14,7 +14,7 @@ from django.shortcuts import render,redirect,get_object_or_404
 from django.views.decorators.http import require_POST, require_safe
 from .configuration import effective
 from .models import Artwork,Control,Edition,Event,Job,Location,Profile,Publication,Track,FileOperation,MaintenanceEvent,Review
-from . import publication,conversion,upgrades
+from . import publication,conversion
 from .album_browse import albums, safe_return, url, ISSUES
 from .library_browse import library_page, page_size
 from django.views.decorators.cache import never_cache
@@ -69,8 +69,7 @@ def possible_reviews(rows, edition, config):
 
 def edition_tracks(edition,config):
     """Availability and explicitly linked source work, not guessed placements."""
-    eligible=Location.objects.filter(track_id=OuterRef('pk'),role='pre-share',
-        root=config['PRE_SHARE_DIRECTORY_PATH'],present=True,asset__quality__lossless__album_eligible=True)
+    eligible=publication.eligible_sources(config).filter(track_id=OuterRef('pk'))
     jellyfin=Location.objects.filter(track_id=OuterRef('pk'),role='jellyfin',
         root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'],present=True,asset__isnull=False)
     roots=Q()
@@ -112,12 +111,11 @@ def edition_tracks(edition,config):
 def page_sources(rows,config):
     """Show one source per visible placement without choosing among alternatives."""
     visible={row.pk:row for row in rows if row.retained}
-    sources=Location.objects.filter(track_id__in=visible.keys(),role='pre-share',present=True,
-        root=config['PRE_SHARE_DIRECTORY_PATH'],asset__quality__lossless__album_eligible=True
+    sources=publication.eligible_sources(config).filter(track_id__in=visible.keys()
     ).select_related('asset').only('id','track_id','relative_path','asset__quality','asset__technical'
     ).order_by('track_id','asset_id','pk').distinct('track_id','asset_id')
     for loc in sources.iterator(chunk_size=100):
-        if not upgrades.eligible_lossless(loc.asset):continue
+        if publication.source_eligibility_issue(loc.asset):continue
         row=visible[loc.track_id]
         row.source_count=getattr(row,'source_count',0)+1
         if row.source_count==1 or str(loc.asset_id)==row.provenance.get('preferred_pre_share_asset'):
@@ -149,7 +147,12 @@ def page_reviews(rows,config):
 @require_safe
 @never_cache
 def detail(request,pk):
+    from .metadata_fields import safe_display
     edition=get_object_or_404(Edition.objects.select_related('album_artist','album'),pk=pk)
+    edition.edit_title=safe_display(edition.title) or ''
+    edition.edit_credit=safe_display(edition.album_artist_credit) or ''
+    edition.display_artist=safe_display(edition.album_artist.name) if edition.album_artist else ''
+    edition.edit_date=safe_display(edition.date) or ''
     config=effective()
     tracks=edition_tracks(edition,config)
     attention=Q(has_review=True)|Q(blocked_id__isnull=False)|Q(failed_id__isnull=False)
@@ -215,6 +218,17 @@ def detail(request,pk):
                'completion_percent': counts['retained']*100//counts['total'] if counts['total'] else 0,
                'complete': bool(edition.local_state != 'draft' and counts['total'] and not counts['not_retained']),
                'cover_record': Artwork.objects.filter(edition=edition).order_by('-pk').first()}
+    if tab=='artwork' and context['cover_record']:
+        from . import artwork
+        try:
+            path=artwork.cover_path(edition,config)
+            if not artwork.managed_picture(edition,config,path):
+                raise artwork.ProtectedCover('The recorded cover is unavailable in the current Jellyfin folders.')
+            context['cover_record']=artwork.master_record(edition,config,path)
+        except artwork.ProtectedCover as exc:
+            context.update(cover_record=None,cover_warning=str(exc))
+        except (OSError,ValueError,RuntimeError):
+            context.update(cover_record=None,cover_warning='The recorded cover could not be verified. Review library paths.')
     profile_rows = list(Profile.objects.order_by('name').only('name', 'enabled'))
     pub_states = dict(Publication.objects.filter(edition=edition).values_list('profile_id','state'))
     context['enabled_count'] = sum(profile.enabled for profile in profile_rows)
@@ -236,9 +250,9 @@ def detail(request,pk):
         # A bounded visible-page projection. Only offer an unambiguous role source;
         # competing versions remain explicit choices in Audio catalog.
         ids=[row.pk for row in rows]
-        candidates=Location.objects.filter(track_id__in=ids,present=True,asset__isnull=False).filter(
-            Q(role='jellyfin',root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'])|
-            Q(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'],asset__quality__lossless__album_eligible=True))
+        candidates=(Location.objects.filter(present=True,asset__isnull=False,role='jellyfin',
+            root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']) |
+            publication.eligible_sources(config)).filter(track_id__in=ids)
         grouped=candidates.values('track_id','role').annotate(count=Count('pk'),location=Subquery(
             candidates.filter(track_id=OuterRef('track_id'),role=OuterRef('role')).order_by('pk').values('pk')[:1]))
         by_role={(v['track_id'],v['role']):v for v in grouped}
@@ -252,7 +266,9 @@ def detail(request,pk):
         review_details=page_reviews(rows,config)
         possible_reviews(rows,edition,config)
         job_details=Job.objects.only('id','step','state').in_bulk(job_ids)
+        from .catalog_views import track_editor
         for row in rows:
+            track_editor(row,edition,request.user)
             row.pending_review=review_details.get(str(row.pk))
             row.blocked_job=job_details.get(row.blocked_id)
             row.failed_job=job_details.get(row.failed_id)
@@ -268,12 +284,14 @@ def detail(request,pk):
             from . import naming
             root=Path(config['SHARE_DIRECTORY_PATH'])
             rule=naming.policy(config,'share')
+            placements=Track.objects.filter(edition=edition).select_related('edition__album_artist','recording__artist')
             for pub in publications:
                 if not pub.profile.enabled or not pub.details.get('manifest') or not pub.details.get('directory'):continue
                 try:
                     old=pub.details['directory']
                     new=str(root/publication.album_relative(edition,pub.profile_id,config))
                     if old!=new:
+                        publication.publication_names(Path(new).relative_to(root),pub.profile_id,rule,placements,config)
                         change={'old':old,'new':new,'manifest':publication.manifest_hash(pub.details['manifest'])}
                         if rule['preset']=='custom':change['naming']=rule
                         relocation_preview[pub.profile_id]=change
@@ -295,7 +313,7 @@ def detail(request,pk):
         if request.user.is_staff:
             context['date_only'] = request.GET.get('correct') == 'date'
             context['edit_snapshot'] = signing.dumps(
-                [edition.title, edition.album_artist_credit, edition.date],
+                album_revision(edition),
                 salt=f'native.album-edit.{request.user.pk}.{edition.pk}')
         context.update(release_ids=ids[:3], more_release_ids=len(ids)>3,
             metadata_requests=MaintenanceEvent.objects.filter(kind='album_metadata_request',details__edition=str(edition.pk)).order_by('-pk')[:5],
@@ -407,6 +425,7 @@ def source_report(request,pk):
 @require_POST
 def request_publication(request,pk):
     from .confirmations import problem as confirmation_problem
+    from .restore_dispatch import staff_allowed
     if not request.user.is_staff:
         return HttpResponseForbidden()
     config=effective()
@@ -417,11 +436,11 @@ def request_publication(request,pk):
         return HttpResponse('Confirm the action to approve changed share album directories',status=400)
     with transaction.atomic():
         control=Control.objects.select_for_update().get(pk=1)
+        if not staff_allowed(request.user.pk, config, reconciled=True):
+            return confirmation_problem(request, 'Access, settings or restore status changed. Reload this album.')
         edition=get_object_or_404(Edition.objects.select_for_update(),pk=pk)
         if edition.local_state == 'draft':
             return confirmation_problem(request, 'Confirm the local tracklist before publication')
-        if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
-            return confirmation_problem(request, 'Restore queued or running')
         if not control.adoption_scanned or control.adoption_error:
             return confirmation_problem(request, 'Initial adoption must finish first')
         from .models import MetadataRequestItem
@@ -436,6 +455,7 @@ def request_publication(request,pk):
         if relocating:
             from . import retention
             root=retention.role_root(config,'share')
+            placements=Track.objects.filter(edition=edition).select_related('edition__album_artist','recording__artist')
             try:
                 for pub in Publication.objects.filter(edition=edition,profile__enabled=True):
                     if not pub.details.get('manifest') or not pub.details.get('directory'):continue
@@ -447,6 +467,7 @@ def request_publication(request,pk):
                         relocation[pub.profile_id]={'old':str(old),'new':str(new),'manifest':publication.manifest_hash(pub.details['manifest'])}
                         from . import naming
                         rule=naming.policy(config,'share')
+                        publication.publication_names(new.relative_to(root),pub.profile_id,rule,placements,config)
                         if rule['preset']=='custom':relocation[pub.profile_id]['naming']=rule
             except (ValueError,OSError) as exc:
                 from .logfiles import diagnostic
@@ -460,7 +481,8 @@ def request_publication(request,pk):
             if reviewed!=relocation:
                 return confirmation_problem(request, 'Naming, profile selection or publication manifest changed. Review the paths again.')
         job=Job.objects.create(kind='publish',edition=edition,step='publication_queued',result={'relocation':relocation})
-        edition.publication_dirty=False;edition.save(update_fields=['publication_dirty'])
+        if not relocating:
+            edition.publication_dirty=False;edition.save(update_fields=['publication_dirty'])
         Event.objects.create(job=job,kind='manual_publication',message='Publication relocation requested' if relocation else 'Publication requested',data={'actor':request.user.pk,'relocation':relocation})
     return redirect('job',pk=job.pk)
 
@@ -542,6 +564,9 @@ def change_profile(request, name):
     label = profile_label(name)
     with transaction.atomic():
         Control.objects.select_for_update().get(pk=1)
+        from .restore_dispatch import staff_allowed
+        if not staff_allowed(request.user.pk):
+            return HttpResponseForbidden('Access or restore status changed. Reload publication profiles.')
         profile = get_object_or_404(profile_records().select_for_update(), pk=name)
         level, title = 'success', 'Publication profile updated'
         if profile.enabled == enabled:
@@ -553,13 +578,14 @@ def change_profile(request, name):
         else:
             profile.enabled = enabled
             profile.save(update_fields=['enabled'])
+            event = Event.objects.create(kind='profile_setting', message='Publication profile changed',
+                                         data={'profile': name, 'enabled': enabled, 'actor': request.user.pk})
             if enabled:
-                Edition.objects.filter(publication_dirty=False).update(publication_dirty=True)
-                notice = f'{label} enabled. Editions marked for re-evaluation.'
+                MaintenanceEvent.objects.create(kind='profile_catchup', state='marking',
+                    details={'profile': name, 'revision': event.pk, 'cursor': ''})
+                notice = f'{label} enabled. Editions will be marked for re-evaluation in batches.'
             else:
                 notice = f'{label} disabled. Existing files and history were kept.'
-            Event.objects.create(kind='profile_setting', message='Publication profile changed',
-                                 data={'profile': name, 'enabled': enabled, 'actor': request.user.pk})
     request.session['profile_notice'] = {'title': title, 'level': level, 'body': notice, 'name': name}
     return redirect('profiles')
 
@@ -567,11 +593,13 @@ def change_profile(request, name):
 @login_required
 @require_POST
 def reconcile(request):
+    from .restore_dispatch import staff_allowed
     if not request.user.is_staff:
         return HttpResponseForbidden()
     with transaction.atomic():
         control=Control.objects.select_for_update().get(pk=1)
-        if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():return HttpResponse('Restore queued or running',status=409)
+        if not staff_allowed(request.user.pk):
+            return HttpResponseForbidden('Access or restore status changed. Reload the library.')
         if MaintenanceEvent.objects.filter(kind='source_check',state__in=['queued','running']).exists():
             return HttpResponse('Wait for the individual file check to finish',status=409)
         if not control.paused or Job.objects.filter(state='running').exists():
@@ -581,15 +609,22 @@ def reconcile(request):
         Event.objects.create(kind='reconcile_requested',message='Permanent library scan requested',data={'actor':request.user.pk})
     return redirect('permanent' if request.POST.get('return_to') == 'permanent' else 'dashboard')
 
+def album_revision(edition):
+    from .identification_evidence import digest
+    return digest([edition.title, edition.album_artist_credit, edition.date, str(edition.album_id),
+                   str(edition.album_artist_id), edition.local_state, edition.manual_fields])
+
+
 @login_required
 @require_POST
 def edit_album(request,pk):
     """Database-only manual corrections; do not rename adopted directories."""
     if not request.user.is_staff:
         return HttpResponseForbidden()
-    from .models import Artist
-    from . import retention,identity,matching
-    from .metadata_fields import normalized_value
+    from .catalog_views import artist_plan, apply_artist
+    from .identification_evidence import digest
+    from . import retention,identity
+    from .metadata_fields import normalized_value, safe_display
     edition=get_object_or_404(Edition,pk=pk)
     date_only=request.POST.get('date_only')=='1'
     try:
@@ -603,6 +638,32 @@ def edit_album(request,pk):
         if date:normalized_value('date',date)
     except ValueError:
         return HttpResponse('Enter YYYY, YYYY-MM or YYYY-MM-DD, or leave blank for unknown.',status=400)
+    if snapshot != album_revision(edition):
+        return HttpResponse('Album details changed. Reload the album and review before saving.',status=409)
+    previous={'title':edition.title,'album_artist':edition.album_artist_credit,'date':edition.date}
+    current={**previous,'date':date}
+    choice=request.POST.get('credit_identity','').strip() if not date_only else ''
+    if not date_only:
+        current.update(title=request.POST.get('title','').strip(),album_artist=request.POST.get('album_artist','').strip())
+        if not current['title'] or not current['album_artist'] or len(current['album_artist'])>512:
+            return HttpResponse('Album title and album artist are required',status=400)
+    if not date and edition.date and not safe_display(edition.date):
+        return HttpResponse('The old date cannot be displayed safely. Supply a replacement date.',status=400)
+    changed={key for key in current if current[key].strip()!=previous[key].strip()}
+    if choice and choice!=str(edition.album_artist_id):
+        changed.add('album_artist')
+    if any(not safe_display(current[key]) for key in changed if key in ('title','album_artist')):
+        return HttpResponse('Enter an album title and artist credit without private data or file paths.',status=400)
+    if not changed:return redirect('album',pk=pk)
+    salt=f'native.album-artist.{request.user.pk}.{pk}'
+    if 'album_artist' in changed and 'artist_approval' not in request.POST:
+        try:plan=artist_plan(current['album_artist'],choice)
+        except ValueError as exc:return HttpResponse(str(exc),status=409)
+        if not safe_display(current['title']):
+            return HttpResponse('Replace the unavailable album title before reviewing the artist.',status=400)
+        ticket=signing.dumps(digest([snapshot,current,choice,plan]),salt=salt)
+        return render(request,'native/album.html',dict(album_change=True,edition=edition,proposal=current,
+            choice=choice,plan=plan,snapshot=request.POST['snapshot'],artist_approval=ticket,section='albums'))
     with retention.resource_lock('native-edition:'+str(edition.pk)),transaction.atomic():
         Control.objects.select_for_update().get(pk=1)
         from .metadata_requests import active
@@ -613,22 +674,23 @@ def edit_album(request,pk):
             return HttpResponse('Finish pending operations before editing the album',status=409)
         if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
             return HttpResponse('Restore queued or running',status=409)
-        if snapshot != [row.title,row.album_artist_credit,row.date]:
+        if snapshot != album_revision(row):
             return HttpResponse('Album details changed. Reload the album and review before saving.',status=409)
-        previous={'title':row.title,'album_artist':row.album_artist_credit,'date':row.date}
-        current={**previous,'date':date}
-        if not date_only:
-            current.update(title=request.POST.get('title','').strip(),album_artist=request.POST.get('album_artist','').strip())
-            if not current['title'] or not current['album_artist'] or len(current['album_artist'])>512:
-                return HttpResponse('Album title and album artist are required',status=400)
-        changed={key for key in current if current[key]!=previous[key]}
-        if not changed:return redirect('album',pk=pk)
+        from .reviews import staff_current
+        if not staff_current(request.user):return HttpResponseForbidden()
         updates=['manual_fields','provenance','publication_dirty']
         if 'album_artist' in changed:
             credit=current['album_artist']
-            artists=list(Artist.objects.filter(name=credit,merged_into__isnull=True).order_by('pk')[:2])
-            row.album_artist=artists[0] if len(artists)==1 else Artist.objects.create(
-                name=credit,normalized_name=matching.normalize(credit)[:512],provenance={'source':'manual'})
+            try:
+                plan=artist_plan(credit,choice)
+                ticket=signing.loads(request.POST.get('artist_approval',''),salt=salt,max_age=1800)
+                if ticket!=digest([snapshot,current,choice,plan]):raise signing.BadSignature
+                previous['artist_id']=str(row.album_artist_id or '')
+                row.album_artist=apply_artist(plan)
+                current['artist_id']=str(row.album_artist_id)
+            except signing.BadSignature:
+                return HttpResponse('The proposed artist changed or the preview expired. Review the album again.',status=409)
+            except ValueError as exc:return HttpResponse(str(exc),status=409)
             row.album_artist_credit=credit
             updates.extend(['album_artist','album_artist_credit'])
         for key in ('title','date'):
@@ -660,10 +722,7 @@ def update_album_metadata(request,pk):
 def enrich_track(request,pk):
     if not request.user.is_staff:return HttpResponseForbidden()
     get_object_or_404(Track,pk=pk)
-    from .metadata_requests import create
-    try:record=create('track',pk,'enrich',False,False,request.user.pk,effective())
-    except ValueError as exc:return HttpResponse(str(exc),status=409)
-    return redirect('metadata-request',pk=record.pk)
+    return redirect('metadata-request-scope',scope='track',pk=pk)
 
 
 @login_required
@@ -671,7 +730,4 @@ def enrich_track(request,pk):
 def enrich_album(request,pk):
     if not request.user.is_staff:return HttpResponseForbidden()
     get_object_or_404(Edition,pk=pk)
-    from .metadata_requests import create
-    try:record=create('edition',pk,'enrich',False,False,request.user.pk,effective())
-    except ValueError as exc:return HttpResponse(str(exc),status=409)
-    return redirect('metadata-request',pk=record.pk)
+    return redirect('metadata-request-scope',scope='edition',pk=pk)

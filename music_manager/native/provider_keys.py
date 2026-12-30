@@ -7,8 +7,9 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from django.conf import settings
-from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.core import signing
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import connection, transaction
 from django.utils.timezone import now
 from django.views.decorators.debug import sensitive_variables
 
@@ -46,12 +47,47 @@ def read(provider):
     return _unseal(provider, Setting.objects.filter(pk=name(provider)).only('value').first())
 
 
+def _keys(provider):
+    return (provider, 'acoustid_user') if provider == 'acoustid' else (provider,)
+
+
+def _marker(provider):
+    # Keep the last change visible even if a saved key was added and
+    # cleared between two requests and the form originally showed no key.
+    return 'credential-revision.v1.' + provider
+
+
+def _snapshot(provider):
+    return Setting.objects.in_bulk([*(name(k) for k in _keys(provider)), _marker(provider)])
+
+
+def _revision(provider, saved):
+    names = [*(name(k) for k in _keys(provider)), _marker(provider)]
+    return {key: saved[key].updated_at.isoformat() if key in saved else None for key in names}
+
+
+def _salt(request):
+    return f'provider-credential.v1.{request.user.pk}.{request.session.session_key}'
+
+
+def acoustic_revision():
+    return _revision('acoustid', _snapshot('acoustid'))
+
+
+def lock_acoustic_revision(*, write=False):
+    """Fence even the first saved key without locking unrelated settings or workers."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('native-acoustid-settings',0))"
+                       if write else
+                       "SELECT pg_advisory_xact_lock_shared(hashtextextended('native-acoustid-settings',0))")
+
+
 @sensitive_variables()
-def acoustic_pair():
+def acoustic_pair(*, with_revision=False):
     # Read both halves of a credential update from the same database snapshot.
-    kinds = ('acoustid', 'acoustid_user')
-    saved = Setting.objects.in_bulk([name(kind) for kind in kinds])
-    return tuple(_unseal(kind, saved.get(name(kind)))[0] for kind in kinds)
+    saved = _snapshot('acoustid')
+    pair = tuple(_unseal(kind, saved.get(name(kind)))[0] for kind in _keys('acoustid'))
+    return (*pair, _revision('acoustid', saved)) if with_revision else pair
 
 
 @sensitive_variables()
@@ -67,21 +103,26 @@ def _unseal(provider, row):
 
 
 @sensitive_variables()
-def update(provider, action, value, user_key=''):
+def update(provider, action, value, user_key='', *, request):
     from .credential_check import check
+    from .first_setup import active_actor
     if provider not in LABELS or action not in ('clear', 'save', 'clear_user'):
         raise ValidationError('Choose Save or Clear.')
     acoustic = provider == 'acoustid'
     if not acoustic and (user_key or action == 'clear_user'):
         raise ValidationError('Choose the correct provider.')
-    keys = [name(provider)]
-    if acoustic:
-        keys.append(name('acoustid_user'))
+    try:
+        ticket = signing.loads(request.POST.get('credential_revision', ''), salt=_salt(request), max_age=900)
+    except signing.BadSignature:
+        raise ValidationError('The credential form expired or is invalid. Refresh and try again.') from None
 
-    def versions():
-        return dict(Setting.objects.filter(pk__in=keys).values_list('name', 'updated_at'))
+    def reviewed_snapshot():
+        saved = _snapshot(provider)
+        if ticket != {'provider': provider, 'revision': _revision(provider, saved)}:
+            raise ValidationError('Another administrator changed this credential. Refresh and try again.')
+        return saved
 
-    previous = versions()
+    previous = reviewed_snapshot()
     replacements = {}
     if action == 'save':
         if not value and not user_key:
@@ -93,24 +134,35 @@ def update(provider, action, value, user_key=''):
                 raise ValidationError('Enter a valid key without spaces.')
             replacements[name(kind)] = cipher(kind).encrypt(secret.encode('ascii')).decode('ascii')
         if acoustic:
-            value = value or read(provider)[0]
+            value = value or _unseal(provider, previous.get(name(provider)))[0]
             if not value:
                 raise ValidationError('Enter the AcoustID application key too.')
             if not user_key:
-                user_key, state = read('acoustid_user')
+                user_key, state = _unseal('acoustid_user', previous.get(name('acoustid_user')))
                 if state.startswith('Unreadable'):
                     raise ValidationError('Replace or clear the unreadable user key.')
         check(provider, value, user_key)
     with transaction.atomic():
+        if acoustic:
+            lock_acoustic_revision(write=True)
         Control.objects.select_for_update().get(pk=1)
+        # A provider check can outlast the administrator's access.
+        if not active_actor(request):
+            raise PermissionDenied('Active staff access is required.')
         if MaintenanceEvent.objects.filter(kind='restore', state__in=['queued','running']).exists():
             raise ValidationError('Wait for restore to finish.')
-        if previous != versions():
-            raise ValidationError('Another administrator changed this credential. Refresh and try again.')
+        if acoustic:
+            # Serialize the new revision with live recovery decisions.
+            ProviderLimit.objects.select_for_update().filter(pk=provider).first()
+        reviewed_snapshot()
         if action != 'save':
-            Setting.objects.filter(pk=name('acoustid_user' if action == 'clear_user' else provider)).delete()
+            target = name('acoustid_user' if action == 'clear_user' else provider)
+            if target not in previous:
+                raise ValidationError('There is no saved credential to clear.')
+            Setting.objects.filter(pk=target).delete()
         for key, encrypted in replacements.items():
             Setting.objects.update_or_create(pk=key, defaults={'value': encrypted})
+        Setting.objects.update_or_create(pk=_marker(provider), defaults={'value': True})
 
 
 def status(provider):
@@ -118,13 +170,16 @@ def status(provider):
     return bool(value), state
 
 
-def rows():
+def rows(request):
     limits = ProviderLimit.objects.in_bulk()
     for provider, (label, help_text) in LABELS.items():
-        state = status(provider)[1]
+        saved = _snapshot(provider)
+        state = _unseal(provider, saved.get(name(provider)))[1]
+        revision = signing.dumps({'provider': provider, 'revision': _revision(provider, saved)}, salt=_salt(request))
         limit = limits.get(provider)
         health = limit.health if limit else {}
-        yield {'user_state': status('acoustid_user')[1] if provider == 'acoustid' else '',
+        yield {'user_state': _unseal('acoustid_user', saved.get(name('acoustid_user')))[1] if provider == 'acoustid' else '',
+               'revision': revision,
                'id': provider, 'url': LINKS[provider][0], 'link': LINKS[provider][1], 'label': label, 'help': help_text, 'state': state,
                'saved': state == 'Saved' or state.startswith('Unreadable'),
                'status': health.get('status', 'No response yet'), 'requests': health.get('requests', 0),

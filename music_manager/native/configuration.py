@@ -1,5 +1,8 @@
 """Validated environment and saved overrides; never store startup secrets."""
 import os
+import re
+from datetime import date
+from threading import TIMEOUT_MAX
 from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -68,6 +71,77 @@ ROLES = {'raw': 'RAW_FILES_DIRECTORY_PATH', 'pre-share': 'PRE_SHARE_DIRECTORY_PA
 PATH_SETTINGS=set(ROLES.values())|{'BACKUP_DIRECTORY_PATH'}
 EDITABLE = set(DEFAULTS) - {'PROCESSING_AUTO_START'} - set(naming.KEYS.values())
 
+PROVIDER_LIMITS = ('PROVIDER_REQUEST_TIMEOUT_SECONDS', 'PROVIDER_CACHE_TTL_SECONDS')
+MB_BASES = ('MUSICBRAINZ_SERVER_URL', 'MUSICBRAINZ_SERVER_BACKUP_URL', 'MUSICBRAINZ_SELF_HOSTED_URL')
+SECONDS_LIMITS = (*PROVIDER_LIMITS, 'STATISTICS_REFRESH_SECONDS')
+
+
+def provider_lifetime(today):
+    # Reserve calendar space for the current partial day and display in
+    # the configured local time zone.
+    return ((date.max-today).days-2)*86400
+
+
+# Preserve room for both subtraction from now and addition to the most
+# recent attempt, including time zone conversion near a calendar boundary.
+def interval_maxima():
+    today = date.today()
+    return {
+        'BACKUP_INTERVAL_HOURS': (min((today-date.min).days, (date.max-today).days)-1)*24,
+        'LOG_RETENTION_DAYS': (today-date.min).days-1,
+        'DISCOVERY_INTERVAL_SECONDS': min(int(TIMEOUT_MAX), 2147483647),
+        # Socket polling uses signed milliseconds.
+        'PROVIDER_REQUEST_TIMEOUT_SECONDS': min(int(TIMEOUT_MAX), 2147483647 // 1000),
+        'PROVIDER_CACHE_TTL_SECONDS': provider_lifetime(today),
+        'STATISTICS_REFRESH_SECONDS': provider_lifetime(today),
+    }
+
+
+LIMIT_WARNINGS = {
+    'NUMBER_OF_WORKERS': 'invalid_worker_limit',
+    'BACKUP_INTERVAL_HOURS': 'invalid_backup_interval',
+    'LOG_RETENTION_DAYS': 'invalid_log_retention',
+    'DISCOVERY_INTERVAL_SECONDS': 'invalid_discovery_interval',
+    'PROVIDER_REQUEST_TIMEOUT_SECONDS': 'invalid_provider_timeout',
+    'PROVIDER_CACHE_TTL_SECONDS': 'invalid_provider_lifetime',
+    'STATISTICS_REFRESH_SECONDS': 'invalid_statistics_interval',
+    'MUSICBRAINZ_SERVER_URL': 'invalid_primary_url',
+    'MUSICBRAINZ_SERVER_BACKUP_URL': 'invalid_backup_url',
+    'MUSICBRAINZ_SELF_HOSTED_URL': 'invalid_mirror_url',
+    'MUSICBRAINZ_USER_AGENT': 'invalid_user_agent',
+}
+
+
+def musicbrainz_base(value):
+    """Accept only bases that urllib can join and send as an ASCII request."""
+    try:
+        if (not value.isascii() or any(c.isspace() or not c.isprintable() for c in value)
+                or any(c in value for c in '\\?#@')):
+            raise ValueError()
+        url = urlsplit(value)
+        # Accessing port also rejects non-decimal and out-of-range values.
+        host = url.hostname
+        if (url.scheme not in ('http', 'https') or not host or url.port == 0
+                or url.netloc.endswith(':') or '%' in host):
+            raise ValueError()
+        if ':' in host:
+            from ipaddress import IPv6Address
+            IPv6Address(host)
+            if not re.fullmatch(r'\[[0-9a-fA-F:.]+\](?::[0-9]+)?', url.netloc):
+                raise ValueError()
+        elif (len(host.rstrip('.')) > 253 or '[' in url.netloc
+              or not all(re.fullmatch(r'[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?', part)
+                         for part in host.removesuffix('.').split('.'))):
+            raise ValueError()
+        if not re.fullmatch(r"(?:[A-Za-z0-9/._~!$&'()*+,;=:-]|%[A-Fa-f0-9]{2})*", url.path):
+            raise ValueError()
+    except ValueError:
+        raise ValidationError('Enter an HTTP or HTTPS base URL with a valid host, optional port '
+                              'from 1 to 65535 and an encoded path. Omit spaces, credentials, '
+                              'query strings and fragments.') from None
+    return value.rstrip('/')
+
+
 def validate(name, value):
     default = DEFAULTS[name]
     try:
@@ -93,29 +167,39 @@ def validate(name, value):
             if not str(value).isdecimal() or not 1 <= int(value) <= 20:
                 raise ValidationError('Enter a whole number from 1 to 20.')
             return int(value)
+        if name == 'NUMBER_OF_WORKERS' and not 0 <= int(value) <= 2147483647:
+            raise ValidationError('Choose a nonnegative worker count within the supported integer range.')
         if isinstance(default, int):
+            if (name in SECONDS_LIMITS or name=='LOG_RETENTION_DAYS') and (
+                    type(value) not in (str, int) or not str(value).strip().isdecimal()):
+                raise ValidationError(f'Enter a whole number from 1 to {interval_maxima()[name]}.')
             result = int(value)
             minimum = 0 if name in ('DISCOVERY_STABLE_SECONDS', 'PROCESSING_MAX_RETRIES', 'NUMBER_OF_WORKERS','MAX_CONCURRENT_CONVERSIONS','MAX_SCRATCH_MIB','BACKUP_INTERVAL_HOURS','PERMANENT_RESCAN_INTERVAL_SECONDS','STATISTICS_BUSY_DELAY_SECONDS','MIN_FREE_SPACE_MIB') else 1
+            if name in LIMIT_WARNINGS and name != 'NUMBER_OF_WORKERS':
+                maximum = interval_maxima()[name]
+                if not minimum <= result <= maximum:
+                    raise ValidationError(f'Enter a whole number from {minimum} to {maximum}.')
             if result < minimum:
                 raise ValueError()
             return result
+        if name in MB_BASES or name == 'MUSICBRAINZ_USER_AGENT':
+            if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                raise ValidationError('Use a single line with no control characters.')
         value = str(value).strip()
         if name in set(ROLES.values()) | {'BACKUP_DIRECTORY_PATH'}:
             path = Path(value)
             if not path.is_absolute() or '..' in path.parts or path == Path('/'):
                 raise ValueError()
             return str(path)
-        if name in ('MUSICBRAINZ_SERVER_URL', 'MUSICBRAINZ_SERVER_BACKUP_URL', 'MUSICBRAINZ_SELF_HOSTED_URL'):
+        if name in MB_BASES:
             if not value and name != 'MUSICBRAINZ_SERVER_URL':
                 return ''
-            url = urlsplit(value)
-            if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
-                raise ValueError()
+            value = musicbrainz_base(value)
             if name == 'MUSICBRAINZ_SELF_HOSTED_URL':
                 from .musicbrainz_policy import eligible
                 if not eligible(value):
                     raise ValidationError('Use a private network address or local server name that you control.')
-            return value.rstrip('/')
+            return value
         if name == 'TIMEZONE':
             ZoneInfo(value)
         if name == 'LOCAL_AUDIO_ANALYSIS':
@@ -129,15 +213,33 @@ def validate(name, value):
             return ','.join(k for k in JOB_TYPES if k in kinds)
         if name == 'REVIEW_RETENTION' and value not in ('hold', 'raw'):
             raise ValueError()
-        if name == 'MUSICBRAINZ_USER_AGENT' and (not value or '\n' in value or '\r' in value):
-            raise ValueError()
+        if name == 'MUSICBRAINZ_USER_AGENT':
+            if not value or not value.isprintable() or any(ord(c) > 255 for c in value):
+                raise ValidationError('Enter a nonempty User-Agent using printable Latin-1 characters.')
         return value
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, OverflowError):
         raise ValidationError(f'Invalid value for {name}') from None
 
 def effective():
     saved = dict(Setting.objects.filter(name__in=DEFAULTS).values_list('name', 'value'))
-    values = {k: validate(k, saved.get(k, os.environ.get(k, d))) for k, d in DEFAULTS.items()}
+    return resolve(saved, tolerate_invalid_limits=True)
+
+
+def resolve(saved, *, tolerate_invalid_limits=False):
+    values = {}
+    for k, default in DEFAULTS.items():
+        try:
+            values[k] = validate(k, saved.get(k, os.environ.get(k, default)))
+        except ValidationError:
+            if not tolerate_invalid_limits or k not in LIMIT_WARNINGS:
+                raise
+            # Keep the UI reachable for correcting a historical override.
+            if k in MB_BASES:
+                # Never silently replace a private mirror with a public endpoint.
+                values[k] = ''
+            else:
+                values[k] = 0 if k in ('NUMBER_OF_WORKERS', 'BACKUP_INTERVAL_HOURS') else default
+            values[LIMIT_WARNINGS[k]] = True
     roots = [Path(values[k]) for k in ROLES.values()]
     for i, a in enumerate(roots):
         for b in roots[i+1:]:
@@ -182,8 +284,8 @@ HELP={
     'DISCOVERY_EXCLUDE_GLOBS':'Comma-separated case-insensitive file or directory name patterns. Hidden paths are always excluded.',
     'PROCESSING_AUTO_START':'Compatibility setting. Fresh installations wait for explicit first start regardless of this value. Existing installations keep their saved state.',
     'AUTOMATIC_ALBUM_COMPLETION':'Automatically queue eligible complete editions; manual publication remains available.',
-    'PROVIDER_REQUEST_TIMEOUT_SECONDS':'Network request timeout for provider lookups.',
-    'PROVIDER_CACHE_TTL_SECONDS':'Provider response cache lifetime in seconds; processing history is retained.',
+    'PROVIDER_REQUEST_TIMEOUT_SECONDS':'Network request timeout in whole seconds for provider lookups.',
+    'PROVIDER_CACHE_TTL_SECONDS':'Provider response cache lifetime in whole seconds. Processing history is retained.',
     'PROCESSING_MAX_RETRIES':'Automatic retries after the first failed attempt; conflicts need explicit resolution.',
     'LOG_RETENTION_DAYS':'Age limit for rotated application logs, not database history.',
     'LOG_MAX_BYTES':'Maximum active log size before rotation.',

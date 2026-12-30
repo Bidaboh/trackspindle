@@ -11,7 +11,7 @@ from django.urls import reverse
 
 from . import local_editions as catalog, local_identity, manual_desk, retention
 from .configuration import effective
-from .library_browse import library_page, page_size
+from .library_browse import SIZES, library_page, page_size
 from .models import (Album, Artwork, Control, Edition, Event, Location, MaintenanceEvent,
                      Recording, Track)
 
@@ -146,15 +146,25 @@ def directory(request, base, dest, ctx):
             match |= Q(position=number)
         tracks = tracks.filter(match)
     filters = dict(disc=disc or '', show=mode, q=q, size=page_size(request.GET) if 'size' in request.GET else 25)
-    ctx.update(library_page(request, tracks, ('disc', 'position'), filters))
+    # Avoid replacing the old roster scan with a full count and audio
+    # existence check on every Add and continue. A bounded index probe
+    # decides whether to offer whole-list totals on demand.
+    deferred = request.GET.get('summary') != '1' and any(
+        Track.objects.filter(edition=item).order_by('disc','position')[max(SIZES):].exists()
+        for item in (base, dest) if item)
+    ctx.update(library_page(request, tracks, ('disc', 'position'), filters, count=not deferred))
+    ctx.update(filters=filters, reset=request.path, deferred_summary=deferred)
     for track in ctx['page']:
         track.credit = local_identity.track_artist(track)
-    summary = totals(base)
-    ctx['listed'] = summary.pop('total')
-    ctx.update(filters=filters, reset=request.path, **summary)
-    if dest:
-        ctx['conflicts'] = Track.objects.filter(edition=base).filter(overlap(dest)).count()
-        ctx['existing'] = Track.objects.filter(edition=dest).count()
+    if deferred:
+        ctx['empty_source'] = not Track.objects.filter(edition=base).exists()
+    else:
+        summary = totals(base)
+        ctx['listed'] = summary.pop('total')
+        ctx.update(empty_source=not ctx['listed'], **summary)
+        if dest:
+            ctx['conflicts'] = Track.objects.filter(edition=base).filter(overlap(dest)).count()
+            ctx['existing'] = Track.objects.filter(edition=dest).count()
     if ctx['editing']:
         ctx['position_map'] = map_data(request, base)
 
@@ -174,16 +184,19 @@ def state(base, dest):
 def proposal(action, form, base, dest):
     data = form.cleaned_data if form else {}
     detail = dict(data={k: str(v) if isinstance(v, uuid.UUID) else v for k, v in data.items()})
+    if action in ('create','copy'):
+        detail['album_artist']=catalog.artist_plan(data['credit'],data['credit_identity'])
     if action in ('create', 'copy') and data['album']:
         group = catalog.album_group(data['album'])
         detail.update(group=group.title, group_artist=group.artist.name if group.artist else '',
                       artist_id=str(group.artist_id))
     if action in ('add', 'continue'):
-        if data['recording'] and (data['recording_title'] or data['performer']):
+        if data['recording'] and (data['recording_title'] or data['performer'] or data['performer_identity']):
             raise ValueError('Clear new recording fields before reusing a recording.')
         track = catalog.placement(base, data, {}, save=False)
         recording = track.recording
         detail.update(recording_title=recording.title, duration_ms=recording.duration_ms,
+                      performer_plan=catalog.recording_plan(recording,data),
                       performer=(recording.artist.name if recording.artist else '') if data['recording']
                       else data['performer'], artist_id=str(recording.artist_id),
                       length=manual_desk.duration(recording.duration_ms))
@@ -194,6 +207,17 @@ def proposal(action, form, base, dest):
         if action == 'confirm' and not summary['ready']:
             raise ValueError('Fill internal gaps first. Disc and track numbers must start at 1.')
         detail.update(summary=summary)
+        if action == 'confirm':
+            from django.db.models.fields.json import KT
+            from .models import ReviewDecision
+            # Only approvals that still need registration can be invalidated.
+            # Include the count in the signed detail and repeat under the gate.
+            detail['outstanding'] = (ReviewDecision.objects.alias(
+                approved_edition=KT('decision__candidate__edition_uuid'))
+                .filter(approved_edition=str(base.pk), decision__action='approve',
+                        review__state='approved', decision__candidate__local_track_id__isnull=False,
+                        review__job__result__track_id__isnull=True)
+                .values('review_id').distinct().count())
     if dest:
         if Track.objects.filter(edition=base).filter(overlap(dest)).exists():
             raise ValueError('Resolve occupied positions before importing. Nothing has changed.')
@@ -235,18 +259,20 @@ def commit(request, base, dest, action, data, revisions, nonce, detail, form):
                 raise ValueError('The recording changed. Choose a recording again.')
         if proposal(action, form, base, dest) != detail:
             raise ValueError('Catalog details changed. Review the selection again.')
+        scope = f'edition-workspace:{request.path}:{request.user.pk}:{request.session.session_key}'
+        signing.loads(request.POST['ticket'], salt=scope + ':decision', max_age=900)
         if action == 'confirm':
             edition = base
             catalog.confirm(edition, request.user.pk, revisions[0])
             audit.update(action='confirmed', revision=revisions[0])
         elif action in ('add', 'continue'):
             edition = base
-            track = catalog.placement(base, data, audit, save=True)
+            track = catalog.placement(base, data, audit, save=True,performer_plan=detail['performer_plan'])
             audit.update(action='added', track=str(track.pk), recording=str(track.recording_id))
         else:
             if base:
                 audit.update(based_on=str(base.pk), revision=revisions[0])
-            edition = dest or catalog.new_edition(data, audit, uuid.UUID(nonce))
+            edition = dest or catalog.new_edition(data, audit, detail['album_artist'], uuid.UUID(nonce))
             if base:
                 catalog.copy_list(base, edition, audit)
             audit.update(action='extended' if dest else 'created')

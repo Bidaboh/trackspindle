@@ -44,7 +44,12 @@ def safe_value(key,v):
     if key=='website':return fields.safe_text(v,url=True)
     if key in ('date','originaldate','recordingdate'):
         return fields.normalized_value('date',v)
-    if key in ORDINALS or key in ('tracknumber','discnumber','tracktotal','disctotal','originalyear'):
+    if key=='isrc':
+        return fields.isrc(v)
+    if key=='originalyear':
+        if not re.fullmatch(r'[0-9]{1,4}',v):raise ValueError('Invalid original year')
+        return str(fields.original_year(int(v)))
+    if key in ORDINALS or key in ('tracknumber','discnumber','tracktotal','disctotal'):
         if not re.fullmatch(r'[0-9]+',v) or int(v)<1:raise ValueError('Invalid number')
         return str(int(v))
     if key in ('compilation','showmovement'):
@@ -58,7 +63,7 @@ def safe_value(key,v):
 
 
 def safe_values(key,values):
-    if key in (ORDINALS|{'showmovement'}) and len(values)!=1:return []
+    if key in (ORDINALS|{'showmovement','originalyear'}) and len(values)!=1:return []
     if key in structured_tags.KEYS:
         try:
             clean=structured_tags.normalize(key,values)

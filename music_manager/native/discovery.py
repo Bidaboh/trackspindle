@@ -9,11 +9,11 @@ import uuid
 from pathlib import Path
 from django.db import connection, transaction
 from django.db.models.expressions import RawSQL
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 from .configuration import ROLES
-from .models import Location, Job, Edition, PermanentChange, Statistics
-from .queue import retire_stale
+from .models import Event, Location, Job, Edition, PermanentChange, Statistics
+from .queue import blocked_scratch_adoption, retire_stale
 
 AUDIO_SUFFIXES = frozenset('.flac .mp3 .aif .aiff .aifc .wav .wave .m4a .m4b .aac .alac .ogg .oga .opus .ape .wv .wma .mpc .dsf .dff .ac3 .mka .amr .au'.split())
 
@@ -28,8 +28,21 @@ def portable_signature(info):
 def observation_matches(info, recorded, portable=''):
     return signature(info)==recorded or bool(portable and portable_signature(info)==portable)
 
+
+class UnrepresentablePath(ValueError):
+    """An inventory cannot prove completeness until a name is corrected."""
+
+
 def path_key(role, root, relative):
-    return hashlib.sha256(('\0'.join((role, str(root), relative))).encode()).hexdigest()
+    try:
+        key = '\0'.join((role, str(root), relative)).encode('utf-8')
+    except UnicodeEncodeError:
+        # Non-walk callers must never alias two distinct byte names by
+        # dropping invalid bytes or substituting a replacement character.
+        raise UnrepresentablePath(
+            f'Cannot index {role} path {ascii(str(root))} / {ascii(relative)} as UTF-8.'
+        ) from None
+    return hashlib.sha256(key).hexdigest()
 
 def identification_scope(role,root,relative):
     from .path_hints import album_directory
@@ -53,6 +66,58 @@ def exclusion_patterns(value):
 def excluded(name, patterns):
     return name.startswith('.') or any(fnmatch.fnmatchcase(name.casefold(), p.casefold()) for p in patterns)
 
+
+class InventoryNames:
+    """Skip unreadable components, saving valid siblings before reporting failure."""
+    def __init__(self, role, root):
+        self.role = role
+        self.root = root
+        self.count = 0
+        self.first = ''
+
+    def readable(self, folder, name):
+        if name.isascii():
+            return True
+        try:
+            name.encode('utf-8')
+            return True
+        except UnicodeEncodeError:
+            self.count += 1
+            if not self.first:
+                # POSIX surrogateescape round-trips the exact bytes. Only
+                # ASCII diagnostics may cross into PostgreSQL or the logs.
+                parent = Path(folder).relative_to(self.root).as_posix()
+                raw = os.fsencode(name)
+                self.first = f'{raw!r} in {ascii(parent)} (name bytes in hex {raw.hex()})'
+            return False
+
+    def directories(self, folder, dirs, patterns, protected=()):
+        for name in dirs:
+            path = Path(folder) / name
+            if excluded(name, patterns) or path.is_symlink():
+                continue
+            if protected and str(path.relative_to(self.root)) in protected:
+                continue
+            if self.readable(folder, name):
+                yield name
+
+    def require_complete(self):
+        if self.count:
+            detail = 'The invalid name' if self.count == 1 else f'The first of {self.count} invalid names'
+            raise UnrepresentablePath(
+                f'{self.role} scan incomplete. Rename the affected files or directories '
+                f'using UTF-8 and rescan. {detail} is {self.first}.'
+            )
+
+
+def excluded_path(relative,patterns):
+    rel=Path(relative)
+    if rel.is_absolute() or '..' in rel.parts or not rel.parts:
+        raise ValueError('Unsafe recorded path')
+    return (rel.suffix.casefold() not in AUDIO_SUFFIXES
+            or any(excluded(part,patterns) for part in rel.parts))
+
+
 def change(row,kind):
     return PermanentChange(location=row,kind=kind,generation=row.generation,signature=row.signature,
         portable_signature=row.portable_signature,previous_asset=row.asset_id,
@@ -62,8 +127,20 @@ def change(row,kind):
 @transaction.atomic
 def mark_absent(rows,reasons):
     """Only scanner observations belong here, never deliberate manager moves."""
+    from .association_guard import fence
+    fence()
     locked=list(rows.filter(pk__in=reasons,present=True).select_for_update().order_by('pk')
                 .only('id','generation','signature','portable_signature','track_id','asset_id','managed'))
+    # Active exclusions prevent a file observation. They cannot establish
+    # that a manager-owned file disappeared or that its ownership changed.
+    skipped=[row for row in locked if row.managed and reasons[row.pk]=='excluded']
+    if skipped:
+        seen=set(PermanentChange.objects.filter(kind='managed_excluded',
+            location_id__in=[row.pk for row in skipped],generation=F('location__generation'),
+            signature=F('location__signature')).values_list('location_id',flat=True))
+        PermanentChange.objects.bulk_create(
+            [change(row,'managed_excluded') for row in skipped if row.pk not in seen],batch_size=500)
+        locked=[row for row in locked if not (row.managed and reasons[row.pk]=='excluded')]
     if not locked:return 0
     PermanentChange.objects.bulk_create([change(row,reasons[row.pk]) for row in locked],batch_size=500)
     Edition.objects.filter(track__pk__in=[row.track_id for row in locked if row.track_id]).update(publication_dirty=True)
@@ -71,8 +148,32 @@ def mark_absent(rows,reasons):
         present=False,managed=False,updated_at=timezone.now())
 
 
+def _promote_adoptions(ids):
+    # Only unresolved observations encountered by a full inventory become
+    # prerequisites. Keep their job IDs, history, retry budget and deadlines.
+    if not ids:
+        return
+    jobs = Job.objects.filter(pk__in=ids, kind='adopt')
+    # Match the job lock order used by bulk retries. Keep historical
+    # attempts blocked and record why the current job now needs a decision.
+    unresolved = Q(blocking_adoption=False, state__in=['queued', 'failed']) | blocked_scratch_adoption()
+    rows = list(jobs.filter(unresolved).select_for_update().order_by('pk').values_list('pk', 'state'))
+    blocked = [pk for pk, state in rows if state == 'blocked']
+    ordinary = [pk for pk, state in rows if state != 'blocked']
+    if blocked:
+        jobs.filter(pk__in=blocked).update(state='failed', blocking_adoption=True, updated_at=timezone.now())
+        Event.objects.bulk_create([Event(job_id=pk, kind='adoption_required',
+            message='Full inventory found the same file after a scratch space block. Retry or explicitly defer adoption.')
+            for pk in blocked])
+    if ordinary:
+        jobs.filter(pk__in=ordinary).update(blocking_adoption=True, updated_at=timezone.now())
+
+
 @transaction.atomic
 def observe(role, root, relative, info, scan_id, stable_seconds, blocking_adoption=True, *, content_changed=False):
+    if role!='raw':
+        from .association_guard import fence
+        fence()
     now = timezone.now()
     sig = signature(info)
     row, created = Location.objects.select_for_update().get_or_create(path_key=path_key(role, root, relative),
@@ -101,12 +202,18 @@ def observe(role, root, relative, info, scan_id, stable_seconds, blocking_adopti
     row.last_scan = scan_id
     row.save()
     if info.st_size and (now - row.stable_since).total_seconds() >= stable_seconds and not (role!='raw' and row.asset_id and row.track_id):
-        Job.objects.get_or_create(location=row, generation=row.generation,
+        job, inserted = Job.objects.get_or_create(location=row, generation=row.generation,
             kind='raw' if role == 'raw' else 'adopt', defaults={'signature': row.signature,'identification_scope':identification_scope(role,root,relative),'blocking_adoption':blocking_adoption,'priority':0})
+        if (not inserted and blocking_adoption and job.kind == 'adopt'
+                and (not job.blocking_adoption or job.state == 'blocked')):
+            _promote_adoptions([job.pk])
 
 @transaction.atomic
 def observe_batch(role,root,entries,scan_id,stable_seconds,blocking_adoption=True, *, visited=None):
     """Batch unchanged observations and fresh paths; retain per-path generation fencing."""
+    if role!='raw':
+        from .association_guard import fence
+        fence()
     now=timezone.now()
     keys={path_key(role,root,relative):(relative,info) for relative,info in entries}
     known=Location.objects.only('id','path_key','relative_path','signature','portable_signature','present',
@@ -143,7 +250,15 @@ def observe_batch(role,root,entries,scan_id,stable_seconds,blocking_adoption=Tru
         Location.objects.bulk_update(portable_updates,['portable_signature'],batch_size=500)
     if eligible:
         kind='raw' if role=='raw' else 'adopt'
-        existing=set(Job.objects.filter(location_id__in=[r.pk for r in eligible],kind=kind,generation=F('location__generation')).values_list('location_id',flat=True))
+        jobs = Job.objects.filter(location_id__in=[r.pk for r in eligible], kind=kind,
+                                  generation=F('location__generation'))
+        if kind == 'adopt' and blocking_adoption:
+            records = list(jobs.values_list('location_id', 'pk', 'blocking_adoption', 'state'))
+            existing = {item[0] for item in records}
+            _promote_adoptions([pk for _, pk, blocking, state in records
+                                if state == 'blocked' or (not blocking and state in ('queued', 'failed'))])
+        else:
+            existing = set(jobs.values_list('location_id', flat=True))
         Job.objects.bulk_create([Job(location=r,generation=r.generation,kind=kind,signature=r.signature,identification_scope=identification_scope(role,root,r.relative_path),blocking_adoption=blocking_adoption,priority=0) for r in eligible if r.pk not in existing],ignore_conflicts=True,batch_size=500)
 
 @contextmanager
@@ -174,8 +289,41 @@ def scan(role, config, stop):
         return full_scan(role, config, stop, scan_id, visited)
 
 
+def recheck_raw_page(rows, root, config, patterns, stop, scan_id, stable, visited):
+    """Inspect one unseen page outside locks. Commit only observations still current."""
+    from .incremental import inspect_path, root_for
+
+    fields = ('pk', 'root', 'relative_path', 'generation', 'signature')
+    snapshot = {}
+    returned = {}
+    for pk, folder, relative, generation, sig in rows.values_list(*fields):
+        if stop.is_set():
+            return
+        snapshot[pk] = (folder, relative, generation, sig)
+        if folder == str(root):
+            info, _ = inspect_path(root, relative, patterns)
+            if info is not None:
+                returned[pk] = (relative, info)
+    # Permission or I/O failures above leave the entire page untouched.
+    # Never inspect historical roots or use one for a new observation.
+    if root_for(config, 'raw') != root:
+        raise ValueError('Raw root changed during discovery.')
+    if stop.is_set():
+        return
+    with transaction.atomic():
+        locked = rows.order_by('pk').select_for_update().values_list(*fields)
+        current = {pk for pk, folder, relative, generation, sig in locked
+                   if snapshot.get(pk) == (folder, relative, generation, sig)}
+        entries = [entry for pk, entry in returned.items() if pk in current]
+        if entries:
+            observe_batch('raw', root, entries, scan_id, stable, visited=visited)
+        missing = current.difference(returned)
+        if missing:
+            rows.filter(pk__in=missing).update(present=False, managed=False, updated_at=timezone.now())
+
+
 def full_scan(role, config, stop, scan_id, visited):
-    from .incremental import inspect_path, is_protected, protected, root_for
+    from .incremental import blocked_directory, inspect_path, is_protected, protected, root_for, walk_error
 
     examined=0
     next_update=0
@@ -191,15 +339,17 @@ def full_scan(role, config, stop, scan_id, visited):
         raise ValueError(f'{role} directory is missing or unsafe: {root}')
     protection = protected(role, root) if role != 'raw' else (set(), set())
     exact, album_prefixes = protection
+    inventory_names = InventoryNames(role, root)
     patterns = exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
     def fail(error):
-        raise error
+        if role=='raw':raise error
+        walk_error(root,error)
     batch=[]
     stable=config['DISCOVERY_STABLE_SECONDS'] if role=='raw' else 0
     for folder, dirs, names in os.walk(root, followlinks=False, onerror=fail):
         if stop.is_set():
             return False
-        dirs[:] = [d for d in dirs if not excluded(d, patterns) and not (Path(folder)/d).is_symlink() and str((Path(folder)/d).relative_to(root)) not in album_prefixes]
+        dirs[:] = inventory_names.directories(folder, dirs, patterns, album_prefixes)
         for name in names:
             if stop.is_set():
                 return False
@@ -212,7 +362,10 @@ def full_scan(role, config, stop, scan_id, visited):
                 info = path.lstat()
             except FileNotFoundError:
                 continue
-            if stat.S_ISREG(info.st_mode):
+            except NotADirectoryError:
+                if role=='raw' or not blocked_directory(root,path.parent):raise
+                continue
+            if stat.S_ISREG(info.st_mode) and inventory_names.readable(folder, name):
                 batch.append((path.relative_to(root).as_posix(),info))
                 if len(batch)>=500:
                     observe_batch(role,root,batch,scan_id,stable,visited=visited)
@@ -223,6 +376,7 @@ def full_scan(role, config, stop, scan_id, visited):
         observe_batch(role,root,batch,scan_id,stable,visited=visited)
         examined+=len(batch)
     if stop.is_set():return False
+    inventory_names.require_complete()
     root_for(config,role)
     report('Checking unavailable paths',True)
     # Mark old roots and absent paths only after a complete scan; retain all historical jobs.
@@ -247,8 +401,7 @@ def full_scan(role, config, stop, scan_id, visited):
         if stop.is_set():return False
         rows=absent.filter(pk__in=ids)
         if role=='raw':
-            root_for(config,role)
-            rows.update(present=False,managed=False)
+            recheck_raw_page(rows, root, config, patterns, stop, scan_id, stable, visited)
             continue
         # A path may have returned after walking its parent. Do not mark
         # anything absent until this page and the root have been rechecked.

@@ -5,7 +5,7 @@
     <a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request-new' %}">+ New request</a></div>
   <div class="metadata-live-label"><span data-live-status role="status">Checking live status…</span> · <a href="{% url 'queue' %}">Queue</a></div>
   <div data-sf-connection></div>
-  <div data-live data-live-fixed data-live-job-details>
+  <div data-live="metadata-history" data-live-fixed>
     {% include 'native/metadata_dispatch.html' %}
     <section class="detail-panel">
       <div class="album-section-head"><h2>Request history</h2><span class="detail-help">Newest first · track outcomes, not child-job totals</span></div>

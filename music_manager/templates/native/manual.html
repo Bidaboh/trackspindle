@@ -2,7 +2,7 @@
 {% block page_title %}Identify Manually · {% endblock %}
 {% block content %}
 <link rel="stylesheet" href="{% static 'manual.css' %}?v=1">
-<script defer src="{% static 'manual.js' %}?v=1"></script>
+<script defer src="{% static 'manual.js' %}?v=rf1"></script>
 <div id="manual-desk" class="detail-page" data-inbox="{{ inbox }}" data-review="{% url 'manual-placement' row.pk %}">
   <div class="mi-between mb-3">
     <h1 class="h3 m-0">Identify manually</h1>
@@ -60,6 +60,7 @@
           <div class="mi-fields">
             {% include 'native/manual_field.html' with field=form.name %}
             {% include 'native/manual_field.html' with field=form.credit %}
+            {% include 'native/manual_field.html' with field=form.credit_identity %}
             {% include 'native/manual_field.html' with field=form.date %}
           </div>
           <p>Each new edition begins as a separate draft. Optionally place it under an existing album group.</p>
@@ -94,6 +95,7 @@
         <div id="mi-recording-fields" class="mi-fields">
           {% include 'native/manual_field.html' with field=form.recording_title %}
           {% include 'native/manual_field.html' with field=form.performer %}
+          {% include 'native/manual_field.html' with field=form.performer_identity %}
         </div>
         <details {% if form.recording.errors %}open{% endif %}><summary>Enter a recording ID</summary>{% include 'native/manual_field.html' with field=form.recording %}</details>
         <p class="mi-muted">Reusing a recording leaves it unchanged. Its performer may differ from the track credit.</p>

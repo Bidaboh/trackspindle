@@ -2,8 +2,13 @@
   <div class="mi-between"><h2>Review this identity</h2><a href="#identity-form">Edit placement</a></div>
   <p>{% if preview.draft %}Add one position to the existing local draft{% else %}Create a new local draft{% endif %} · <strong>{{ preview.text.album }}</strong> · {{ preview.text.albumartist }} · {{ preview.text.date|default:"Undated" }}</p>
   <p>Album group · {{ preview.group|default:"Create new group" }}</p>
+  <p>Album artist · {% if preview.draft %}Current draft artist {{ preview.draft_artist_id|default:"unassigned" }}{% elif preview.album_artist.target %}Reuse <a href="{% url 'artist' preview.album_artist.target %}">{{ preview.album_artist.target }}</a>{% if preview.album_artist.provider %} · MusicBrainz {{ preview.album_artist.provider }}{% endif %}{% else %}Create a separate artist{% endif %}</p>
   <p>Disc {{ preview.text.discnumber }} · Track {{ preview.text.tracknumber }} · <strong>{{ preview.text.title }}</strong> · {{ preview.text.artist|default:"Track credit unknown" }}</p>
   <p>{% if preview.reuse %}Reuse recording unchanged{% else %}Create recording{% endif %} · {{ preview.recording }} · {{ preview.performer|default:"Performer unknown" }} · Duration difference {% if preview.delta != None %}{{ preview.delta }} ms{% else %}unknown{% endif %}</p>
+  <p>Recording artist · {% if preview.performer_plan.same_album_artist %}Same identity as the album artist{% elif preview.performer_plan.target %}Reuse <a href="{% url 'artist' preview.performer_plan.target %}">{{ preview.performer_plan.target }}</a>{% if preview.performer_plan.provider %} · MusicBrainz {{ preview.performer_plan.provider }}{% endif %}{% elif preview.performer and not preview.reuse %}Create a separate artist{% else %}Unknown{% endif %}</p>
+  {% if preview.reuse %}<p>Recorded duration · {% if preview.performer_plan.duration %}{{ preview.performer_plan.duration }} ms{% if not preview.performer_plan.compared_duration %} (unconfirmed, excluded from comparison){% endif %}{% else %}Unknown{% endif %}<br>MusicBrainz recording · {{ preview.recording_mbid|default:"No unique ID" }}<br>Local recording link · {{ preview.performer_plan.link|default:"None" }}</p>{% endif %}
+  <p>Recording ISRC · {{ preview.identifier_values.isrc|join:", "|default:"None selected" }}{% if preview.identifiers.isrc %} · {{ preview.identifiers.isrc }}{% endif %}<br>Track ISRC · No override on this new track</p>
+  {% for field,status in preview.identifiers.items %}{% if field != 'isrc' %}<p>Catalog {{ field }} · {{ status }}{% for key,values in preview.identifier_values.items %}{% if key == field and values %} · {{ values|join:", " }}{% endif %}{% endfor %}</p>{% endif %}{% endfor %}
   <details><summary>Selected catalog IDs</summary>
     <p>Album group · {{ preview.group_id|default:"New" }}<br>Edition · {{ preview.draft|default:"New" }}<br>Recording · {{ preview.reuse|default:"New" }}</p>
   </details>
@@ -21,13 +26,13 @@
     </div>
   {% endif %}
   <h3 class="h6 mt-3">Source tags and proposed placement</h3>
-  {% if preview.conflicts %}<p class="alert alert-warning">Conflicting or unconfirmed fields · {{ preview.conflicts|join:", " }}</p>{% endif %}
+  {% for field,status in mapping_checks %}<p>{{ field }} · {{ status|capfirst }}</p>{% endfor %}
   <div class="table-responsive">
     <table class="table mi-comparison">
       <thead><tr><th>Field</th><th>Source tags</th><th>Proposed</th></tr></thead>
-      <tbody>{% for label,source,proposed,conflict in differences %}
-        <tr {% if conflict %}class="table-warning"{% endif %}>
-          <th scope="row">{{ label }}{% if conflict %}<small>Check</small>{% endif %}</th>
+      <tbody>{% for label,source,proposed,status in differences %}
+        <tr {% if status == 'different' %}class="table-warning"{% endif %}>
+          <th scope="row">{{ label }}{% if status %}<small>{{ status|capfirst }}</small>{% endif %}</th>
           <td>{{ source|default:"Unavailable" }}</td><td>{{ proposed|default:"Unknown" }}</td>
         </tr>
       {% endfor %}</tbody>

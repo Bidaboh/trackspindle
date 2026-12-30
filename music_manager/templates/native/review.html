@@ -3,7 +3,7 @@
 {% block page_title %}Review Audio · {% endblock %}
 {% block content %}
 {% url 'review-decision' review.pk as decision_url %}
-<script defer src="{% static 'audio-inspection.js' %}"></script>
+<script defer src="{% static 'audio-inspection.js' %}?v=rf1"></script>
 <script defer src="{% static 'review-desk.js' %}?v=id54"></script>
 {% if request.user.is_staff and review.state == 'pending' and review.job.step == 'identity_review' %}
 <form method="post" action="{% url 'reconsider' %}" class="dashboard-actions flex-wrap">{% csrf_token %}
@@ -60,7 +60,10 @@
   <div class="detail-panel rd-heading">
     <div class="section-head flex-wrap">
       <div>
-        <span class="detail-help">Review audio · {% if review.job.kind == 'adopt' %}Existing library{% elif quality_case %}Quality review{% else %}Identification{% endif %}</span>
+        <span class="detail-help">Review audio · {{ review_category }}{% if review_attempt %} · Attempt {{ review_attempt }}{% endif %}</span>
+        {% if not review_attempt %}
+          <p class="detail-help">{% if review.state == 'pending' and analysis %}Earlier case. Showing the active job’s analysis. The original attempt and local comparisons are unavailable.{% else %}The original attempt could not be linked to this review. The recorded decisions and suggestions remain available. Missing comparisons are unknown.{% endif %}</p>
+        {% endif %}
         <h1 class="h4 mb-0">{{ filename }}</h1>
       </div>
       {% include 'native/status_badge.html' with state=review.state only %}
@@ -124,13 +127,14 @@
     {% if quality_case or not analysis.album_context.focus or analysis.album_context.engine >= 55 %}<p class="mt-2 mb-0">{{ review.reason|default:"Check the available evidence before deciding." }}</p>{% endif %}
     {% if review.job.kind == 'adopt' %}<p>Approval records a placement for this {{ review.job.location.role }} file. The original file stays unchanged.</p>{% endif %}
     {% if review.state == 'source_missing' %}<div class="alert alert-warning er-card"><strong>This review left Pending</strong><p>The source check could not use the recorded audio. Decisions are closed and the review history remains available.</p><a href="{% url 'job' review.job_id %}">Inspect Processing Details</a> · <a href="{{ inbox_url }}">Return to Reviews</a></div>
+    {% elif sweep_error %}<p class="alert alert-warning mt-2">{{ sweep_error }} The check will retry automatically. Playback and decisions remain paused. <a href="{{ inbox_url }}">Check the inbox</a></p>
     {% elif stale %}<p class="alert alert-warning mt-2">The original file was replaced or is missing. Playback and decisions are unavailable. <a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}">Open Audio Catalog</a></p>
-    {% elif sweeping %}<p class="alert alert-info mt-2">Checking pending sources. Playback and decisions are paused until the scan finishes. Unavailable cases move to Source missing with history preserved. <a href="{{ inbox_url }}">Check the inbox</a></p>
-    {% elif restoring %}<p class="alert alert-info mt-2">Decisions are unavailable during database restore.</p>
+    {% elif sweeping %}<p class="alert alert-info mt-2">Checking pending sources. Playback and decisions are paused until the scan finishes. Only confirmed missing or changed sources move to Source missing. <a href="{{ inbox_url }}">Check the inbox</a></p>
+    {% elif restoring %}<p class="alert alert-info mt-2">Decisions are unavailable until database restore and library reconciliation finish.</p>
     {% elif review.state != 'pending' %}<p class="detail-help mt-2">Historical review · Decisions are closed.</p>
     {% elif review.job.state != 'review' %}<p class="detail-help mt-2">The job is no longer awaiting review. Return to Reviews for current cases.</p>
     {% elif not user.is_staff %}<p class="detail-help mt-2">Staff access is required to submit a decision.</p>
-    {% elif not analysis %}<p class="detail-help mt-2">Retry analysis before searching for placements.</p>
+    {% elif review.job.step == 'identity_review' and not analysis %}<p class="detail-help mt-2">Retry analysis before searching for placements.</p>
     {% elif review.job.step == 'identity_review' and not can_manual %}<p class="detail-help mt-2">Manual identification needs a recorded source digest. Retry analysis first.</p>{% endif %}
     {% if can_manual and candidates %}<p class="mt-2"><a class="dashboard-button dashboard-button-small" data-way-related="Identify manually" href="{% url 'manual-placement' review.pk %}?inbox={{ browse.inbox|urlencode }}">Identify manually</a> Use a local position when the correct track is missing.</p>{% endif %}
     {% if source_folder %}

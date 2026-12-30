@@ -7,6 +7,7 @@
   {% with data=detail.data s=detail.summary %}
   {% if action == 'create' or action == 'copy' %}
     <p><strong>New draft</strong> · {{ data.name }} · {{ data.credit }} · {{ data.date|default:"Undated" }}</p>
+    <p>Album artist · {% if detail.album_artist.target %}Reuse <a href="{% url 'artist' detail.album_artist.target %}">{{ detail.album_artist.target }}</a>{% if detail.album_artist.provider %} · MusicBrainz {{ detail.album_artist.provider }}{% endif %}{% else %}Create a separate artist{% endif %}</p>
     {% if data.album %}<p>Existing group · {{ detail.group }} · {{ detail.group_artist|default:"Unknown artist" }}<br><code>{{ data.album }}</code></p>
     {% else %}<p>A new album group will use this title and artist.</p>{% endif %}
     {% if not clone %}<p>The draft starts empty. Add positions before confirming the list.</p>{% endif %}
@@ -18,9 +19,21 @@
   {% elif editing and action != 'confirm' %}
     <p><strong>Disc {{ data.disc }} · Track {{ data.position }}</strong><br>{{ data.title }} · {{ data.artist|default:"No track credit" }}</p>
     <p>{% if data.recording %}Reuse recording unchanged · <code>{{ data.recording }}</code>{% else %}Create recording{% endif %}<br>{{ detail.recording_title }} · {{ detail.performer|default:"Unknown performer" }} · {{ detail.length }}</p>
+    <p>Recording artist · {% if detail.performer_plan.target %}Reuse <a href="{% url 'artist' detail.performer_plan.target %}">{{ detail.performer_plan.target }}</a>{% if detail.performer_plan.provider %} · MusicBrainz {{ detail.performer_plan.provider }}{% endif %}{% elif data.performer %}Create a separate artist{% else %}Unknown{% endif %}</p>
+    {% if detail.performer_plan.link %}<p>Recording link · {{ detail.performer_plan.link }}</p>{% endif %}
     {% if data.recording and data.title != detail.recording_title %}<p class="text-warning-emphasis">Track title differs from the recording title. Both will be preserved.</p>{% endif %}
     {% if data.recording and data.artist and data.artist != detail.performer %}<p class="text-warning-emphasis">The track credit differs from the recording performer. Check both before saving.</p>{% endif %}
     {% if action == 'continue' %}<p>Continue at the next open position on this disc.</p>{% endif %}
+  {% endif %}
+  {% if action == 'confirm' %}
+    <p>Only positions saved in this draft are included. Return to the workspace if another track needs to be added.</p>
+    <p>Outstanding placement approvals · <strong>{{ detail.outstanding }}</strong></p>
+    {% if detail.outstanding %}
+      <div class="alert alert-warning">
+        <p>These approvals refer to the draft. Confirming now changes its status and can send those files back for a new decision. To keep the approvals, wait for the jobs to register the placements before confirming the list.</p>
+        <a class="dashboard-button" href="{{ back }}" data-dismiss-confirm>Defer confirmation</a>
+      </div>
+    {% endif %}
   {% endif %}
   {% if s %}<h2 class="h6">Entire list · {{ s.total }} positions across {{ s.discs|length }} disc{{ s.discs|length|pluralize }}</h2>
     {% for disc in s.discs %}<p>Disc {{ disc.disc }} · {{ disc.n }} listed through position {{ disc.last }}</p>{% endfor %}

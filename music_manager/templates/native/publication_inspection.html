@@ -1,0 +1,48 @@
+{% extends 'base.html' %}
+{% block page_title %}Publication inspection · {% endblock %}
+{% block content %}
+<div class="detail-page">
+  <h1 class="page-heading">Publication inspection</h1>
+  <p class="page-purpose">Read-only snapshot · {{ observed_at|date:'M j, Y H:i:s T' }}. No files or jobs were changed.</p>
+  <nav class="dashboard-actions flex-wrap" aria-label="Publication inspection">
+    <a class="dashboard-button" href="{% url 'system' %}?tab=recovery">Back to recovery</a>
+    <a class="dashboard-button" href="{% url 'job' op.job_id %}">Open job</a>
+    <a class="dashboard-button" href="{% url 'album' op.job.edition_id %}">Open album</a>
+  </nav>
+  <section class="detail-panel text-break">
+    <h2>{{ op.job.edition.title }} · {{ op.details.profile }}</h2>
+    <p>Job {{ op.job_id }} · {{ op.job.state }} · {{ op.job.attempts }} attempt{{ op.job.attempts|pluralize }}</p>
+    <p>Operation {{ op.pk }} · {{ op.state }}</p>
+    <p>Manager installation flag · {% if op.details.manager_installed %}Recorded{% else %}Unconfirmed{% endif %}</p>
+    <p>Last recorded phase · {{ op.details.install_phase|default:"No phase recorded" }}</p>
+    <p>Move records · Previous album {% if op.details.archive_evidence %}recorded{% else %}unconfirmed{% endif %} · New album {% if op.details.install_evidence %}recorded{% else %}unconfirmed{% endif %}</p>
+    <p>A move record can precede the actual rename. Keep the operation open if a copy is missing or changed. Cancellation checks the staging journal and both locations again.</p>
+    <p>Expected manifest · <code>{{ op.expected_sha256 }}</code></p>
+    {% if warnings %}<div class="alert alert-warning"><strong>Review required</strong>
+    <ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul></div>{% endif %}
+    {% if rows %}
+    <div class="table-responsive"><table class="table">
+      <thead><tr><th scope="col">Location</th><th scope="col">Path</th><th scope="col">Observed contents</th></tr></thead>
+      <tbody>{% for label,path,result in rows %}
+      <tr><th scope="row">{{ label }}</th><td class="text-break">{{ path }}</td><td>{{ result }}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% endif %}
+    <p>Each match covers the recorded filenames and file hashes. A match does not establish ownership or authorize a retry. The worker must still check the current sources, settings and permissions.</p>
+    <p>Keep prepared files and archives intact. Stop if a directory is empty, contents differ, both prepared and final copies match the new album, or the expected copy is missing from both locations.</p>
+    {% if op.rollback_revision %}
+    <section class="detail-panel">
+      <h2>Roll back an unregistered album</h2>
+      <p>Pause and drain processing first. This separate action moves the verified album back to staging, restores a verified previous version if archived and cancels the operation. The conflicting catalog entry stays intact. An uncertain installation or occupied path stops recovery.</p>
+      <form data-confirm method="post" action="{% url 'cancel-operation' op.pk %}">{% csrf_token %}
+        <input type="hidden" name="action" value="withdraw">
+        <input type="hidden" name="intent" value="{{ op.intent_revision }}">
+        <input type="hidden" name="manifest" value="{{ op.expected_sha256 }}">
+        <input type="hidden" name="revision" value="{{ op.rollback_revision }}">
+        <button type="submit" class="dashboard-button dashboard-button-danger">{% if op.details.withdraw_evidence %}Resume rollback{% else %}Review album rollback{% endif %}</button>
+      </form>
+    </section>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

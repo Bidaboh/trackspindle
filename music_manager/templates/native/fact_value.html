@@ -1,5 +1,5 @@
 {% if row %}
-<div class="cme-value">{% for v in row.values %}<div>{{ v }}</div>{% endfor %}</div>
+<div class="cme-value{% if not row.valid %} text-warning-emphasis{% endif %}">{% for v in row.values %}<div>{{ v }}</div>{% endfor %}</div>
 <div class="cme-tools small"><strong>{{ row.source }} · #{{ row.fact.pk }}</strong><span>{{ row.fact.created_at }}</span></div>
 <div class="cme-tools small"><span class="cme-chip">{% if row.fact.manual %}Manual{% if row.fact.selected %} · protected{% endif %}{% else %}No manual lock{% endif %}</span>
 <span class="{% if row.fact.rights == 'allowed' %}text-success-emphasis{% else %}text-warning-emphasis{% endif %}">Redistribution · {{ row.fact.rights }}</span></div>

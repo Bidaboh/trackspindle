@@ -11,7 +11,7 @@
       <p>Identify recordings, review uncertain matches and publish music from your own library.</p>
     </div>
     <div class="about-version">
-      <span>Installed source version</span>
+      <span>Source version label</span>
       <strong id="source-version">{{ product_version|default:"Unavailable" }}</strong>
       <div class="small">{{ channel }}</div>
       <div class="about-actions">
@@ -29,7 +29,7 @@
         <dt>Build date</dt><dd>{{ built_at|default:"Not recorded" }}</dd>
         <dt>Latest applied database migration</dt><dd class="text-break">{{ schema_name|default:"Unavailable" }}</dd>
       </dl>
-      {% if installed_release %}<a href="{{ project }}/releases/tag/{{ installed_release.key|urlencode }}" target="_blank" rel="noopener noreferrer">Installed release ↗</a>{% endif %}
+      {% if installed_release %}<a href="{{ project }}/releases/tag/{{ installed_release.key|urlencode }}" target="_blank" rel="noopener noreferrer">Matching source release ↗</a>{% endif %}
       <p>Browse the public project, documentation and published downloads.</p>
       <div class="about-actions">
         <a href="{{ project }}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
@@ -67,7 +67,7 @@
       </form>
       {% endif %}
     </div>
-    <p class="detail-help">These notes are bundled at build time. Several builds can share a source version. Choosing an entry only changes the notes shown.</p>
+    <p class="detail-help">These notes are bundled at build time. Several builds can share a version label. A release match requires the recorded revision and version. The applied migration above comes from this database. Choosing an entry only changes the notes shown.</p>
     {% if unknown_version %}<p role="status" class="alert alert-warning">The requested entry is unavailable. Showing the default entry.</p>{% endif %}
     {% if entry %}
     <div class="about-history-head">
@@ -75,6 +75,7 @@
       <span class="about-stage">{{ entry.stage }}</span>
     </div>
     {% if entry.published %}
+    <p class="text-break">Published source revision · {{ entry.revision }}</p>
     <p>Released <time datetime="{{ entry.published|date:'c' }}">{{ entry.published|date:"F j, Y · H:i T" }}</time>
       · <a href="{{ project }}/releases/tag/{{ entry.key|urlencode }}" target="_blank" rel="noopener noreferrer">Release notes and downloads ↗</a></p>
     {% else %}

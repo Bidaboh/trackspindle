@@ -11,7 +11,7 @@ from mutagen import MutagenError
 from . import metadata, tag_adapter, metadata_fields, metadata_facts, metadata_policy, portable_tags, output_metadata, embedded_art, artwork, measurements, structured_tags
 from .configuration import effective, ROLES
 from .discovery import checked_path, observation_matches, signature
-from .models import AudioAsset, Location, Publication, Review
+from .models import AudioAsset, Job, Location, Publication, Review
 from .playback_views import catalog_preview_offers
 from .pagination import page as keyset_page
 
@@ -48,6 +48,19 @@ LABELS = {
     'lossless_check': 'LOSSLESS_CHECK',
 }
 
+def pending_placements(locations):
+    """One indexed lookup for raw observations awaiting renewed identity."""
+    rows={loc.pk:loc for loc in locations if loc.role=='raw' and not loc.track_id}
+    if not rows:
+        return
+    jobs=Job.objects.filter(kind='raw',location_id__in=rows,state__in=['queued','running','review'],
+        result__has_key='prior_placement').values_list('location_id','generation','signature','result__asset_id')
+    for pk,generation,signature,asset in jobs:
+        loc=rows[pk]
+        if generation==loc.generation and signature==loc.signature and str(loc.asset_id)==asset:
+            loc.placement_pending=True
+
+
 def recorded_context(loc, config):
     """Display catalog evidence separately from a successful current tag read."""
     root = Path(config[ROLES['pre-share' if loc.role == 'hold' else loc.role]])
@@ -83,6 +96,7 @@ def recorded_context(loc, config):
 def detail(request, pk):
     loc=get_object_or_404(Location.objects.filter(role__in=(*ROLES, 'hold')).select_related(
         'asset','track__edition__album_artist','track__recording__artist'),pk=pk)
+    pending_placements([loc])
     config = effective()
     context, desired_policy = recorded_context(loc, config)
     # A share marker describes its recorded publication source, not a scan

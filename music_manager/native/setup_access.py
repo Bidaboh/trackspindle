@@ -99,15 +99,15 @@ def restoring():
 
 
 def claim(request):
-    now = int(time.time())
     supplied = digest(request.POST.get('code', '').strip()[:257])
     with transaction.atomic():
         row = Control.objects.select_for_update().get(pk=1)
         data = row.setup_access
-        if (row.setup_phase != 'owner' or not data.get('code') or data['expires'] <= now
+        if (row.setup_phase != 'owner' or not data.get('code')
                 or restoring() or get_user_model().objects.exists()):
             return False
-        if now < data.get('retry', 0):
+        now = int(time.time())
+        if data['expires'] <= now or now < data.get('retry', 0):
             return False
         if not (secrets.compare_digest(supplied, data['code']) or
                 secrets.compare_digest(supplied, data.get('alternative', ''))):

@@ -1,6 +1,11 @@
 """Separate an exact recording match from its possibly many release placements."""
-from . import local_identity, matching, identification_routes, identifiers
-from .models import ExternalIdentity, Track
+from . import credit_comparison, local_identity, matching, identification_routes, identifiers
+from .catalog_manifest import recording_duration
+from .identification_evidence import digest
+from .models import Artist, ExternalIdentity, Track
+
+
+TRACK_ISRC_CONFLICT = 'The selected track ISRC differs from the file. Compare the track and recording values.'
 
 
 def exact_rows(options):
@@ -9,7 +14,7 @@ def exact_rows(options):
 
 def recording(options):
     rows=exact_rows(options)
-    if not rows or any(o['local_state'] for o in rows):
+    if not rows or any(o['local_state'] or o.get('exact_overflow') for o in rows):
         return None
     keys={(o['recording_uuid'],o['evidence_recording_id']) for o in rows}
     if len(keys)==1:
@@ -26,16 +31,14 @@ def mapped(kind,value):
 
 
 def authorized(rows,data,policy,recording_id, *, resolved=False):
+    if any(o.get('exact_overflow') for o in rows):
+        return False
     hits=identification_routes.recording_hits(policy,data)
     if hits and hits!={recording_id} and not (resolved and recording_id in hits):
         return False
     if any(v.casefold()!=recording_id for v in data['tags'].get('musicbrainz_recordingid',[])):
         return False
-    return any((o['exact_bytes'] and policy['IDENTIFY_EXACT_BYTES']) or
-               (o['method']=='exact_pcm' and policy['IDENTIFY_EXACT_PCM']
-                and o['duration_delta_ms'] is not None
-                and o['duration_delta_ms']<=min(policy['IDENTIFY_DURATION_MS'],2000))
-               for o in rows)
+    return any(local_identity.exact_enabled(o,policy) for o in rows)
 
 
 def local(options,data,policy):
@@ -87,7 +90,15 @@ def totals_agree(track,tags):
 
 
 def reconcile(options,choice,data,policy):
+    from .catalog_search import provider_block
     rows=exact_rows(options)
+    # Absence is part of the decision too. A later exact conflict must not
+    # escape the locked check simply because the original set was empty.
+    choice['catalog_basis']=sorted(o['local_track_id'] for o in rows)
+    conflict=provider_block(choice,data,policy)
+    if conflict:
+        choice['catalog_block']=conflict
+        return False
     if not rows:
         return True
     rid=recording(rows)
@@ -119,36 +130,155 @@ def reconcile(options,choice,data,policy):
         if (not track or track.edition.local_state or
                 local_identity.candidate(track,data,'catalog_consensus')['conflicts']):
             return False
-    choice['catalog_basis']=sorted(o['local_track_id'] for o in rows)
     choice['catalog_agreement']='Same placement' if same else 'Same recording, independently identified edition'
     return True
 
 
-def recheck(choice,asset,location_id,data,policy):
-    """Repeat indexed exact lookup after provider I/O, before registration."""
-    fresh=local_identity.matches(asset,data,location_id)
-    if sorted(o['local_track_id'] for o in fresh)!=choice['catalog_basis']:
-        raise ValueError('Catalog audio placements changed during identification')
+def catalog_proof(options, choice):
+    """Bind exact placements and the selected local proof, excluding UI ranking."""
+    fields = ('local_track_id','recording_uuid','edition_uuid','method','exact_bytes',
+              'catalog_tracks','catalog_releases','evidence_recording_id','local_state',
+              'text','version_recording_title','version_conflict','duration_delta_ms',
+              'conflicts','catalog_revision')
+    rows = {o['local_track_id']:[o[k] for k in fields] for o in exact_rows(options)}
+    selected = None
     if choice.get('local_track_id'):
+        selected = {k:choice.get(k) for k in fields + (
+            'assessment','title_relation','filename_conflicts','folder_year_match',
+            'identifiers','identifier_values','provider_link','compared_facts')}
+    return digest([rows,any(o.get('exact_overflow') for o in options),selected])
+
+
+def recheck(choice,asset,location_id,data,policy):
+    """Recreate the proposal under the catalog lock without altering saved proof."""
+    from . import catalog_search, identification_policy
+    expected=choice.get('catalog_basis') or []
+    if choice.get('method') in ('exact_bytes','exact_pcm'):
+        expected=[choice['local_track_id']]
+    fresh=local_identity.matches(asset,data,location_id,expected=expected)
+    if fresh is None:
+        return False
+    if not choice.get('local_track_id'):
+        current=dict(choice)
+        return (catalog_proof(fresh,current)==choice.get('catalog_proof')
+                and reconcile(fresh,current,data,policy)
+                and current['catalog_basis']==choice.get('catalog_basis')
+                and current.get('catalog_agreement')==choice.get('catalog_agreement'))
+    if choice['method']=='catalog_lookup':
+        _,current=catalog_search.find(data,policy,fresh)
+    elif choice['method']=='catalog_consensus':
         current=local(fresh,data,policy)
-        if current and all(current[k]==choice[k] for k in (
-                'local_track_id','text','catalog_tracks','catalog_releases','evidence_recording_id')):
-            return
-    elif reconcile(fresh,choice,data,policy):
-        return
-    raise ValueError('Catalog mapping changed during identification')
+    elif choice['method'] in ('exact_bytes','exact_pcm'):
+        current=local_identity.choose(fresh,data)
+        if current and not local_identity.exact_enabled(current,policy):
+            return False
+    else:
+        return False
+    if not current or current.get('catalog_basis')!=choice.get('catalog_basis'):
+        return False
+    identification_policy.assess_local([current],data,policy)
+    return catalog_proof(fresh,current)==choice.get('catalog_proof') and not local_block(current,data,policy)
+
+
+def credit_agrees(track,tags,role):
+    """Check the ordered identities of the displayed role, never a split name."""
+    supplied=tags.get('musicbrainz_'+role+'id') or []
+    if not supplied:
+        return True
+    ids=[credit_comparison.artist_id(v) for v in supplied]
+    if '' in ids or len(set(ids))!=len(ids):
+        return False
+    if role=='albumartist':
+        owner=track.edition
+        if 'album_artist' in owner.manual_fields:
+            return False
+        text=owner.album_artist_credit
+        artist=owner.album_artist
+        members=owner.provenance.get('album_credit_members')
+    else:
+        if 'artist' in track.manual_fields or 'artist' in track.recording.manual_fields:
+            return False
+        text=local_identity.track_artist(track)
+        artist=track.recording.artist
+        if artist and (artist.manual_fields or artist.merged_into_id):
+            return False
+        owner=track.recording
+        members=owner.provenance.get('recording_credit_members')
+        if track.provenance.get('track_artist_credit'):
+            track_members=track.provenance.get('track_credit_members')
+            if track_members is not None:
+                # The track credit can intentionally differ from the performer
+                # on the recording. There is no track-level artist FK.
+                if track_members!=members or not artist or artist.name!=text:
+                    artist=None
+                owner=track
+                members=track_members
+            elif len(ids)>1 or not artist or text!=artist.name:
+                return False
+    if artist and (artist.manual_fields or artist.merged_into_id):
+        return False
+    if not artist and owner is not track:
+        return False
+    if artist and artist.provenance.get('credit') is not None:
+        credit=artist.provenance['credit']
+        if (artist.name!=text or not isinstance(credit,list)
+                or any(not isinstance(v,dict) or not isinstance(v.get('artist'),dict)
+                       or not isinstance(v.get('name') or v['artist'].get('name'),str)
+                       or not isinstance(v.get('joinphrase',''),str) for v in credit)):
+            return False
+        preserved=credit_comparison.members(credit)
+        if members is None:
+            members=preserved
+        elif preserved!=members:
+            return False
+    if members is None:
+        # A legacy solo artist can still be checked by its unambiguous
+        # catalog mapping. Never infer a collaboration from that mapping.
+        return bool(artist and len(ids)==1 and mapped('artist',ids[0])==str(artist.pk))
+    if (owner.provenance.get('provider')!='musicbrainz' or not isinstance(members,list)
+            or len(members)!=len(ids) or any(not isinstance(v,dict)
+                or not isinstance(v.get('name'),str) or not isinstance(v.get('join'),str)
+                or not credit_comparison.key(v['name']) for v in members)
+            or [v.get('id') for v in members]!=ids
+            or len({credit_comparison.key(v['name']) for v in members})!=len(ids)
+            or members[-1]['join'].strip() or any(not v['join'].strip() for v in members[:-1])
+            or ''.join(v['name']+v['join'] for v in members).strip()!=text):
+        return False
+    names=tags.get(role) or []
+    if len(ids)>1 and names and (len(names)!=1 or
+            credit_comparison.key(names[0])!=credit_comparison.key(text)):
+        return False
+    if artist:
+        if len(ids)==1:
+            return mapped('artist',ids[0])==str(artist.pk)
+        if not artist.provenance.get('credit'):
+            return False
+    # A validated collaboration need not have individual local artist rows.
+    # If such links exist, reject ambiguous, merged or protected members.
+    pairs=list(ExternalIdentity.objects.filter(provider='musicbrainz',kind='artist',
+        external_id__in=ids,entity_id__isnull=False).values_list('external_id','entity_id')
+        .distinct()[:len(ids)+1])
+    entities={pk for _,pk in pairs}
+    if (len({mid for mid,_ in pairs})!=len(pairs) or len(entities)!=len(pairs)
+            or artist and artist.pk in entities):
+        return False
+    return Artist.objects.filter(pk__in=entities,merged_into__isnull=True,
+                                 manual_fields=[]).count()==len(entities)
 
 
 def local_block(choice,data,policy):
+    if choice.get('track_isrc_conflict'):
+        return TRACK_ISRC_CONFLICT
+    if choice.get('version_conflict') or choice.get('title_relation')=='version difference':
+        return 'Source, track and recording versions require comparison'
     if choice.get('conflicts') or choice.get('local_state')=='draft':
         return 'Unconfirmed edition or conflicting catalog evidence'
-    track=Track.objects.select_related('edition','recording').get(pk=choice['local_track_id'])
+    track=Track.objects.select_related('edition__album_artist','recording__artist').get(pk=choice['local_track_id'])
     group=data['tags'].get('musicbrainz_releasegroupid',[])
     if group and (len(group)!=1 or mapped('album',group[0].lower())!=str(track.edition.album_id)):
         return 'Release group requires comparison'
-    for field,artist in [('musicbrainz_artistid',track.recording.artist_id),
-                         ('musicbrainz_albumartistid',track.edition.album_artist_id)]:
-        if any(mapped('artist',v.lower())!=str(artist) for v in data['tags'].get(field,[])):
+    for role in ('artist','albumartist'):
+        if not credit_agrees(track,data['tags'],role):
             return 'Artist identifiers require comparison'
     if not totals_agree(track,data['tags']):
         return 'Track or disc totals differ'
@@ -162,6 +292,8 @@ def local_block(choice,data,policy):
     hits=identification_routes.recording_hits(policy,data)
     if hits and (not rid or rid not in hits):
         return 'Recording evidence needs comparison'
+    if len(hits)>1 and not local_identity.exact_enabled(choice,policy):
+        return 'Multiple acoustic recordings qualify. Compare the unresolved alternatives.'
     # Only selected catalog facts for this exact recording and edition
     # can stand in for a new comparison. Require paired release evidence
     # from the provider when both a label and a catalog number are supplied.
@@ -277,12 +409,17 @@ def shared_catalog_safe(choice, data, policy, summary):
                     return False
     if rid:
         recording = Recording.objects.select_related('artist').filter(pk=rid).first()
+        known_duration = recording_duration(recording) if recording else 0
+        if proof.get('repeated_guest') and not identification_routes.saved_guest(
+                data['tags'],choice['text'],recording,proof.get('guest_credit')):
+            return False
         if (not recording or recording.manual_fields or recording.provenance.get('local_link')
                 or not recording.artist_id or matching.compare_tag(
                     'artist', recording.artist.name, choice['text']['artist']) is not True
-                or (recording.duration_ms and abs(recording.duration_ms -
+                or (known_duration and abs(known_duration -
                     (data['technical'].get('duration_ms') or 0)) > min(1000, policy['IDENTIFY_DURATION_MS']))
                 or (matching.title_relation(recording.title, choice['text']['title']) != 'same'
+                    and not proof.get('repeated_guest')
                     and not (choice.get('remix_exception') and proof.get('title_equivalence')
                         and recording.title == choice.get('version_recording_title')
                         and matching.remix_relation(choice['text']['artist'],choice['text']['title'],
@@ -307,6 +444,9 @@ def shared_catalog_safe(choice, data, policy, summary):
                     or track.provenance.get('track_artist_credit', choice['text']['artist']) != choice['text']['artist']
                     or track.title != choice['text']['title']):
                 return False
+            if proof.get('repeated_guest') and (not rid or not identification_routes.saved_guest(
+                    data['tags'],choice['text'],recording,proof['guest_credit'],track)):
+                return False
         elif tid:
             return False
     elif tid:
@@ -319,10 +459,14 @@ def prerequisite_reason(choice,data,policy,summary):
         blocked=local_block(choice,data,policy)
         if blocked:
             return blocked
+    elif choice.get('track_isrc_conflict'):
+        return TRACK_ISRC_CONFLICT
     elif (not choice.get('eligible') or not identification_routes.compatible(choice)
           or identifiers.unresolved(data['identifiers'], choice.get('identifiers', {}))
           or data['identifiers']['invalid']):
         return 'Recording, edition or placement evidence needs comparison'
+    elif len(identification_routes.recording_hits(policy,data))>1 and not choice.get('shared_resolution'):
+        return 'Multiple acoustic recordings qualify. Compare the unresolved alternatives.'
     elif 'isrc' in data['identifiers'].get('multiple', []):
         # Check the original claims again at the registration boundary. A
         # catalog match or a saved status string cannot establish set equality.
@@ -331,6 +475,19 @@ def prerequisite_reason(choice,data,policy,summary):
         if (not choice.get('isrc_set_match') or '' in known or len(known) < 2
                 or known != identifiers.claimed(data['identifiers'], 'isrc')):
             return 'The complete ISRC set needs confirmation on one recording'
+    if choice.get('album_member_exception') or choice.get('album_hint_colon'):
+        original = dict(choice, mismatches=choice.get('original_mismatches') or [])
+        hints = (data.get('filename') or {}) if policy.get('IDENTIFY_FILENAME_HINTS', True) else {}
+        if ((data.get('acoustid') or {}).get('status') != 'complete'
+                or identification_routes.recording_hits(policy,data) != {choice['recording_id']}):
+            return 'Album comparison requires a unique current acoustic recording'
+        if choice.get('album_member_exception'):
+            if not identification_routes.verified_album_member(original,data['tags'],summary,policy,hints):
+                return 'Album credit evidence changed'
+        elif ('album' in hints.get('conflicts',[]) or not hints.get('album_hint')
+              or identification_routes.descriptive_route(original,data['tags'],summary,data['identifiers'],policy) != 'album'
+              or not identification_routes.description_hint('album', hints['album_hint'],original,data['tags'])):
+            return 'Album description evidence changed'
     if choice.get('structured_version_exception') and not identification_routes.verified_structured_version(
             choice,data['tags'],summary,policy):
         return 'Structured version evidence is incomplete'

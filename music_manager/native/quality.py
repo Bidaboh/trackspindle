@@ -3,22 +3,25 @@
 
 import argparse
 import json
+import os
 import re
+import selectors
 import subprocess
 from . import worker_runtime
-import sys
-import tempfile
+import numpy as np
+from time import monotonic
 
-from array import array
 from pathlib import Path
 
 from mutagen import File
-from . import formats, scanner
+from . import formats, pcm, scanner
 
 
 LOSSLESS_FORMATS = {
     "aiff", "wav", "flac", "alac", "ape", "wavpack", "wmalossless"
 }
+
+PCM_PRECISION_TIMEOUT = 300
 
 RANK_LABELS = {
     1: "AIFF 24-bit or higher",
@@ -64,8 +67,7 @@ def run_ffprobe(path, executable):
             "stream=codec_name,profile,sample_fmt,"
             "sample_rate,channels,bits_per_sample,"
             "bits_per_raw_sample,bit_rate:"
-            "format=format_name,duration,size,bit_rate:"
-            "format_tags:stream_tags"
+            "format=format_name,duration,size,bit_rate"
         ),
         "-of", "json",
         str(path)
@@ -96,46 +98,6 @@ def number(value):
         return int(float(value))
     except (TypeError, ValueError):
         return 0
-
-
-def collect_tag_text(audio, probe):
-    values = []
-
-    # FFprobe container and stream metadata.
-    for section in ("format", "streams"):
-        items = (
-            [probe.get("format", {})]
-            if section == "format"
-            else probe.get("streams", [])
-        )
-
-        for item in items:
-            for tag in (item.get("tags") or {}).values():
-                values.append(str(tag))
-
-    # Mutagen metadata.
-    if audio and audio.tags:
-        try:
-            for key in audio.tags.keys():
-                for value in audio.tags.get(key, []):
-                    values.append(str(value))
-        except Exception:
-            pass
-
-    # Encoder-specific information.
-    info = audio.info if audio else None
-
-    for attribute in (
-        "encoder_info",
-        "encoder_settings",
-        "bitrate_mode"
-    ):
-        value = getattr(info, attribute, None) if info else None
-
-        if value is not None:
-            values.append(str(value))
-
-    return " ".join(values)
 
 
 def determine_family(codec, format_name, extension):
@@ -173,21 +135,20 @@ def get_bit_depth(stream, audio, codec):
 def get_bitrate(stream, probe, audio):
     bitrate = number(stream.get("bit_rate"))
 
-    if not bitrate and audio:
+    if not bitrate and audio is not None:
         bitrate = number(
             getattr(audio.info, "bitrate", None)
         )
 
-    if not bitrate:
-        bitrate = number(
-            (probe.get("format") or {}).get("bit_rate")
-        )
-
-    return bitrate
+    if bitrate > 0:
+        return bitrate, True
+    # Container bitrate can include artwork, padding and other tag bytes.
+    # Preserve it for display and playback sorting only.
+    return number((probe.get("format") or {}).get("bit_rate")), False
 
 
 @worker_runtime.decorate('FFmpeg: infer PCM precision')
-def infer_pcm_precision(path, ffmpeg):
+def infer_pcm_precision(path, ffmpeg, channels, *, pcm_digest=None):
     """
     Decode audio as signed 32-bit PCM and determine the minimum
     number of significant sample bits actually observed.
@@ -202,8 +163,8 @@ def infer_pcm_precision(path, ffmpeg):
 
     command = [
         ffmpeg,
-        "-hide_banner",
-        "-v", "error",
+        "-hide_banner", "-nostdin",
+        "-v", "error", "-xerror", *pcm.LOCAL_INPUT,
         "-i", str(path),
         "-map", "0:a:0",
         "-vn",
@@ -214,57 +175,67 @@ def infer_pcm_precision(path, ffmpeg):
         "pipe:1"
     ]
 
-    # Keep stderr out of a second pipe: a noisy failed decoder must not
-    # deadlock while stdout is being consumed. Bound diagnostic reads.
-    with tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
-        aggregate = 0
-        nonzero_samples = 0
-        try:
-            while True:
-                chunk = process.stdout.read(1024 * 1024)
-                if not chunk:
-                    break
-                if len(chunk) % 4:
-                    raise RuntimeError("Incomplete signed 32-bit PCM sample")
+    # Bound both reads and process exit, even if the decoder stops writing
+    # or closes its pipes and hangs. Never buffer a whole track or error log.
+    deadline = monotonic() + PCM_PRECISION_TIMEOUT
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    errors = bytearray()
+    aggregate = nonzero_samples = decoded = 0
+    tail = b""
+    try:
+        with process.stdout, process.stderr, selectors.DefaultSelector() as streams:
+            for pipe in (process.stdout, process.stderr):
+                os.set_blocking(pipe.fileno(), False)
+                streams.register(pipe, selectors.EVENT_READ)
+            while streams.get_map():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("PCM precision decode timed out")
+                for key, _ in streams.select(remaining):
+                    try:
+                        chunk = os.read(key.fd, 256 * 1024)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        streams.unregister(key.fileobj)
+                        continue
+                    if key.fileobj is process.stderr:
+                        errors.extend(chunk[:8192-len(errors)])
+                        continue
+                    # A pipe read may end in the middle of an s32le sample.
+                    # Include every original byte once, before carrying partial samples.
+                    if pcm_digest is not None:
+                        pcm_digest.update(chunk)
+                    decoded += len(chunk)
+                    chunk = tail + chunk
+                    end = len(chunk) - len(chunk) % 4
+                    tail = chunk[end:]
+                    samples = np.frombuffer(chunk, dtype='<u4', count=end // 4)
+                    aggregate |= int(np.bitwise_or.reduce(samples, initial=0))
+                    nonzero_samples += int(np.count_nonzero(samples))
+        if process.wait(timeout=max(0, deadline - monotonic())) != 0:
+            raise RuntimeError("PCM precision analysis failed: "
+                               + errors.decode("utf-8", errors="replace"))
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("PCM precision decode timed out") from None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
 
-                samples = array("i")
-                samples.frombytes(chunk)
-                if sys.byteorder != "little":
-                    samples.byteswap()
-                for sample in samples:
-                    value = sample & 0xFFFFFFFF
-                    if value:
-                        aggregate |= value
-                        nonzero_samples += 1
+    if channels <= 0 or not decoded or decoded % (4 * channels):
+        raise RuntimeError("Empty or incomplete signed 32-bit PCM output")
+    if not nonzero_samples:
+        return None, {"status": "NO_NONZERO_SAMPLES", "nonzero_samples": 0}
 
-            return_code = process.wait()
-            if return_code != 0:
-                errors.seek(0)
-                raise RuntimeError("PCM precision analysis failed: "
-                                   + errors.read(8192).decode("utf-8", errors="replace"))
-
-            if not nonzero_samples or not aggregate:
-                return None, {
-                    "status": "NO_NONZERO_SAMPLES",
-                    "nonzero_samples": nonzero_samples
-                }
-
-            trailing_zero_bits = (aggregate & -aggregate).bit_length() - 1
-            observed_depth = 32 - trailing_zero_bits
-            return observed_depth, {
-                "status": "ANALYZED",
-                "nonzero_samples": nonzero_samples,
-                "trailing_zero_bits": trailing_zero_bits,
-                "observed_bit_depth": observed_depth
-            }
-        finally:
-            try:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-            finally:
-                process.stdout.close()
+    trailing_zero_bits = (aggregate & -aggregate).bit_length() - 1
+    observed_depth = 32 - trailing_zero_bits
+    return observed_depth, {
+        "status": "ANALYZED",
+        "nonzero_samples": nonzero_samples,
+        "trailing_zero_bits": trailing_zero_bits,
+        "observed_bit_depth": observed_depth
+    }
 
 
 def nearest_bitrate(kbps, supported, tolerance=5):
@@ -282,13 +253,13 @@ def nearest_bitrate(kbps, supported, tolerance=5):
     ) if matches else None
 
 
-def classify_mp3(bitrate, text, audio):
+def classify_mp3(bitrate, audio):
     """Preserve known presets; use conservative existing rank buckets otherwise.
 
     Never infer a LAME preset from arbitrary song metadata or average bitrate.
     The estimate is a sorting policy, not an encoder-quality measurement.
     """
-    info = audio.info if audio else None
+    info = getattr(audio, "info", None)
     mode = str(getattr(info, "bitrate_mode", "")).upper()
     settings = str(getattr(info, "encoder_settings", "") or "").upper()
     kbps = bitrate / 1000.0
@@ -314,50 +285,34 @@ def classify_mp3(bitrate, text, audio):
     return 29, "estimated_mp3_average_bitrate"
 
 
-def classify_lossy(
-    family,
-    bitrate,
-    text,
-    audio
-):
+def classify_lossy(family, bitrate, audio):
+    # Only use properties parsed from the audio stream. Descriptive metadata
+    # (including free-text encoder tags) is preserved separately by the adapter.
     kbps = bitrate / 1000.0
-    upper = text.upper()
+    info = getattr(audio, "info", None)
 
     if family == "mp3":
-        return classify_mp3(bitrate, text, audio)
+        return classify_mp3(bitrate, audio)
 
     if family == "aac":
-        if re.search(r"\bVBR\b|VARIABLE BITRATE", upper):
-            return 15, "encoder_metadata"
+        mode = str(getattr(info, "bitrate_mode", "")).upper().rsplit(".", 1)[-1]
+        if mode == "VBR":
+            return 15, "aac_stream_vbr"
 
         matched = nearest_bitrate(
             kbps, [320, 256, 192], tolerance=6
         )
 
-        if matched == 320:
-            return 12, "average_bitrate"
-
-        if matched == 256:
-            return 17, "average_bitrate"
-
-        if matched == 192:
-            return 24, "average_bitrate"
-
         for threshold, rank in ((320, 12), (256, 17), (192, 24)):
-            if kbps >= threshold:
+            if matched == threshold or kbps >= threshold:
                 return rank, "estimated_aac_average_bitrate"
         return (29, "estimated_aac_average_bitrate") if kbps > 0 else (None, "unidentified_aac")
 
     if family == "ogg":
-        # Require an explicit encoder quality setting.
-        match = re.search(
-            r"(?:-Q\s*|Q(?:UALITY)?\s*[:=]?\s*)"
-            r"(10|9|8|7|6|5)\b",
-            upper
-        )
-
-        if match:
-            quality = int(match.group(1))
+        settings = str(getattr(info, "encoder_settings", "") or "").upper()
+        presets = re.findall(r"(?:^|\s)(?:-Q\s*|Q(?:UALITY)?\s*[:=]?\s*)(10|[5-9])(?=\s|$)", settings)
+        if len(presets) == 1:
+            quality = int(presets[0])
             ranks = {
                 10: 11,
                 9: 13,
@@ -367,7 +322,7 @@ def classify_lossy(
                 5: 28
             }
 
-            return ranks[quality], "encoder_quality_setting"
+            return ranks[quality], "vorbis_stream_quality"
 
         return (29, "estimated_vorbis_average_bitrate") if kbps > 0 else (None, "vorbis_quality_not_known")
 
@@ -385,7 +340,6 @@ def classify_quality(
     codec,
     bit_depth,
     bitrate,
-    text,
     audio,
     verdict,
     codec_guess,
@@ -460,15 +414,10 @@ def classify_quality(
 
         return None, "unsupported_bit_depth"
 
-    return classify_lossy(
-        family,
-        bitrate,
-        text,
-        audio
-    )
+    return classify_lossy(family, bitrate, audio)
 
 
-def source_profile(family, rank, bit_depth):
+def source_profile(family, rank, bit_depth, *, bitrate=None):
     if family == "aiff":
         if rank == 1 and bit_depth >= 24:
             return "aiff-24bit"
@@ -482,9 +431,11 @@ def source_profile(family, rank, bit_depth):
             return "flac-16bit"
 
     if family == "mp3":
-        if rank == 14:
+        # Sorting buckets include nearby rates and the whole low-rate band.
+        # An exact source profile requires the matching audio stream rate.
+        if rank == 14 and bitrate == 320000:
             return "mp3-320kbps"
-        if rank == 29:
+        if rank == 29 and bitrate == 128000:
             return "mp3-128kbps"
 
     return None
@@ -515,12 +466,17 @@ def compatible_output_profiles(bit_depth):
 
 
 
-def classify_file(path, args):
+def classify_file(path, args, *, decoded_precision=None, probe=None):
     if not path.is_file():
         raise ValueError("Input file does not exist.")
 
-    probe = run_ffprobe(path, args.ffprobe)
-    stream = probe["streams"][0]
+    if probe is None:
+        probe = run_ffprobe(path, args.ffprobe)
+        stream = probe['streams'][0]
+    else:
+        stream = next((s for s in probe['streams'] if s.get('codec_type') == 'audio'), None)
+    if stream is None:
+        raise RuntimeError('No audio stream detected.')
     format_info = probe.get("format") or {}
 
     codec = str(stream.get("codec_name") or "").lower()
@@ -545,9 +501,8 @@ def classify_file(path, args):
     )
 
     sample_rate = number(stream.get("sample_rate"))
-    bitrate = get_bitrate(stream, probe, audio)
-
-    tags_text = collect_tag_text(audio, probe)
+    bitrate, stream_bitrate = get_bitrate(stream, probe, audio)
+    channels = number(stream.get("channels"))
 
     # Initialize precision assessment.
     effective_depth = declared_depth or None
@@ -569,7 +524,10 @@ def classify_file(path, args):
     screen_passed = scan_validated and args.lossless_verdict in ("GENUINE", "INCONCLUSIVE")
     if screen_passed:
         try:
-            observed_depth, pcm_details = infer_pcm_precision(path, args.ffmpeg)
+            if decoded_precision is not None and decoded_precision[:2] == (sample_rate, channels):
+                observed_depth, pcm_details = decoded_precision[2]
+            else:
+                observed_depth, pcm_details = infer_pcm_precision(path, args.ffmpeg, channels)
 
             precision.update(pcm_details)
             precision["declared_bit_depth"] = declared_depth
@@ -602,11 +560,14 @@ def classify_file(path, args):
 
         except Exception as error:
             precision["status"] = "ANALYSIS_FAILED"
-            precision["error"] = str(error)
+            # Keep external decoder output and source metadata out of JSONB.
+            precision["error"] = ("PCM precision decode timed out"
+                                  if isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+                                  else "PCM precision analysis failed (" + type(error).__name__ + ")")
 
-            # Fail closed for declared 24-bit-or-higher sources.
-            if declared_depth > 16:
-                effective_depth = None
+            # Only a successful decode can distinguish valid digital silence
+            # from a broken or interrupted stream, even at 16 bits.
+            effective_depth = None
 
     rank = None
     method = "unclassified"
@@ -625,12 +586,13 @@ def classify_file(path, args):
             codec,
             effective_depth or 0,
             bitrate,
-            tags_text,
             audio,
             args.lossless_verdict,
             args.lossless_codec_guess,
             scan_validated
         )
+        if not lossless_format and rank is not None and not stream_bitrate:
+            method = "estimated_container_bitrate"
     else:
         method = "effective_bit_depth_unknown"
 
@@ -656,6 +618,8 @@ def classify_file(path, args):
         eligibility_reason = "SCAN_NOT_VALIDATED"
     elif not screen_passed:
         eligibility_reason = "SCREEN_REJECTED"
+    elif precision["status"] == "ANALYSIS_FAILED":
+        eligibility_reason = "PRECISION_ANALYSIS_FAILED"
     elif not rate_pass:
         eligibility_reason = "BELOW_SAMPLE_RATE_MINIMUM"
     elif not album_eligible:
@@ -670,7 +634,8 @@ def classify_file(path, args):
     )
 
     profile = (
-        source_profile(family, rank, effective_depth or 0)
+        source_profile(family, rank, effective_depth or 0,
+                       bitrate=bitrate if stream_bitrate else None)
         if rank is not None
         else None
     )
@@ -709,7 +674,7 @@ def classify_file(path, args):
             "effective_bit_depth": effective_depth,
 
             "sample_rate": sample_rate,
-            "channels": number(stream.get("channels")),
+            "channels": channels,
             "bitrate": bitrate,
             "bitrate_kbps": round(bitrate / 1000, 2),
             "duration": float(format_info.get("duration") or 0) if format_info.get("duration") not in (None,"","N/A") else 0,
@@ -754,11 +719,9 @@ def classify_file(path, args):
             "lossless_album_eligible": album_eligible,
             "quality_classified": rank is not None,
             "automatic_comparison_eligible": (
-                rank is not None and rate_pass and (not lossless_format or screen_passed)
+                rank is not None and not estimated_rank and rate_pass and (not lossless_format or screen_passed)
             )
         }
     }
 
     return result
-
-

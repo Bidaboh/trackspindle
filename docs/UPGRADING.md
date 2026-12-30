@@ -1,5 +1,22 @@
 # Upgrading TrackSpindle
 
+## Existing installations
+
+Every application-only update assumes a healthy, unchanged PostgreSQL service
+and the original Compose project, mounts and environment. Review any pending
+configuration changes separately. Record the database container ID and check it
+again after the upgrade. Use `--no-deps` when recreating the application.
+The supplied Compose files allow ten minutes of startup grace. Wait up to
+15 minutes and inspect private logs if readiness is delayed. Older Compose
+files may report unhealthy earlier. Do not restart a migration on a timer.
+
+## From alpha.4 to alpha.5
+
+1. Pause processing, drain jobs and finish maintenance. Back up PostgreSQL, configuration, keys and media. Preserve the old image digest.
+2. Use the published 0.1.0-alpha.5 manifest digest. Replace only the application image. Startup advances the native database from 0046 through 0054. Allow time and space for migrations.
+3. Check readiness, schema, saved pause, media permissions, pending operations and live updates before resuming. See [changes](ALPHA-5.md).
+4. If startup fails, stay paused and inspect the database. Do not automatically downgrade a migrated database.
+
 ## From alpha.3 to alpha.4
 
 1. Pause processing and wait for running jobs to finish. Record the current app digest, database schema and Compose project. Preserve the Compose configuration, environment, keys and mount permissions. Take a fresh PostgreSQL backup and back up media separately.
@@ -36,11 +53,11 @@ Run from the existing installation directory. The image-only example assumes you
 docker compose -f compose.image.yaml -p trackspindle-demo stop app
 # Take the recovery point described above, then set MUSIC_MANAGER_IMAGE to the approved digest in .env.
 docker compose -f compose.image.yaml -p trackspindle-demo pull app
-docker compose -f compose.image.yaml -p trackspindle-demo up -d --wait --wait-timeout 600 app
+docker compose -f compose.image.yaml -p trackspindle-demo up -d --no-deps --no-build --pull never --wait --wait-timeout 900 app
 docker compose -f compose.image.yaml -p trackspindle-demo logs --tail=100 app
 ```
 
-For an existing source installation, retain compose.yaml and its original config volume. Stop the app, take the same recovery point, select the approved source revision, then build and start only the app with the original project name. Never combine both Compose files.
+For an existing source installation, retain compose.yaml and its original config volume. Stop the app, take the same recovery point, select the approved source revision, then build and start only the app with the original project name. See the [application-only commands](INSTALL.md#update-only-the-existing-application). Never combine both Compose files.
 
 Startup applies migrations 0024 through 0040 after 0023_local_editions. The first private alpha.2 preview stopped at 0039_identity_progress. That build can report unapplied model changes even with all bundled migrations applied. Migration 0040_primary_key_serialization aligns Django's serialization metadata for four primary keys without changing table definitions or stored values. Use ordinary startup on a build containing 0040. Do not generate migrations inside the container. It prepares static assets, recovers interrupted work and starts the web interface. A Compose timeout alone does not mean a migration failed. Inspect private logs before restarting. Do not share setup codes or database credentials.
 

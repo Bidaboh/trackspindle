@@ -22,9 +22,9 @@ from django.views.decorators.http import require_http_methods
 from . import manual_desk
 
 from . import identity, local_identity, metadata_fields, review_comparison, reviews, retention
-from .catalog_views import named_artist
+from .catalog_views import artist_plan, apply_artist
 from .configuration import effective
-from .discovery import signature, observation_matches
+from .discovery import observation_matches
 from .models import (Album, Control, Edition, Event, Job, Location, MaintenanceEvent,
                      Medium, Recording, Review, ReviewCandidate, ReviewDecision, Track)
 
@@ -38,11 +38,17 @@ def field(label, required=False):
     return forms.CharField(label=label, required=required, max_length=512, validators=[safe_text])
 
 
+def artist_choice(label):
+    return forms.CharField(label=label, required=False, max_length=36,
+        help_text='Leave blank to preview a single exact match or create if none. Enter an artist UUID to reuse it or “new” for a separate artist.')
+
+
 class EditionForm(forms.Form):
     album = forms.UUIDField(required=False, label='Album group UUID (optional for a new edition)',
                             help_text='Groups contain editions. Leave blank to create a new album group.')
     name = field('Edition title', True)
     credit = field('Album artist credit', True)
+    credit_identity = artist_choice('Album artist identity')
     date = field('Edition date if known (YYYY, YYYY-MM or YYYY-MM-DD)')
 
     def clean_date(self):
@@ -61,6 +67,7 @@ class PlacementForm(forms.Form):
     recording = forms.UUIDField(required=False, label='Reuse recording UUID (blank creates a recording)')
     recording_title = field('New recording title (defaults to track title)')
     performer = field('New recording artist if known')
+    performer_identity = artist_choice('Recording artist identity')
     title = field('Track title', True)
     artist = field('Track credit if known (independent of recording artist)')
     disc = forms.IntegerField(min_value=1, max_value=65535)
@@ -101,8 +108,8 @@ class ManualForm(PlacementForm, EditionForm):
         help_text='Use the UUID shown beside Local draft on the edition page or choose a draft above.')
     name = field('New edition title')
     credit = field('New album artist credit')
-    field_order = ['target_mode','draft','album','name','credit','date','recording',
-                   'recording_title','performer','title','artist','disc','position']
+    field_order = ['target_mode','draft','album','name','credit','credit_identity','date','recording',
+                   'recording_title','performer','performer_identity','title','artist','disc','position']
 
     def clean(self):
         data = super().clean()
@@ -150,8 +157,8 @@ def gate():
     identity.lock_key('native-catalog-identity')
 
 
-def new_edition(data, audit, edition_id=None):
-    artist = named_artist(data['credit'])
+def new_edition(data, audit, artist_choice, edition_id=None):
+    artist = apply_artist(artist_choice)
     if data['album']:
         album = album_group(data['album'])
     else:
@@ -162,7 +169,7 @@ def new_edition(data, audit, edition_id=None):
         provenance=audit, manual_fields=['title','album_artist','date'], publication_dirty=False)
 
 
-def placement(edition, data, audit, save=False, duration=0):
+def placement(edition, data, audit, save=False, duration=0, performer_plan=None):
     if edition.local_state != 'draft':
         raise ValueError('Only an unconfirmed local edition accepts additional positions.')
     if Track.objects.filter(edition=edition, disc=data['disc'], position=data['position']).exists():
@@ -174,7 +181,8 @@ def placement(edition, data, audit, save=False, duration=0):
                               manual_fields=['title','artist'])
         if save:
             if data['performer']:
-                recording.artist = named_artist(data['performer'])
+                recording.artist = (edition.album_artist if performer_plan.get('same_album_artist')
+                                    else apply_artist(performer_plan))
             recording.save()
     track = Track(edition=edition, recording=recording, title=data['title'], disc=data['disc'],
                   position=data['position'], manual_fields=['title','artist','disc','position','recording'],
@@ -187,7 +195,8 @@ def placement(edition, data, audit, save=False, duration=0):
 
 def suggestions(row):
     tags = review_comparison.visible_tags(row.job.result['analysis'])
-    hints = local_identity.filename(row.job.location.relative_path) if row.job.location else {}
+    from .path_hints import filename
+    hints = filename(row.job.location.relative_path) if row.job.location else {}
 
     def value(key, hint):
         values = tags.get(key, [])
@@ -201,19 +210,54 @@ def suggestions(row):
                 disc=value('discnumber','disc').split('/')[0])
 
 
+def recording_plan(recording, data, album_artist=None):
+    from .identification_evidence import digest
+    if data['recording']:
+        from .catalog_manifest import recording_duration
+        link=recording.provenance.get('local_link') or {}
+        return dict(target=str(recording.artist_id or ''), duration=recording.duration_ms,
+                    compared_duration=recording_duration(recording),
+                    link=metadata_fields.safe_display(link.get('recording')) or '',
+                    revision=digest([link, recording.manual_fields, recording.provenance.get('recording_credit_members')]))
+    if not data['performer']:
+        if data['performer_identity']:
+            raise ValueError('Enter the performer name to select an artist.')
+        return {}
+    if album_artist and data['performer']==album_artist['name'] and not data['performer_identity']:
+        return {**album_artist, 'same_album_artist':True}
+    return artist_plan(data['performer'], data['performer_identity'])
+
+
 def proposal(row, data):
+    from . import identifiers, identification_policy
+    album_artist=None
     if data['draft']:
         edition = draft_edition(data['draft'])
     else:
         if not data['name'] or not data['credit']:
             raise ValueError('Enter the new edition title and album artist or select a draft.')
+        album_artist=artist_plan(data['credit'],data['credit_identity'])
         edition = Edition(title=data['name'], album_artist_credit=data['credit'],
                           date=data['date'], local_state='draft')
         if data['album']:
             edition.album = album_group(data['album'])
     track = placement(edition, data, {})
-    candidate = local_identity.candidate(track, row.job.result['analysis'], 'manual_local')
+    analysis=row.job.result['analysis']
+    candidate = local_identity.candidate(track, analysis, 'manual_local')
+    identification_policy.compare_facts([candidate], identifiers.claims(analysis['tags']))
+    # Unsaved objects receive random UUIDs. Only bind catalog IDs for subjects
+    # that already exist. New subjects have no selected facts to compare.
+    compared={}
+    for key,(scope,pk,selection) in candidate.get('compared_facts',{}).items():
+        existing={'recording_id':data['recording'], 'edition_id':data['draft'], 'track_id':None}[scope]
+        compared[key]=[scope,pk if existing else '',selection]
+    performer=recording_plan(track.recording,data,album_artist)
     return dict(text=candidate['text'], conflicts=candidate['conflicts'], delta=candidate['duration_delta_ms'],
+                local_comparison=candidate['local_comparison'],
+                album_artist=album_artist, draft_artist_id=str(edition.album_artist_id or ''),
+                performer_plan=performer, recording_mbid=candidate.get('evidence_recording_id'),
+                catalog_revision=candidate['catalog_revision'], compared_facts=compared,
+                identifiers=candidate.get('identifiers',{}), identifier_values=candidate.get('identifier_values',{}),
                 recording=track.recording.title, performer=(track.recording.artist.name if track.recording.artist else '')
                 if data['recording'] else data['performer'], group=edition.album.title if edition.album_id else '',
                 group_id=str(edition.album_id or ''), draft=str(data['draft'] or ''), reuse=str(data['recording'] or ''))
@@ -224,13 +268,17 @@ def snapshot(row, data, actor):
             str(row.held_location_id or ''), {k:str(v or '') for k,v in data.items()}, proposal(row, data)]
 
 
+class SourceDrift(ValueError):
+    """Roll back the new catalog rows before requesting a source sweep."""
+
+
 def approve(request, row, data, token):
     expected = signing.loads(token, salt='manual-placement', max_age=1800)
     config = effective()
-    path = reviews.available(row, config)
-    if not path:
+    observed = reviews.observe_source(row, config)
+    if not observed:
         return reviews.missing(config, request)
-    stamp = signature(path.stat())
+    path = observed.path
     with transaction.atomic():
         gate()
         job = Job.objects.select_for_update().filter(pk=row.job_id, state='review', step='identity_review').first()
@@ -240,8 +288,12 @@ def approve(request, row, data, token):
         if not current:
             raise ValueError('This review is no longer pending. Return to Reviews.')
         current.job = job
-        if effective() != config or snapshot(current, data, request.user.pk) != expected:
+        if data['recording'] and not Recording.objects.select_for_update().filter(pk=data['recording']).exists():
+            raise ValueError('The recording changed. Choose a recording again.')
+        if not reviews.staff_current(request.user,config) or snapshot(current, data, request.user.pk) != expected:
             raise ValueError('The proposal or review changed. Preview it again.')
+        if not reviews.sources_locked([current],{current.pk:observed}):
+            raise SourceDrift
         locations = Location.objects.select_for_update()
         held = False
         if current.held_location_id and job.kind != 'adopt':
@@ -253,21 +305,32 @@ def approve(request, row, data, token):
             if (loc.generation != job.generation or loc.signature != job.signature
                     or Path(loc.root) / loc.relative_path != path):
                 raise ValueError('Source observation changed. Reopen the review.')
-        if (not loc.present or not observation_matches(path.stat(), loc.signature, loc.portable_signature)
-                or str(loc.asset_id) != str(job.result['asset_id']) or path.is_symlink()
-                or signature(path.stat()) != stamp):
-            raise ValueError('Source changed. Reopen the review.')
+        if observed.model is not Location or observed.pk!=loc.pk:
+            raise ValueError('Use the current original or held source for a manual placement.')
+        try:
+            if (not loc.present or not observation_matches(path.lstat(), loc.signature, loc.portable_signature)
+                    or str(loc.asset_id) != str(job.result['asset_id'])):
+                raise SourceDrift
+        except OSError:
+            raise SourceDrift from None
         audit = dict(source='manual', actor=request.user.pk, review=str(row.pk),
                      location=str(loc.pk), sha256=expected[2])
+        plan=expected[-1]
         edition = (Edition.objects.select_for_update().get(pk=data['draft']) if data['draft']
-                   else new_edition(data, audit))
+                   else new_edition(data, audit, plan['album_artist']))
         duration = job.result['analysis']['technical'].get('duration_ms')
-        track = placement(edition, data, audit, save=True,
+        track = placement(edition, data, audit, save=True, performer_plan=plan['performer_plan'],
                           duration=duration if type(duration) == int and duration > 0 else 0)
         evidence = local_identity.candidate(track, job.result['analysis'], 'manual_local')
-        ReviewCandidate.objects.create(review=current, evidence=evidence, score=evidence['score'])
+        from . import identifiers, identification_policy
+        identification_policy.compare_facts([evidence], identifiers.claims(job.result['analysis']['tags']))
+        if not reviews.sources_locked([current],{current.pk:observed}):
+            raise SourceDrift
+        signing.loads(token, salt='manual-placement', max_age=1800)
+        candidate = ReviewCandidate.objects.create(review=current, evidence=evidence, score=evidence['score'])
         ReviewDecision.objects.create(review=current, actor=request.user, decision={
             'action':'approve', 'candidate':evidence, 'manual':audit, 'proposal':expected[-1],
+            'candidate_id':candidate.pk, 'original_rank':'manual_unranked',
             'edition':str(edition.pk), 'recording':str(track.recording_id)})
         current.state = 'approved'
         current.save(update_fields=['state','updated_at'])
@@ -314,7 +377,7 @@ def manual(request, pk):
     post = request.POST if request.method == 'POST' else None
     if post is not None and post.get('target_mode') == 'existing':
         post = post.copy()
-        for key in ('album', 'name', 'credit', 'date'):
+        for key in ('album', 'name', 'credit', 'credit_identity', 'date'):
             post[key] = ''
     form = ManualForm(post, initial=initial)
     context = dict(form=form, row=row, section='reviews', inbox=inbox,
@@ -334,9 +397,14 @@ def manual(request, pk):
                 context['similar'] = Recording.objects.filter(
                     title__iexact=state[-1]['recording']).select_related('artist').order_by('pk')[:5]
             context.update(preview=state[-1], token=signing.dumps(state, salt='manual-placement'),
+                           mapping_checks=[(name,state[-1]['local_comparison'][key])
+                                           for key,name in review_comparison.MB_FIELDS.items()
+                                           if key in state[-1]['local_comparison']],
                            differences=list(manual_desk.comparison(context['tags'], state[-1])))
         except signing.BadSignature:
             form.add_error(None, 'Expired or invalid preview. Preview again.')
+        except SourceDrift:
+            return reviews.missing(effective(),request)
         except (IntegrityError, OSError, Location.DoesNotExist, Edition.DoesNotExist):
             return reviews.conflict('Source or catalog changed. Reopen the review.')
         except ValueError as exc:
@@ -351,14 +419,19 @@ def roster(edition):
 def fingerprint(edition):
     if not edition:
         return ''
-    digest = hashlib.sha256()
-    def feed(values):
-        digest.update(json.dumps(values, ensure_ascii=False, default=str).encode())
-    feed([edition.id, edition.album_id, edition.title, edition.album_artist_credit, edition.date, edition.local_state])
-    for t in roster(edition).iterator(chunk_size=250):
-        feed([t.pk, t.disc, t.position, t.title, t.recording_id, t.recording.title, t.recording.artist_id,
-              t.recording.artist.name if t.recording.artist else None, local_identity.track_artist(t)])
-    return digest.hexdigest()
+    # The edition row is read again under the catalog gate before a write.
+    # Statement triggers cover the whole roster, including bulk edits,
+    # performer changes and both sides of a moved track. The workspace
+    # paginates placements independently of this constant-size comparison.
+    group = edition.album
+    artist = edition.album_artist
+    fields = ['roster-v2', edition.pk, edition.roster_revision, edition.album_id,
+              group.title, group.artist_id, group.merged_into_id, edition.title,
+              edition.album_artist_id, edition.album_artist_credit, edition.date,
+              edition.country, edition.local_state, edition.manual_fields,
+              edition.provenance.get('album_credit_members'),
+              [artist.name, artist.merged_into_id, artist.manual_fields] if artist else None]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def copy_list(source, target, audit):
@@ -388,13 +461,15 @@ def confirm(edition, actor, revision):
         position = number
     if not position:
         raise ValueError('Add the expected tracks first.')
-    from .identity_progress import signal, album_key
-    signal([album_key(edition.title)],'Local edition confirmed')
+    from .identity_progress import signal, album_key, edition_key
     edition.local_state = 'confirmed'
     edition.publication_dirty = True
     edition.provenance = {**edition.provenance, 'confirmed_by':actor, 'confirmed_at':timezone.now().isoformat(),
                           'expected_list':revision}
     edition.save(update_fields=['local_state','publication_dirty','provenance'])
+    key=edition_key(edition.title,edition.album_artist_credit)
+    signal([album_key(edition.title),key],'Local edition confirmed',scoped=[key],
+           fact=dict(edition=str(edition.pk),revision=revision))
 
 
 @login_required

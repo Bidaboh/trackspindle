@@ -78,6 +78,7 @@ while IFS= read -r -d '' record; do
   path=${record#*$'\t'}
   case "$mode" in 100644|100755) ;; *) echo "Unexpected non-regular Git entry: $path" >&2; exit 1 ;; esac
   case "$path" in
+    Dockerfile.dockerignore|Dockerfile.dockerignore/*) echo "Refusing Dockerfile-specific ignore rules." >&2; exit 1 ;;
     .env|*/.env|.env.*|*/.env.*)
       [[ $path == .env.example ]] || { echo "Refusing environment file: $path" >&2; exit 1; } ;;
     *.pem|*.key|*.p12|*.pfx|*.db|*.sqlite|*.sqlite3|*.sql.gz|*.flac|*.mp3|*.wav|*.aiff|*.m4a|*.ogg|*.opus|*.zip|*.tar.gz)

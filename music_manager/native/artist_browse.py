@@ -48,8 +48,16 @@ def artist_url(pk, back='', tab='albums'):
     return reverse('artist', args=[pk]) + '?' + urlencode({'tab': tab, 'back': back})
 
 
+def current_aliases():
+    # Historical observations can repeat the same spelling. Keep them all
+    # while presenting a single stable representative for each artist.
+    earlier = ArtistAlias.objects.filter(artist_id=OuterRef('artist_id'), name=OuterRef('name'),
+        normalized_name=OuterRef('normalized_name'), pk__lt=OuterRef('pk'))
+    return ArtistAlias.objects.filter(~Exists(earlier))
+
+
 def summaries(qs, normalized=''):
-    aliases = ArtistAlias.objects.filter(artist_id=OuterRef('pk')).exclude(name='').order_by('normalized_name', 'pk')
+    aliases = current_aliases().filter(artist_id=OuterRef('pk')).exclude(name='').order_by('normalized_name', 'pk')
     mappings = ExternalIdentity.objects.filter(kind='artist', entity_id=OuterRef('pk'))
     qs = qs.annotate(
         has_albums=Exists(Edition.objects.filter(album_artist_id=OuterRef('pk'))),
@@ -124,7 +132,7 @@ def mapping_display(row):
 
 def identity_context(request, artist, filters):
     params = scoped_params(request.GET, filters, ('alias_cursor', 'mapping_cursor', 'merged_cursor'))
-    aliases = keyset_page(ArtistAlias.objects.filter(artist=artist).only('id', 'name', 'normalized_name'),
+    aliases = keyset_page(current_aliases().filter(artist=artist).only('id', 'name', 'normalized_name'),
                           request, ('pk',), size=25, param='alias_cursor', query_params=params)
     mappings = keyset_page(ExternalIdentity.objects.filter(kind='artist', entity_id=artist.pk).only(
         'id', 'provider', 'external_id'), request, ('pk',), size=25, param='mapping_cursor', query_params=params)
@@ -214,6 +222,8 @@ def artist_merge(request, pk):
             return HttpResponseBadRequest('Source and destination must differ.')
         destination = get_object_or_404(summaries(Artist.objects.filter(merged_into__isnull=True).only(
             'id', 'name', 'normalized_name')), pk=target)
+        from .catalog_views import merge_revision
+        context['merge_revision'], _ = merge_revision('artist', source, destination)
         context['source'] = comparison_evidence(source)
         context['destination'] = comparison_evidence(destination)
         context['source_evidence_url'] = artist_url(source.pk, back, 'identity')

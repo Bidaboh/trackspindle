@@ -7,7 +7,9 @@ per-item outcomes even if a browser disconnects. No direct paths from POST.
 import hashlib
 import json
 import logging
+import stat
 import uuid
+from pathlib import Path
 
 from django.contrib.auth.decorators import login_required
 from django.core import signing
@@ -38,12 +40,21 @@ log=logging.getLogger(__name__)
 def candidates(kind):
     if kind=='hold':
         return Location.objects.filter(role='hold',present=True,review__state='resolved').exclude(
-            review__state__in=['pending','preparing','approved','retrying']).distinct()
+            review__state__in=['pending','preparing','approved','retrying','dismissed']).distinct()
     if kind=='archive':
-        return FileOperation.objects.filter(state='done').filter(Q(details__kind='track_upgrade')|(
-            Q(details__old_manifest__isnull=False,details__archive__isnull=False)&
-            ~Q(details__old_manifest=None)&~Q(details__archive=None))).filter(
-                Q(details__archive_cleaned__isnull=True)|Q(details__archive_cleaned=False))
+        # A planned archive path is present even for a byte-identical
+        # publication. Only completed forward moves can be offered.
+        track = Q(details__kind='track_upgrade', details__install_phase='install_synced',
+                  details__file_archive__signature__isnull=False,
+                  details__file_install__signature__isnull=False, details__file_restore__isnull=True)
+        album = Q(details__install_phase='registration', details__manager_installed=True,
+                  details__old_manifest__isnull=False, details__archive__isnull=False,
+                  details__archive_evidence__inode__isnull=False, details__install_evidence__inode__isnull=False,
+                  details__restore_evidence__isnull=True, details__withdraw_evidence__isnull=True)
+        track &= Q(details__file_move_version__isnull=True) | Q(details__file_move_version=1)
+        album &= Q(details__album_move_version__isnull=True) | Q(details__album_move_version=1)
+        return FileOperation.objects.filter(state='done').filter(track | album).filter(
+            Q(details__archive_cleaned__isnull=True) | Q(details__archive_cleaned=False))
     if kind=='stage':
         return MaintenanceEvent.objects.filter(kind='publication_stage',state__in=['staging','abandoned'])
     if kind=='metadata':
@@ -120,6 +131,10 @@ def review(request):
             require_gate(control)
             if selected(kind,ids)!=entries:
                 raise ValueError('A selected item changed. Review the current list again.')
+            from .reviews import staff_current
+            if not staff_current(request.user):
+                return HttpResponseForbidden('Administrator access or restore status changed.')
+            signing.loads(token,salt=salt,max_age=900)
             row=MaintenanceEvent.objects.create(kind='recovery_cleanup',state='queued',details={
                 'batch':True,'category':kind,'label':LABELS[kind],'actor':request.user.pk,
                 'items':entries,'results':[]})
@@ -136,12 +151,41 @@ def latest():
     return MaintenanceEvent.objects.filter(kind='recovery_cleanup',details__batch=True).order_by('-pk').first()
 
 
-def apply(kind,row,config,actor):
-    if kind=='hold':return cleanup.remove_hold(row,config,actor)
-    if kind=='archive':return cleanup.remove_archive(row,config,actor)
-    if kind=='stage':return cleanup.remove_stage(row,config,actor)
-    if kind=='metadata':return cleanup.remove_metadata_stage(row,config,actor)
+def apply(kind,row,config,actor,*,before_remove=None):
+    if kind=='hold':return cleanup.remove_hold(row,config,actor,before_remove=before_remove)
+    if kind=='archive':return cleanup.remove_archive(row,config,actor,before_remove=before_remove)
+    if kind=='stage':return cleanup.remove_stage(row,config,actor,before_remove=before_remove)
+    if kind=='metadata':return cleanup.remove_metadata_stage(row,config,actor,before_remove=before_remove)
     raise ValueError('Unknown cleanup category')
+
+
+def removal_error(entry,attempted,message):
+    """Observe attempted names only. No retry, cleanup or ownership inference."""
+    if not attempted:
+        return {**entry,'status':'skipped','message':message}
+    result={**entry,'status':'uncertain','message':message,'attempted':len(attempted)}
+    target=Path(entry['path'])
+    # The signed snapshot was reloaded and compared before the operation.
+    # Never follow a replaced ancestor or inspect an unrelated path.
+    if (not target.is_absolute() or '..' in target.parts or
+            any(p!=target and p.parent!=target for p in attempted)):
+        return result
+    children={p.name for p in attempted if p.parent==target}
+    folder=target if children else target.parent
+    try:
+        with retention.open_directory(folder) as fd:
+            if children:
+                missing=sum(retention.entry_info(fd,name) is None for name in children)
+                if missing:result['status']='partial'
+                result['observation']=f'Folder still present. {missing} of {len(children)} attempted file names were absent on recheck.'
+            else:
+                info=retention.entry_info(fd,target.name)
+                if info is None:result['observation']='Target absent on recheck. Completion is unconfirmed.'
+                elif stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
+                    result['observation']='Target present on recheck. Contents are unverified.'
+    except (OSError,ValueError):
+        result['observation']='The target could not be safely rechecked.'
+    return result
 
 
 def tick(stop):
@@ -173,25 +217,32 @@ def tick(stop):
             results=[]
             for entry in d['items']:
                 if stop.is_set():break
+                attempted=[]
+                # Persist the active item before any removal. If the worker or
+                # DB fails before the outcome commits, keep it for inspection.
+                row.details={**d,'results':results,'active_item':entry}
+                row.save(update_fields=['details','updated_at'])
                 try:
                     current=candidates(d['category']).filter(pk=entry['id']).first()
                     if current is None or item(d['category'],current)!=entry:
                         raise ValueError('Recorded item changed or is no longer eligible.')
-                    apply(d['category'],current,config,d['actor'])
+                    apply(d['category'],current,config,d['actor'],before_remove=attempted.append)
                 except (ValueError,OSError,KeyError,TypeError,ValidationError,ObjectDoesNotExist) as exc:
-                    result={**entry,'status':'retained','message':diagnostic(exc) or 'Safety check did not complete.'}
+                    result=removal_error(entry,attempted,diagnostic(exc) or 'Safety check did not complete.')
                 except Exception as exc:
                     # No third-party exception payloads or file paths in logs.
                     log.error('Recovery cleanup item failed (%s)',type(exc).__name__)
-                    result={**entry,'status':'retained','message':'Unexpected cleanup error; review before trying again.'}
+                    result=removal_error(entry,attempted,'Unexpected cleanup error. Review before trying again.')
                 else:result={**entry,'status':'released','message':'Recorded recovery item released.'}
                 results.append(result)
                 row.details={**d,'results':results}
                 row.save(update_fields=['details','updated_at'])
-            released=sum(v['status']=='released' for v in results)
+            counts={status:sum(v['status']==status for v in results)
+                    for status in ('released','skipped','partial','uncertain')}
             row.state=('interrupted' if len(results)!=len(d['items']) else
-                       'succeeded' if released==len(results) else 'partial' if released else 'failed')
-            row.details={**d,'results':results,'released':released,'retained':len(results)-released}
+                       'succeeded' if counts['released']==len(results) else
+                       'partial' if counts['partial'] or counts['released'] else 'failed')
+            row.details={**d,'results':results,**counts}
             row.save(update_fields=['state','details','updated_at'])
         except Exception:
             # The item cleanup journals remain authoritative if progress

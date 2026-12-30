@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% load static %}{% block page_title %}Processing Details · {% endblock %}
 {% block content %}
-<script defer src="{% static 'queue-waits.js' %}"></script>
-<script defer src="{% static 'job-detail.js' %}?v=at4"></script>
+<script defer src="{% static 'queue-waits.js' %}?v=2"></script>
+<script defer src="{% static 'job-detail.js' %}?v=rf1"></script>
 <div class="detail-page job-detail-page" data-job-detail data-job-id="{{ job.pk }}" data-job-snapshot="{{ job.updated_at|date:'c' }}" data-default-tab="{{ default_tab }}">
   <div class="job-detail-heading">
     <div><h1>{% if job.enrichment_track %}{{ job.enrichment_track.title }}{% elif job.kind == 'metadata_update' and job.location %}{{ source_name }}{% elif job.edition %}{{ job.edition.title }}{% elif job.enrichment_artist %}{{ job.enrichment_artist.name }}{% elif job.location %}{{ source_name }}{% else %}Processing details{% endif %}</h1>

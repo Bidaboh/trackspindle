@@ -59,15 +59,18 @@
   async function refreshEvidence(trigger) {
     if (request || protectedView() || document.hidden) return;
     const controller=request=new AbortController();
+    const summary=root.querySelector('.job-detail-summary'), inspector=root.querySelector('.job-detail-inspector');
+    const current=()=>request===controller && !window.TrackSession.ended && root.isConnected &&
+      root.contains(summary) && root.contains(inspector) && trigger.isConnected;
     const timer=setTimeout(()=>controller.abort(),20000);
     root.dataset.evidenceLoading='';
     document.dispatchEvent(new Event('trackspindle:evidence-start'));
     message.textContent='Loading evidence and history…';
     try {
-      const response=await fetch(trigger.href,{headers:{'X-TrackSpindle-Evidence':'1'},signal:controller.signal,credentials:'same-origin',cache:'no-store',redirect:'error'});
+      const response=await window.TrackSession.read(trigger.href,{headers:{'X-TrackSpindle-Evidence':'1'},signal:controller.signal,credentials:'same-origin',cache:'no-store',redirect:'error'});
       if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) throw Error();
       const fresh=new DOMParser().parseFromString(await response.text(),'text/html').querySelector('[data-job-detail]');
-      const summary=root.querySelector('.job-detail-summary'), inspector=root.querySelector('.job-detail-inspector');
+      if (!current()) return;
       const next=fresh?.querySelector('.job-detail-summary'), body=fresh?.querySelector('.job-detail-inspector');
       if (!fresh || fresh.dataset.jobId!==root.dataset.jobId || !next?.querySelector('[data-snapshot-time]') ||
           !body?.querySelector('[data-job-tabs] a') || !body.querySelector('[data-job-tab]')) throw Error();
@@ -99,7 +102,7 @@
       message.textContent='Evidence and history refreshed.';
       document.dispatchEvent(new Event('htmx:afterSwap'));
     } catch (_) {
-      message.textContent='Could not refresh evidence. Check your connection and sign-in before trying again.';
+      if (current()) message.textContent='Could not refresh evidence. Check your connection and sign-in before trying again.';
     } finally {
       clearTimeout(timer);
       request=null;

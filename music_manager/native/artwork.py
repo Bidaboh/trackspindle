@@ -14,12 +14,10 @@ from urllib.parse import urlsplit,urlunsplit
 from urllib.request import Request,HTTPRedirectHandler,build_opener
 from django.db import connections, transaction
 from django.utils import timezone
-from datetime import timedelta
 from urllib.error import HTTPError
 from http.client import HTTPException
 from PIL import Image
 from .models import Artwork, Location, ProviderCache, MaintenanceEvent
-from .archive_io import sync_folder
 from . import retention, embedded_art, providers
 
 MAX_IMAGE=25*1024*1024
@@ -92,22 +90,68 @@ def rendition(entry,mid):
     return {'image_id':image_id,'image_url':url,'thumbnails':sorted(set(thumbs))}
 
 def cover_path(edition,config):
+    """Resolve a single current Jellyfin master, independent of location UUID order."""
+    from .discovery import checked_path, observation_matches, excluded_path, exclusion_patterns
     root=retention.role_root(config,'jellyfin')
-    loc=Location.objects.filter(track__edition=edition,role='jellyfin',root=str(root),present=True).order_by('-managed','pk').first()
-    if not loc:return None
-    relative=str(Path(loc.relative_path).parent/'cover.jpg')
-    try:path=retention.safe_path(root,relative)
-    except ValueError:
-        raise ProtectedCover('Unsafe Jellyfin cover path. No file was replaced or distributed.') from None
-    if path.parent==root or not path.parent.is_dir():return None
-    prefix=str(Path(relative).parent)+'/'
-    if Location.objects.filter(role='jellyfin',root=str(root),relative_path__startswith=prefix,present=True).exclude(track__edition=edition).exists():
-        raise ProtectedCover('Jellyfin artwork directory has competing placements. Existing covers left untouched.')
-    return path
+    current=Location.objects.filter(role='jellyfin',root=str(root),present=True)
+    patterns=exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
+    folders={}
+    unresolved=set()
+    for loc in current.filter(track__edition=edition).only(
+            'role','root','relative_path','signature','portable_signature','managed').order_by('-managed','pk').iterator():
+        folder=Path(loc.relative_path).parent
+        if folder==Path('.') or folder in folders:continue
+        try:
+            unresolved.add(folder)
+            if excluded_path(loc.relative_path,patterns):continue
+            audio=checked_path(loc,config)
+            if not observation_matches(audio.stat(),loc.signature,loc.portable_signature):continue
+            path=retention.safe_path(root,str(folder/'cover.jpg'))
+        except (OSError,RuntimeError,ValueError):
+            continue
+        folders[folder]=path
+        unresolved.discard(folder)
+    if not folders:
+        if unresolved:
+            raise AmbiguousCover('No current Jellyfin folder could be verified. Reconcile the library and review exclusions.')
+        return None
+
+    def unambiguous(folder):
+        return not current.filter(**retention.folder_prefix(str(folder)+'/')).exclude(track__edition=edition).exists()
+
+    if len(folders)==1 and not unresolved:
+        folder,path=next(iter(folders.items()))
+        if not unambiguous(folder):
+            raise ProtectedCover('Jellyfin artwork directory has competing placements. Existing covers left untouched.')
+        return path
+
+    # A changed layout may split one edition. Only a verified installation
+    # in a current, uncontested folder can settle which cover to distribute.
+    verified=[]
+    for folder,path in folders.items():
+        if not os.path.lexists(path) or not unambiguous(folder):continue
+        try:
+            if managed_picture(edition,config,path):verified.append(path)
+        except ProtectedCover:
+            continue
+    if len(verified)==1:return verified[0]
+    if not verified:
+        # An exact in-flight destination may still be recovered. Its own
+        # journal, selected digest and surviving stage are checked separately.
+        pending=list(open_installs(edition).filter(details__root=str(root)).values_list('details',flat=True)[:2])
+        if len(pending)==1:
+            for folder,path in folders.items():
+                if pending[0].get('relative')==str(path.relative_to(root)) and unambiguous(folder):
+                    return path
+    raise AmbiguousCover('The Jellyfin folders do not identify one verified album cover. Review artwork and library paths. No additional cover was installed.')
 
 
 class ProtectedCover(ValueError):
     """An existing path is not a verified manager-installed cover."""
+
+
+class AmbiguousCover(ProtectedCover):
+    """No unique master can be selected from the current folders."""
 
 
 MASTER_KIND='validated exact-edition front'
@@ -129,14 +173,23 @@ def read_cover(path,expected=None):
         return None
 
 
-def managed_picture(edition,config,path):
-    if path is None or not os.path.lexists(path):return None
+def master_record(edition,config,path):
     root=retention.role_root(config,'jellyfin')
     relative=str(path.relative_to(root))
-    record=Artwork.objects.filter(edition=edition,relative_path=relative,
-                                  source__kind=MASTER_KIND).order_by('-pk').first()
-    if not record or record.source.get('root',str(root))!=str(root):
+    rows=Artwork.objects.filter(edition=edition,relative_path=relative,source__kind=MASTER_KIND)
+    record=next((row for row in rows.order_by('-pk').iterator()
+                 if row.source.get('root',str(root))==str(root)),None)
+    if not record or not re.fullmatch('[0-9a-f]{64}',record.sha256):
         raise ProtectedCover('Existing Jellyfin cover has no matching installation record. Left untouched and excluded from distribution.')
+    decision=edition.provenance.get('artwork_review',{})
+    if decision.get('choice')=='upload' and decision.get('sha256')!=record.sha256:
+        raise ProtectedCover('The installed cover differs from the selected upload. Review artwork before distribution.')
+    return record
+
+
+def managed_picture(edition,config,path):
+    if path is None or not os.path.lexists(path):return None
+    record=master_record(edition,config,path)
     pic=read_cover(path,record.sha256)
     if not pic or pic['mime']!='image/jpeg' or hashlib.sha256(pic['data']).hexdigest()!=record.sha256:
         raise ProtectedCover('Recorded Jellyfin cover changed or needs privacy cleanup. Existing file left untouched.')
@@ -214,7 +267,7 @@ def cached_index(mid,config,refresh=False):
     result={'choices':choices}
     ttl=config['PROVIDER_CACHE_TTL_SECONDS']
     ProviderCache.objects.update_or_create(pk=index_key(mid),defaults={'provider':'coverartarchive','response':result,
-        'expires_at':timezone.now()+timedelta(seconds=ttl if choices else min(86400,ttl))})
+        'expires_at':providers.cache_expiry(ttl if choices else min(86400,ttl))})
     return result
 
 
@@ -268,6 +321,8 @@ def candidates(edition,config,*,remote=True,targets=False):
         path=cover_path(edition,config)
         cover=managed_picture(edition,config,path)
         if cover:result.append(cover);status='verified Jellyfin cover'
+    except AmbiguousCover as exc:
+        return [],str(exc)
     except ProtectedCover as exc:
         status=str(exc)
     except (OSError,ValueError,Image.DecompressionBombError,Image.DecompressionBombWarning,EOFError,SyntaxError,AttributeError,struct.error):
@@ -349,6 +404,12 @@ def folder_outcome(edition,config,available=None,message=''):
         return {'status':'installation incomplete','message':'Check folder permissions and outstanding installations on System.'}
 
 
+def sync_folder(folder):
+    """Persist a cover link or removal before advancing its installation journal."""
+    with retention.open_directory(folder) as directory:
+        os.fsync(directory)
+
+
 def open_installs(edition=None):
     rows=MaintenanceEvent.objects.filter(kind='cover_install',state__in=('staging','ready','recorded'))
     if edition is not None:rows=rows.filter(details__edition=str(edition.pk))
@@ -389,12 +450,12 @@ def complete_install(row,edition,config,path):
             raise ProtectedCover('The installed cover disappeared before cleanup.')
         if not os.path.lexists(stage):
             row.state='done'
-            row.save(update_fields=['state','updated_at'])
+            with retention.claim_guard():
+                row.save(update_fields=['state','updated_at'])
             return path
     elif row.state=='ready':
-        prefix=str(path.parent.relative_to(root))+'/'
-        if not Location.objects.filter(track__edition=edition,role='jellyfin',root=str(root),
-                relative_path__startswith=prefix,present=True,managed=True).exists():
+        anchor=installation_copy(edition,config,path)
+        if not anchor:
             raise ProtectedCover('A managed Jellyfin track is required in this folder.')
         try:mid=install_reference(edition)
         except ValueError:mid=None
@@ -403,6 +464,11 @@ def complete_install(row,edition,config,path):
     else:raise ProtectedCover('This cover attempt is no longer active.')
     info,pic=verified_stage(stage,d)
     if row.state=='ready' and not os.path.lexists(path):
+        # A new link must still be in the reviewed folder. An existing
+        # link instead needs the original stage and ownership proof below.
+        if 'upload_target' in d and upload_target(edition,path,anchor)!=d['upload_target']:
+            raise ProtectedCover('The reviewed folder or managed track changed. No new cover was installed.')
+        retention.require_claim()
         try:os.link(stage,path,follow_symlinks=False)
         except FileExistsError:
             raise ProtectedCover('Another cover appeared. Existing file left untouched.') from None
@@ -418,7 +484,7 @@ def complete_install(row,edition,config,path):
         if (not unchanged or not os.path.samestat(info,path.lstat())
                 or not os.path.samestat(info,stage.lstat()) or info.st_mtime_ns!=stage.lstat().st_mtime_ns):
             raise ProtectedCover('The linked image changed. No installation was recorded.')
-        with transaction.atomic():
+        with retention.claim_guard(), transaction.atomic():
             locked=MaintenanceEvent.objects.select_for_update().get(pk=row.pk)
             if locked.state!='ready' or locked.details!=d:
                 raise ProtectedCover('The cover attempt changed. Reload Review artwork.')
@@ -434,13 +500,15 @@ def complete_install(row,edition,config,path):
             row.details={**d,'record':record.pk}
             row.state='recorded'
             row.save(update_fields=['state','details','updated_at'])
+    retention.require_claim()
     if (not os.path.samestat(info,path.lstat()) or not os.path.samestat(info,stage.lstat())
             or stage.lstat().st_mtime_ns!=info.st_mtime_ns):
         raise ProtectedCover('The cover changed before temporary link cleanup. Check Review artwork.')
     stage.unlink()
     sync_folder(stage.parent)
     row.state='done'
-    row.save(update_fields=['state','updated_at'])
+    with retention.claim_guard():
+        row.save(update_fields=['state','updated_at'])
     return path
 
 
@@ -457,8 +525,7 @@ def master(edition,config,available=None):
             return complete_install(pending,edition,config,path)
         if os.path.lexists(path):
             return path if managed_picture(edition,config,path) else None
-        prefix=str(path.parent.relative_to(retention.role_root(config,'jellyfin')))+'/'
-        if not Location.objects.filter(track__edition=edition,role='jellyfin',root=str(retention.role_root(config,'jellyfin')),relative_path__startswith=prefix,present=True,managed=True).exists():return None
+        if not can_install(edition,config,path):return None
         if edition.provenance.get('artwork_review',{}).get('choice')=='upload':
             raise FrontDecisionNeeded('Selected uploaded front unavailable. Review artwork.')
         if available is None:
@@ -487,16 +554,49 @@ def folder_jpeg(picture):
 
 
 def can_install(edition,config,path):
-    if path is None or not config['MEDIA_WRITE_ENABLED']:return False
+    return installation_copy(edition,config,path) is not None
+
+
+def installation_copy(edition,config,path,*,lock_id=None):
+    """Choose a stable managed observation, or recheck only that row at admission."""
+    if path is None or not config['MEDIA_WRITE_ENABLED']:return None
     root=retention.role_root(config,'jellyfin')
     prefix=str(path.parent.relative_to(root))+'/'
-    return Location.objects.filter(track__edition=edition,role='jellyfin',root=str(root),
-        relative_path__startswith=prefix,present=True,managed=True).exists()
+    from .discovery import checked_path, observation_matches, excluded_path, exclusion_patterns
+    patterns=exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
+    rows=Location.objects.filter(track__edition=edition,role='jellyfin',root=str(root),
+        present=True,managed=True,asset__isnull=False,**retention.folder_prefix(prefix))
+    if lock_id is not None:
+        rows=rows.filter(pk=lock_id).select_for_update(of=('self',))
+    for loc in rows.only('role','root','relative_path','signature','portable_signature',
+                         'track_id','asset_id','generation').order_by('pk').iterator():
+        if root/Path(loc.relative_path).parent!=path.parent or excluded_path(loc.relative_path,patterns):
+            continue
+        try:
+            if observation_matches(checked_path(loc,config).stat(),loc.signature,loc.portable_signature):
+                return loc
+        except (OSError,ValueError,RuntimeError):
+            continue
+    return None
 
 
-def stage_install(edition,config,path,data):
+def upload_target(edition,path,anchor):
+    if not anchor:
+        raise ProtectedCover('A current managed Jellyfin album directory is required.')
+    folder=path.parent.lstat()
+    if not stat.S_ISDIR(folder.st_mode):
+        raise ProtectedCover('The reviewed Jellyfin folder is unavailable.')
+    values=[str(edition.pk),str(edition.album_id),str(edition.album_artist_id),edition.album_artist_credit,
+            edition.title,edition.date,edition.country,edition.local_state,anchor.root,str(path),folder.st_ino,
+            str(anchor.pk),str(anchor.track_id),str(anchor.asset_id),anchor.generation,
+            anchor.relative_path,anchor.portable_signature or anchor.signature]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def stage_install(edition,config,path,data,*,reviewed_target=None):
     """Caller holds the destination lock. Journal before writing any bytes."""
-    if not can_install(edition,config,path) or cover_path(edition,config)!=path:
+    anchor=installation_copy(edition,config,path)
+    if not anchor or cover_path(edition,config)!=path:
         raise ProtectedCover('A current managed Jellyfin album directory is required.')
     if os.path.lexists(path) or open_installs(edition).exists():
         raise ProtectedCover('A cover or incomplete installation already exists. No file was replaced.')
@@ -505,11 +605,17 @@ def stage_install(edition,config,path,data):
     if decision.get('choice')=='upload' and decision.get('sha256')!=digest:
         raise ProtectedCover('Uploaded image no longer matches the selected digest.')
     root=retention.role_root(config,'jellyfin')
-    row=MaintenanceEvent.objects.create(kind='cover_install',state='staging',details={
+    details={
         'edition':str(edition.pk),'root':str(root),'relative':str(path.relative_to(root)),
         'stage':'.mm-art-'+uuid.uuid4().hex+'.tmp','sha256':digest,
         'workspace':str(retention.workspace_root(config)),
-        'release':install_reference(edition),'decision':edition.provenance.get('artwork_review',{})})
+        'release':install_reference(edition),'decision':edition.provenance.get('artwork_review',{})}
+    if reviewed_target is not None:
+        if upload_target(edition,path,anchor)!=reviewed_target:
+            raise ProtectedCover('The managed Jellyfin destination changed. Review the album again.')
+        details['upload_target']=reviewed_target
+    with retention.claim_guard():
+        row=MaintenanceEvent.objects.create(kind='cover_install',state='staging',details=details)
     stage=retention.workspace_file(config,row.details['workspace'],row.details['stage'],create=True)
     with stage.open('xb') as stream:
         stream.write(data);stream.flush();os.fsync(stream.fileno())
@@ -517,5 +623,6 @@ def stage_install(edition,config,path,data):
     sync_folder(stage.parent)
     row.details.update(inode=info.st_ino,modified=info.st_mtime_ns)
     row.state='ready'
-    row.save(update_fields=['state','details','updated_at'])
+    with retention.claim_guard():
+        row.save(update_fields=['state','details','updated_at'])
     return complete_install(row,edition,config,path)

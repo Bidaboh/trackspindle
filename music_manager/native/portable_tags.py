@@ -12,6 +12,7 @@ from mutagen import MutagenError
 import re
 from pathlib import Path
 from mutagen import id3
+from mutagen.apev2 import APEBinaryValue
 from mutagen.flac import FLAC, Picture
 from mutagen.mp4 import MP4FreeForm, MP4Cover
 from mutagen.asf import ASFUnicodeAttribute
@@ -80,6 +81,7 @@ VORBIS['acoustid_id']='ACOUSTID_ID'
 APE={**legacy.APE_MAP,**{k:k.upper() for k in COMMON+USEFUL if k not in legacy.APE_MAP}}
 APE['musicbrainz_workid']='Musicbrainz_Workid'
 APE['website']='Weblink'
+APE_PICTURE_PREFIX={'image/jpeg':b'cover.jpg\0','image/png':b'cover.png\0'}
 # Extended descriptors keep explicit text mappings. Native movement values
 # override old text aliases on families with a supported standard mapping.
 for mapping in (VORBIS,APE,ASF,MP4_USER,ID3_USER):
@@ -180,6 +182,20 @@ def picture_key(family,key,value):
     if family=='ape':return key.casefold().startswith('cover art (')
     if family=='asf':return key.casefold()=='wm/picture'
     return False
+
+
+def ape_picture_info(value):
+    """Classify the image without returning or decoding its private filename."""
+    if not isinstance(value,APEBinaryValue):
+        raise legacy.TagAdapterError('Expected binary APE picture')
+    data=value.value
+    offset=data.find(b'\0')+1
+    if not offset or offset==len(data):
+        raise legacy.TagAdapterError('Malformed APE picture')
+    mime=('image/jpeg' if data.startswith(b'\xff\xd8',offset) else
+          'image/png' if data.startswith(b'\x89PNG\r\n\x1a\n',offset) else None)
+    canonical=mime is not None and data.startswith(APE_PICTURE_PREFIX[mime])
+    return offset,mime,canonical
 
 
 def native_map(family):
@@ -357,7 +373,10 @@ def read(path):
         if family=='asf':rev.pop('wm/partofset',None)
         for key,value in tags.items():
             lower=key.casefold()
-            if picture_key(family,key,value):continue
+            if picture_key(family,key,value):
+                if family=='ape' and not ape_picture_info(value)[2]:
+                    aliases=True
+                continue
             if family=='mp4' and key in ('trkn','disk'):
                 k='tracknumber' if key=='trkn' else 'discnumber'
                 try:
@@ -367,7 +386,7 @@ def read(path):
                 except (ValueError,IndexError,TypeError):discarded+=1
                 continue
             if family=='ape' and lower in ('track','disc'):
-                pair('tracknumber' if lower=='track' else 'discnumber',strings(str(value)) if getattr(value,'kind',None)==0 else None);continue
+                pair('tracknumber' if lower=='track' else 'discnumber',legacy.ape_text_values(value));continue
             if family=='asf' and lower=='wm/partofset':
                 pair('discnumber',strings(value));continue
             if family=='mp4' and key=='cpil':
@@ -387,7 +406,7 @@ def read(path):
                 continue
             k=rev.get(lower)
             items=value
-            if family=='ape':items=list(value) if getattr(value,'kind',None)==0 else None
+            if family=='ape':items=legacy.ape_text_values(value)
             v=strings(items) if items is not None else None
             if family in ('vorbis','ape') and lower=='movement':
                 # The standardized ordinal is decimal. A legacy nonnumeric
@@ -486,6 +505,7 @@ def read(path):
 
 
 def supported(family,key,values):
+    if family=='ape' and any(not isinstance(v,str) or '\0' in v for v in values):return False
     if key in MOVEMENT_ORDINALS:
         if len(values)!=1 or not re.fullmatch(r'[1-9][0-9]*',values[0]):return False
         # Mutagen renders signed integers with a minimum of two bytes for
@@ -536,7 +556,6 @@ def supported(family,key,values):
         if key=='compilation':return values in (['0'],['1'])
         if key=='bpm':return len(values)==1 and values[0].isdigit() and int(values[0])<=65535
         return key in native_map(family)
-    if family=='ape' and any('\0' in v for v in values):return False
     if family in ('ape','asf') and key in set(PAIR)|set(PAIR.values()):return len(values)==1
     return key in native_map(family)
 
@@ -727,11 +746,12 @@ def pictures(path,inventory=None):
             for q in value:
                 add(q,{MP4Cover.FORMAT_JPEG:'image/jpeg',MP4Cover.FORMAT_PNG:'image/png'}.get(q.imageformat),3,'')
         elif inv.family=='ape':
-            _,sep,img=bytes(value.value).partition(b'\0')
-            if not sep:raise legacy.TagAdapterError('Malformed APE picture')
-            mime='image/jpeg' if img.startswith(b'\xff\xd8') else 'image/png' if img.startswith(b'\x89PNG') else None
+            offset,mime,canonical=ape_picture_info(value)
             typ=3 if key.casefold()=='cover art (front)' else 4 if key.casefold()=='cover art (back)' else 0
-            add(img,mime,typ,'')
+            add(value.value[offset:],mime,typ,'')
+            # Force a private staged rewrite even if the raster already
+            # matches. The same check runs again after both writer passes.
+            if not canonical:result[-1]['legacy']=True
         elif inv.family=='asf':
             from .conversion import asf_picture
             result.extend(asf_picture(v) for v in value)
@@ -782,9 +802,8 @@ def install_pictures(path,pics):
     elif inv.family=='mp4':
         if pics:tags['covr']=[MP4Cover(q['data'],imageformat=MP4Cover.FORMAT_JPEG if q['mime']=='image/jpeg' else MP4Cover.FORMAT_PNG) for q in pics]
     elif inv.family=='ape':
-        from mutagen.apev2 import APEBinaryValue
         for q in pics:tags['Cover Art (Front)' if q['type']==3 else 'Cover Art (Back)']=APEBinaryValue(
-            (b'cover.jpg' if q['mime']=='image/jpeg' else b'cover.png')+b'\0'+q['data'])
+            APE_PICTURE_PREFIX[q['mime']]+q['data'])
     elif inv.family=='asf':
         from mutagen.asf import ASFByteArrayAttribute
         if pics:tags['WM/Picture']=[ASFByteArrayAttribute(bytes([q['type']])+len(q['data']).to_bytes(4,'little')+

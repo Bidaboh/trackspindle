@@ -7,7 +7,7 @@ No catalog-wide snapshot, provider calls or media I/O inside these transactions.
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
-from . import enrichment, metadata_update
+from . import enrichment, metadata_update, restore_dispatch
 from .models import (Artist, Control, Edition, Event, FileOperation, Job, Location,
                      MaintenanceEvent, MetadataFact, MetadataRequest, MetadataRequestItem,
                      MetadataRequestTask, Publication, Track)
@@ -38,7 +38,8 @@ def subject(scope,pk=None):
 @transaction.atomic
 def create(scope,pk,mode,refresh_share,restart_failed,actor,config, *, report_created=False):
     Control.objects.select_for_update().get(pk=1)
-    if MaintenanceEvent.objects.filter(kind='restore',state__in=ACTIVE).exists():raise ValueError('Restore queued or running')
+    if not restore_dispatch.staff_allowed(actor, config, reconciled=True):
+        raise ValueError('Staff access, settings or restore status changed. Reopen the request after inventory finishes.')
     if mode not in MODES:raise ValueError('Choose a metadata action')
     if mode!='enrich' and not config['MEDIA_WRITE_ENABLED']:raise ValueError('Media writes are disabled')
     refresh_share=bool(refresh_share and mode!='enrich')
@@ -69,8 +70,10 @@ def eligible_tracks(req,config):
         if mid:
             # Current selected ordered credits, not arbitrary historical
             # contributor links or names. Respect manual core corrections.
-            credits=MetadataFact.objects.filter(field='artist_credit',selected=True,rights='allowed',values__contains=[{'artist_id':mid}])
-            qs=qs.annotate(has_track_credit=Exists(MetadataFact.objects.filter(field='artist_credit',selected=True,rights='allowed',track_id=OuterRef('pk'))),
+            # A withheld placement credit still supersedes the recording credit.
+            selected=MetadataFact.objects.filter(field='artist_credit',selected=True)
+            credits=selected.filter(rights='allowed',values__contains=[{'artist_id':mid}])
+            qs=qs.annotate(has_track_credit=Exists(selected.filter(track_id=OuterRef('pk'))),
                            track_credit=Exists(credits.filter(track_id=OuterRef('pk'))),
                            recording_credit=Exists(credits.filter(recording_id=OuterRef('recording_id'))),
                            edition_credit=Exists(credits.filter(edition_id=OuterRef('edition_id'))))
@@ -213,9 +216,8 @@ def plan_groups(req,item,config):
 def advance_apply(req,item,config):
     # At most one active group per track, in addition to the bounded active
     # track window. Group enumeration completed before changing any group.
-    if item.tasks.filter(kind='apply',outcome='active').exists():
-        task=item.tasks.filter(kind='apply',outcome='active').order_by('pk').first()
-        if task_state(task)=='active':return
+    task=item.tasks.filter(kind='apply',outcome='active').order_by('pk').first()
+    if task is not None and task_state(task)=='active':return
     task=item.tasks.filter(kind='apply',outcome='planned').order_by('pk').first()
     if task:
         loc=metadata_update.managed(config).filter(pk=task.anchor_id,track_id=item.track_id,track__edition_id=item.edition_id,
@@ -227,7 +229,8 @@ def advance_apply(req,item,config):
         outstanding=Job.objects.filter(kind='metadata_update',state__in=ACTIVE,
                      result__track_id=str(item.track_id),result__asset_id=str(task.asset_id))
         if outstanding.exists():return
-        try:attach(task,metadata_update.enqueue(loc.pk,config,req.actor,restart=req.restart_failed))
+        try:attach(task,metadata_update.enqueue(loc.pk, config, req.actor, restart=req.restart_failed,
+                planned=(item.track_id, item.edition_id, task.asset_id, task.generation)))
         except (ValueError,Location.DoesNotExist):reject(task,'Update unavailable; resolve outstanding operations or changed observations')
         return
     tasks=item.tasks.filter(kind='apply')
@@ -295,8 +298,8 @@ def advance_edition(req,item,config):
 
 @transaction.atomic
 def advance(pk,config):
-    Control.objects.select_for_update().get(pk=1)
-    if MaintenanceEvent.objects.filter(kind='restore',state__in=ACTIVE).exists():return
+    control=Control.objects.select_for_update().get(pk=1)
+    if not control.adoption_scanned or control.adoption_error or MaintenanceEvent.objects.filter(kind='restore',state__in=ACTIVE).exists():return
     item=MetadataRequestItem.objects.select_for_update().get(pk=pk)
     req=MetadataRequest.objects.select_for_update().get(pk=item.request_id)
     if req.state!='running' or item.outcome!='pending' or req.details.get('roots')!=roots(config):return
@@ -329,6 +332,8 @@ def tick(config):
 @transaction.atomic
 def stop(pk,actor):
     Control.objects.select_for_update().get(pk=1)
+    if not restore_dispatch.staff_allowed(actor):
+        raise ValueError('Staff access or restore status changed. Reopen the metadata request.')
     req=MetadataRequest.objects.select_for_update().get(pk=pk,state__in=ACTIVE)
     # Stop only future dispatch. Existing ordinary queued/running jobs remain
     # explicitly visible/controllable in Queue; no forced mid-file cancellation.

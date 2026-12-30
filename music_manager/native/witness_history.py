@@ -1,7 +1,8 @@
 """Reconstruct direct worker decisions without following dependencies to other jobs."""
 from uuid import UUID
-from . import acoustid, identification_wait
-from .models import Evidence, IdentificationOutcome
+from . import acoustid, identification_wait, identifiers
+from .decision_checks import recording_conflict
+from .models import Evidence, IdentificationOutcome, Review
 
 DIRECT = ('Tagged slot, exact ISRCs and recording timing','Recording resolved by release slot and ISRC set')
 UNIQUE = ('Embedded IDs','Complete metadata')
@@ -18,6 +19,7 @@ ROUTES = {DIRECT[0]:'direct_timing', DIRECT[1]:'direct_disjoint',
           'Tagged recording with distinct competing edition slot':'slot_disjoint',
           'Tagged recording with distinct slots and competitor timing':'slot_mixed',
           'Corroborated remix name and competitor timing':'remix_timing',
+          'Corroborated album credit member':'album_member',
           'Corroborated structured version wording':'structured_version'}
 CODES = frozenset(ROUTES.values()) | {'other','manual'}
 DIRECT_CODES = ('direct_timing','direct_disjoint')
@@ -72,6 +74,40 @@ STATES = tuple(REASONS) + ('no_history','protected','missing_decision','differen
 ORIGINS = ('first_snapshot','automatic_event','recovered_event')
 
 
+def annotate(snapshot):
+    """Project vote eligibility twice, including under the peer job locks."""
+    jobs = [entry['job_id'] for entry in snapshot]
+    if not jobs:
+        return
+    protected = set(identification_wait.protected_decisions().filter(
+        review__job_id__in=jobs).values_list('review__job_id',flat=True).distinct())
+    protected.update(IdentificationOutcome.objects.filter(job_id__in=jobs,revised=True)
+                     .values_list('job_id',flat=True))
+    protected.update(Review.objects.filter(job_id__in=jobs,state='dismissed')
+                     .values_list('job_id',flat=True).distinct())
+    committed = set(Evidence.objects.filter(job_id__in=jobs,kind='identity')
+                    .values_list('job_id',flat=True).distinct())
+    for entry in snapshot:
+        peer = entry['evidence']
+        job = entry['job_id']
+        succeeded = entry.pop('job__state') == 'succeeded'
+        dismissed = entry.pop('job__step') == 'review_dismissed'
+        if dismissed or job in protected:
+            peer['vote_history'] = 'protected'
+        elif succeeded or job in committed:
+            peer['vote_history'] = 'confirmed' if peer.get('confirmed') else 'committed'
+        else:
+            peer['vote_history'] = 'fresh'
+
+
+def permits_vote(peer, *, shared=False, anchor=None):
+    """Shared replay must pass its full history check before lending a vote."""
+    state = peer.get('vote_history')
+    if anchor:
+        return bool(shared and state in ('confirmed','committed') and anchor.get('track')==peer.get('track'))
+    return state=='fresh' or state=='confirmed' and not shared
+
+
 def decisions(peers, config, audit, lock, traces):
     # Query only peers of this edition and disc. Review retries retain the original
     # first outcome, so use the single committed placement event for a recovery.
@@ -86,7 +122,7 @@ def decisions(peers, config, audit, lock, traces):
         'job_id','job__identityprogress__outcome','initial_track','route','diagnostic__comparison',
         'diagnostic__fields__albumartist','job__result__analysis__sha256','job__result__track_id',
         'job__result__analysis__tags__albumartist','job__result__analysis__tags__album',
-        'job__result__analysis__tags__musicbrainz_albumid','job__result__analysis__tags__musicbrainz_releasetrackid')}
+        *('job__result__analysis__tags__'+k for k in identifiers.PEER_ROLES))}
     if not records:
         return {}
     protected = set(map(str,identification_wait.protected_decisions().filter(
@@ -99,17 +135,25 @@ def decisions(peers, config, audit, lock, traces):
         events[key] = None if key in events else (pk,choice,proof,audio,engine)
     result = {}
     for job,record in records.items():
-        state,initial,route,snapshot,credit,digest,current,artist,album,release,slot = record
+        state,initial,route,snapshot,credit,digest,current,artist,album,*claims = record
         peer = peers[job]
         audit[job] = 'protected'
-        if job in protected or (initial and str(initial)!=current):
+        if (job in protected or peer.get('vote_history') not in ('confirmed','committed')
+                or (initial and str(initial)!=current)):
             continue
         try:
             tid = UUID(str(current))
         except ValueError:
             continue
         audit[job] = 'different_source'
-        if (not digest or digest!=peer['file'] or release!=[peer['tag_release']] or slot!=[peer['track']]
+        if not all(v is None or isinstance(v,list) for v in claims):
+            continue
+        tags = {k:v or [] for k,v in zip(identifiers.PEER_ROLES,claims)}
+        # The family projection may also contain negative claims from copies.
+        # The original worker's own claims must all still be present.
+        if (not digest or digest!=peer['file'] or tags['musicbrainz_albumid']!=[peer['tag_release']]
+                or tags['musicbrainz_releasetrackid']!=[peer['track']] or not peer.get('peer_ids')
+                or any(set(values)-set(peer['peer_ids'][key]) for key,values in identifiers.peer_ids(tags).items())
                 or not isinstance(artist,list) or len(artist)!=1 or not isinstance(artist[0],str)
                 or not isinstance(album,list) or len(album)!=1 or not isinstance(album[0],str)
                 or not album[0].strip() or not artist[0].strip() or credit and credit!=artist):
@@ -177,6 +221,9 @@ def decisions(peers, config, audit, lock, traces):
                 audit[job]='dependent'
                 continue
         if code in DIRECT_CODES:
+            if recording_conflict(proof):
+                audit[job]='incomplete_proof'
+                continue
             if isinstance(proof,dict) and any(row.get('duration_source') in ('recording_browse','relationship_recording_detail')
                     for row in proof.get('rows',{}).values()):
                 audit[job]='dependent'

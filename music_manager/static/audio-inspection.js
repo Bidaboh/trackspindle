@@ -105,13 +105,15 @@
       if (!form.reportValidity()) return;
       clear();
       const request = active = new AbortController();
+      const current = () => request === active && !request.signal.aborted && !window.TrackSession.ended &&
+        root.isConnected && root.contains(form) && root.contains(output) && root.contains(status);
       get('[type=submit]').disabled=true;
       status.textContent='Checking the source and decoding the excerpt…';
       try {
-        const response = await fetch(form.action,{method:'POST', body:new FormData(form),
-          credentials:'same-origin', cache:'no-store', redirect:'error', signal:request.signal});
+        const response = await window.TrackSession.preview(form.action,
+          {body:new FormData(form), signal:request.signal});
         const d = await response.json();
-        if (request !== active) return;
+        if (!current()) return;
         if (!response.ok) {
           status.textContent=d.error || 'Unable to inspect this excerpt.';
           return;
@@ -132,9 +134,9 @@
         output.hidden=false;
         draw();
       } catch {
-        if (request === active) status.textContent='Inspection unavailable. Refresh the page to check the source and session.';
+        if (current()) status.textContent='Inspection unavailable. Refresh the page to check the source and session.';
       } finally {
-        if (active === request) { active=null; get('[type=submit]').disabled=false; }
+        if (current()) { active=null; get('[type=submit]').disabled=false; }
       }
     }
     form.addEventListener('submit',e => { e.preventDefault(); inspect(); });

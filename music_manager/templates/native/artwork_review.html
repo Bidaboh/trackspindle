@@ -14,10 +14,12 @@
     {% if pending %}
     <h3>Outstanding cover installation</h3>
     <p class="text-break">{{ pending.details.relative }} · {{ pending.updated_at }} · {{ pending.state }}</p>
-    <p class="text-break">Temporary file in the same folder · {{ pending.details.stage }}</p>
+    <p class="text-break">{% if stage_label %}
+      {% if pending.details.workspace %}Recorded private workspace{% else %}Legacy file beside the destination{% endif %} · {{ stage_label }}
+      {% else %}Temporary location unavailable. Check the installation record before acting.{% endif %}</p>
     <p>Pause and drain workers and finish maintenance first. If a worker is still installing this cover, wait and refresh the page.</p>
     {% if pending.state == 'staging' %}
-    <p>The temporary image was never confirmed complete. Close the attempt and check the folder before retrying.</p>
+    <p>The temporary image was never confirmed complete. Inspect the recorded location before closing the attempt. Leave any existing files in place.</p>
     {% else %}
     <form data-confirm method="post" class="mb-3">{% csrf_token %}
       <input type="hidden" name="attempt" value="{{ attempt }}">
@@ -40,10 +42,14 @@
   <section class="album-panel">
     <h2>Upload a front cover from your computer</h2>
     {% if upload_ready %}
-    <p>Choose the correct image for this edition. Static JPEG or PNG recommended; up to 25 MiB, 8192 pixels per side and 32 million pixels overall. Private embedded image metadata is removed.</p>
-    <p>Pause and drain processing and finish pending maintenance before uploading. The chosen image will be installed as <code>cover.jpg</code> in this album's managed Jellyfin folder. No existing cover or audio file is overwritten.</p>
+    <p>Choose the correct image for this edition. Static JPEG or PNG is recommended. The limits are 25 MiB, 8192 pixels per side and 32 million pixels overall. Private embedded image metadata is removed.</p>
+    <p>Pause and drain processing and finish pending maintenance before uploading. No existing cover or audio file is overwritten.</p>
+    <dl class="text-break">
+      <dt>Jellyfin destination</dt><dd><bdi><code>{{ upload.destination }}</code></bdi></dd>
+      <dt>Managed track placement</dt><dd><code>{{ upload.placement }}</code></dd>
+    </dl>
     <form method="post" enctype="multipart/form-data" action="{% url 'artwork-upload' edition.pk %}">{% csrf_token %}
-      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="token" value="{{ upload.token }}">
       <label class="d-block mb-2">Cover image <input type="file" name="cover" accept="image/jpeg,image/png,image/webp,image/bmp,image/gif,image/tiff,image/avif" required></label>
       <button class="btn btn-primary">Upload and use as front cover</button>
     </form>
@@ -77,6 +83,7 @@
         {% endfor %}
       </fieldset>
       <p>Pause and drain processing and finish maintenance before saving. This changes the catalog preference for future processing. It does not queue a job. Review forms expire in 15 minutes.</p>
+      {% if pending.state == 'ready' %}<p>Finish or close the ready installation above before changing this preference. Saving the same choice leaves the installation intact.</p>{% endif %}
       <button class="btn btn-primary" name="action" value="save">Save artwork preference</button>
     </form>
   </section>

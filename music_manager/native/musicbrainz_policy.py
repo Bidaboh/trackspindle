@@ -1,5 +1,5 @@
 """MusicBrainz endpoint policy and prospective raw identification measurements."""
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from ipaddress import ip_address, ip_network
@@ -58,15 +58,31 @@ def open_request(request, timeout):
 
 
 def count(field, amount=1):
-    sample = _sample.get()
-    if sample is not None:
-        sample[field] += amount
+    rows = _sample.get()
+    if rows is not None:
+        rows['raw_musicbrainz'][field] += amount
+
+
+def batch_cache_probe(provider, hit):
+    """Collect committed initial lookups during a raw pass, including other providers."""
+    rows = _sample.get()
+    if rows is None:
+        return False
+
+    # Capture this pass, even if an outer transaction outlives its context.
+    # A rolled-back savepoint discards the callback without creating a row.
+    def increment():
+        rows['cache_lookup_' + provider]['hits' if hit else 'misses'] += 1
+
+    transaction.on_commit(increment, robust=True)
+    return True
 
 
 @contextmanager
 def raw_pass():
-    sample = Counter(passes=1)
-    token = _sample.set(sample)
+    rows = defaultdict(Counter)
+    rows['raw_musicbrainz']['passes'] = 1
+    token = _sample.set(rows)
     try:
         yield
     finally:
@@ -76,10 +92,13 @@ def raw_pass():
         def record():
             if MaintenanceEvent.objects.filter(kind='restore', state__in=['queued', 'running']).exists():
                 return
-            row, _ = Statistics.objects.select_for_update().get_or_create(pk='raw_musicbrainz')
-            row.data.setdefault('since', timezone.now().isoformat())
-            for key, value in sample.items():
-                row.data[key] = row.data.get(key, 0) + value
-            row.save(update_fields=['data', 'refreshed_at'])
+            # Probe callbacks run before this flush. Lock each touched row
+            # once in a consistent order across concurrent raw workers.
+            for name, deltas in sorted(rows.items()):
+                row, _ = Statistics.objects.select_for_update().get_or_create(pk=name)
+                row.data.setdefault('since', timezone.now().isoformat())
+                for key, value in deltas.items():
+                    row.data[key] = row.data.get(key, 0) + value
+                row.save(update_fields=['data', 'refreshed_at'])
 
         transaction.on_commit(record, robust=True)

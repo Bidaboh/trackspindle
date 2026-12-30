@@ -12,6 +12,7 @@
       <span class="album-status album-status-good">Initial observations complete</span>
     {% endif %}
   </div>
+  {% for warning in discovery_health.data.values %}<p class="dashboard-notice" role="status">{{ warning|safe_diagnostic }}</p>{% endfor %}
   {% if control.setup_phase != 'ready' %}
     <p>Automatic inventory waits for your first processing start.</p>
   {% elif control.adoption_error %}
@@ -19,7 +20,11 @@
   {% elif not control.adoption_scanned %}
     <p>{{ inventory.data.phase|default:'Preparing permanent inventory' }}{% if inventory.data.role %} · {{ inventory.data.role }} · {{ inventory.data.examined }} audio paths observed{% endif %}</p>
   {% elif adoption_pending %}
-    <p class="dashboard-notice">Initial adoption analysis is pending or failed. Raw analysis must wait; inspect the Queue for adoption jobs.</p>
+    {% if job_policy.adoption_paused %}
+      <p class="dashboard-notice">Library adoption is paused. Other job types must wait for initial adoption to finish. <a href="{% url 'workers' %}">Review adoption in Worker Manager</a> and check the Queue for failed adoption jobs.</p>
+    {% else %}
+      <p class="dashboard-notice">Initial adoption analysis is pending or failed. Inspect the Queue for adoption jobs before other work can proceed.</p>
+    {% endif %}
   {% endif %}
   {% if online_scan %}
     <div class="dashboard-panel-heading dashboard-scan-status">

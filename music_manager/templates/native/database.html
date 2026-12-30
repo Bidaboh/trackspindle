@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% load static music_privacy %}
 {% block page_title %}Database · {% endblock %}
 {% block content %}
-<script defer src="{% static 'database.js' %}?v=at4"></script>
+<script defer src="{% static 'database.js' %}?v=p5c1"></script>
 <div class="detail-page db-page" id="database" data-revision="{{ revision }}">
   <div class="section-head flex-wrap mb-3">
     <div><h1 class="page-heading m-0">Database</h1><p class="detail-help page-purpose">Manage database backups, restores and scheduled exports.</p></div>
@@ -26,6 +26,7 @@
       <div><small>PostgreSQL size</small><strong>{% if database_bytes != None %}{{ database_bytes|filesizeformat }}{% else %}Unavailable{% endif %}</strong><small>Includes indexes</small></div>
       <div><small>Backup space free</small><strong>{% if free != None %}{{ free|filesizeformat }}{% else %}Unavailable{% endif %}</strong><small>{{ reserve|filesizeformat }} reserved</small></div>
     </div>
+    {% if schedule_warning %}<p role="alert">Check the backup interval in Settings. The next scheduled time is unavailable. You can still request a manual backup.</p>{% endif %}
     {% if latest_attempt %}<p class="detail-help mt-2 mb-1">Last attempt · {{ latest_attempt.created_at }} · {% if latest_attempt.details.scheduled %}Scheduled{% else %}Manual{% endif %} · {% include 'native/status_badge.html' with state=latest_attempt.state only %}</p>{% endif %}
     <p class="detail-help">Each attempt, even a failed or manual export, restarts the interval. Check stored files separately after a restore.</p>
     {% if latest_failure %}

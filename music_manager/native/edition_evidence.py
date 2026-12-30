@@ -1,10 +1,12 @@
 """Release evidence for automatic placement. Never merge country variants."""
-from datetime import date
 import hashlib
 import json
 import re
+from collections import OrderedDict
+from threading import Lock
 
 from . import matching as m, identification_routes as routes
+from .edition_date import compatible_dates, valid_date, valid_territory
 
 _SUFFIX = re.compile(r'(.+?)\s+(?:[-–—]\s*(Single|EP)|\((Single|EP)\)|\[(Single|EP)\])', re.I)
 
@@ -49,7 +51,7 @@ def release_facts(release, tags):
         facts['Release type'] = ('missing' if not primary else 'match' if kinds == {primary} else 'different')
     if tags.get('originaldate'):
         date = group.get('first-release-date')
-        if not isinstance(date, str):
+        if not valid_date(date) or not all(valid_date(v) for v in tags['originaldate']):
             date = ''
         facts['Original release date'] = ('missing' if not date else 'match' if all(
             m.compare_tag('date', original, date) is True for original in tags['originaldate']) else 'different')
@@ -62,23 +64,6 @@ def release_facts(release, tags):
                                   'match' if len(claimed) == 1 and claimed == actual else
                                   'different' if claimed.isdisjoint(actual) else 'missing')
     return facts
-
-
-def compatible_dates(values):
-    """All dates must describe the same day at their respective precision."""
-    if not values:
-        return False
-    for value in values:
-        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?', value):
-            return False
-        try:
-            date.fromisoformat(value + {4:'-01-01', 7:'-01', 10:''}[len(value)])
-        except ValueError:
-            return False
-    # Compare every prefix to the longest value, so a common year cannot
-    # hide two conflicting months or two different days.
-    precise = max(values, key=len)
-    return all(precise.startswith(value) for value in values)
 
 
 def folder_year(hints, tags, release):
@@ -110,7 +95,9 @@ def unordered(items):
 
 def country_manifest(release, *, same_country=False, tagged_year=False):
     """Date compatibility is checked across all peers before selection."""
-    if (not re.fullmatch('[A-Z]{2}', release.get('country') or '') or not release.get('date')
+    original = release['release-group'].get('first-release-date')
+    if (not valid_territory(release.get('country')) or not valid_date(release.get('date'))
+            or original not in ('', None) and not valid_date(original)
             or not release.get('artist-credit')):
         return ''
     value = dict(release)
@@ -134,15 +121,6 @@ def country_manifest(release, *, same_country=False, tagged_year=False):
     value['release-events'] = unordered(events)
     if 'label-info' in value:
         value['label-info'] = unordered(value['label-info'])
-    if same_country:
-        # Preserve area IDs and event details. Ignore a date only for the
-        # explicitly year-tagged comparison; the decision gate validates dates.
-        value.update(country=country)
-        if not tagged_year:
-            value['date'] = release_date
-        value['release-events'] = unordered([
-            {k:v for k,v in event.items() if not tagged_year or k!='date'}
-            for event in release.get('release-events',[])])
     media = []
     for medium in release['media']:
         if not isinstance(medium.get('format'), str) or not medium['format'].strip():
@@ -159,7 +137,9 @@ def country_manifest(release, *, same_country=False, tagged_year=False):
             track.pop('id', None)
             recording = dict(track['recording'])
             codes = recording.get('isrcs')
-            if isinstance(codes, list) and all(isinstance(v,str) for v in codes):
+            if 'isrcs' in recording:
+                if not isinstance(codes,list) or not all(isinstance(v,str) for v in codes):
+                    return ''
                 from .identifiers import canonical
                 normalized = [canonical('isrc',v) for v in codes]
                 # Ignore only order, repeated valid codes and formatting.
@@ -172,12 +152,101 @@ def country_manifest(release, *, same_country=False, tagged_year=False):
         copy['tracks'] = sorted(tracks, key=lambda t:t['position'])
         media.append(copy)
     value['media'] = sorted(media, key=lambda d:d['position'])
+    if same_country:
+        return _domestic_manifest(release, value, tagged_year)
     return value
+
+
+def _domestic_manifest(release, common, tagged_year):
+    # Preserve area IDs and event details. Ignore a date only for the
+    # explicitly year-tagged comparison. The decision gate validates dates.
+    value = dict(common, country=release['country'])
+    if not tagged_year:
+        value['date'] = release['date']
+    value['release-events'] = unordered([
+        {k:v for k,v in event.items() if not tagged_year or k!='date'}
+        for event in release.get('release-events',[])])
+    return value
+
+
+def _country_bytes(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode() if value else b''
+
+
+def _country_digest(value):
+    return hashlib.sha256(_country_bytes(value)).hexdigest() if value else ''
 
 
 def country_key(release, *, same_country=False, tagged_year=False):
     value = country_manifest(release,same_country=same_country,tagged_year=tagged_year)
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest() if value else ''
+    return _country_digest(value)
+
+
+# Only immutable, release-derived facts live here. Each caller still supplies
+# a validated body and its current digest, and checks its own provider evidence.
+_FACTS_VERSION = 1
+_FACTS_MAX_ENTRIES = 128
+_FACTS_MAX_BYTES = 8 * 1024 * 1024
+_facts_cache = OrderedDict()
+_facts_size = 0
+_facts_lock = Lock()
+
+
+def _remember_facts(key, payload):
+    global _facts_size
+    if len(payload) > _FACTS_MAX_BYTES:
+        return
+    with _facts_lock:
+        if key in _facts_cache:
+            # Another worker finished computing the same facts.
+            _facts_cache.move_to_end(key)
+            return
+        while len(_facts_cache) >= _FACTS_MAX_ENTRIES or _facts_size + len(payload) > _FACTS_MAX_BYTES:
+            _, oldest = _facts_cache.popitem(last=False)
+            _facts_size -= len(oldest)
+        _facts_cache[key] = payload
+        _facts_size += len(payload)
+
+
+def comparison_facts(release, digest, *, background, domestic, sections):
+    """Normalize a validated release once, keeping file and policy decisions outside the cache."""
+    key = (_FACTS_VERSION, digest, bool(background), bool(domestic), bool(sections))
+    with _facts_lock:
+        payload = _facts_cache.get(key)
+        if payload is not None:
+            _facts_cache.move_to_end(key)
+
+    if payload is None:
+        # Normalize all media once. The three comparisons differ only in
+        # which country, release date and event details they retain.
+        common = country_manifest(release)
+        same = _domestic_manifest(release, common, False) if common and (domestic or sections) else ''
+        encoded = _country_bytes(common)
+        facts = dict(country_key=hashlib.sha256(encoded).hexdigest() if encoded else '',
+                     domestic=None, domestic_year=None, sections=None, profile=None)
+        if not sections or len(encoded) > _FACTS_MAX_BYTES:
+            encoded = None
+        if background:
+            from .edition_comparison import profile
+            facts['profile'] = profile(release)
+        if domestic and common:
+            facts['domestic'] = _country_digest(same)
+            facts['domestic_year'] = _country_digest(_domestic_manifest(release, common, True))
+        # Keep the already encoded common section only once. Both variants
+        # are read-only inputs to manifest_differences within this comparison.
+        if not sections or encoded is not None:
+            header = json.dumps(facts, separators=(',', ':')).encode()
+            if len(header) + 1 + len(encoded or b'') <= _FACTS_MAX_BYTES:
+                _remember_facts(key, header + b'\n' + (encoded or b''))
+    else:
+        header, _, encoded = payload.partition(b'\n')
+        facts = json.loads(header)
+        if sections:
+            common = json.loads(encoded) if encoded else ''
+            same = _domestic_manifest(release, common, False) if common else ''
+    if sections:
+        facts['sections'] = (common, same)
+    return facts
 
 
 MANIFEST_FIELDS = ('unavailable','title','artist-credit','release-group','status','barcode',
@@ -237,7 +306,7 @@ def assignment_evidence(report):
     # Arrival order and the order of the evidence labels carry no meaning.
     # Keep the source job, recording, evidence scope, slot and weight.
     # Release-local track UUIDs are necessarily distinct across equivalent editions.
-    return [dict({k:v for k,v in entry.items() if k not in ('name','input','reasons','track_id')},
+    return [dict({k:v for k,v in entry.items() if k not in ('name','input','reasons','track_id','advisory_local')},
                  reasons=sorted(entry.get('reasons',[])))
             for entry in sorted(report['positions'],key=lambda p:p['job'])]
 
@@ -419,8 +488,10 @@ def exclusion_values(option, tags, release):
                               ('disctotal', 'Discs', option['disc_count'])):
         if any(m.number_key(v) != str(count) for v in tags.get(key, []) if v):
             add(label, key, [str(count)])
-    if 'releasecountry' in option['mismatches'] and option['text']['releasecountry']:
+    if 'releasecountry' in option.get('calendar_conflicts', ()):
         add('Country', 'releasecountry', [option['text']['releasecountry']])
+    if 'date' in option.get('calendar_conflicts', ()):
+        add('Release date', 'date', [option['text']['date']])
     for label,key,actual in (
             ('Original release date','originaldate',[group.get('first-release-date')]),
             ('Release type','releasetype',[group.get('primary-type')]),
@@ -463,11 +534,11 @@ def mark_conflicts(options, reports, summary):
         reasons = list(report.get('excluded_by',[]))
         if item.get('totals_conflict'):
             reasons.append('track or disc total')
-        if 'releasecountry' in item['mismatches'] and item['text']['releasecountry']:
+        if 'releasecountry' in item.get('calendar_conflicts', ()) and valid_territory(item['text']['releasecountry']):
             reasons.append('country')
         # A date mismatch on a real positive source claim cannot be an
         # equally supported assignment. Missing dates remain unresolved.
-        if 'date' in item['mismatches'] and item['text']['date']:
+        if 'date' in item.get('calendar_conflicts', ()) and valid_date(item['text']['date']):
             reasons.append('release date')
         reasons.extend(k for k,v in item['identifiers'].items() if v=='different'
                        and k in ('Original release date','Medium format','Release type','barcode',
@@ -557,4 +628,3 @@ def describe(options, data, summary):
             any(o.get('recording_match') and o.get('unique_acoustic') and o.get('file_rank') == 1
                 and (o.get('totals_conflict') or 'tracknumber' in o['mismatches']) for o in supported)):
         summary['check_album_tags'] = True
-

@@ -9,7 +9,7 @@
   {% endif %}
   <div data-sf-connection></div>
   <p class="metadata-live-label" data-live-status role="status">Checking live status…</p>
-  <div data-live data-live-fixed data-live-job-details>
+  <div data-live="metadata-detail" data-metadata-tab="{{ tab }}" data-live-fixed>
     {% include 'native/metadata_request_overview.html' %}
     <section class="detail-panel metadata-evidence">
       <nav class="job-detail-tabs metadata-tabs" aria-label="Request evidence"><a href="{{ outcomes_url }}"{% if tab == 'outcomes' %} class="active" aria-current="page"{% endif %}>Track, edition &amp; artist outcomes</a><a href="{{ jobs_url }}"{% if tab == 'jobs' %} class="active" aria-current="page"{% endif %}>Child jobs</a></nav>

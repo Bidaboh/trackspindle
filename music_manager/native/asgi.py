@@ -13,7 +13,79 @@ from ..wsgi import application as django_http
 from .realtime import Hub
 
 log = logging.getLogger('gunicorn.error')
-http_threads = ThreadPoolExecutor(max_workers=4, thread_name_prefix='http')
+
+
+class Admission:
+    """Bound the waiting room as well as the synchronous request workers."""
+
+    def __init__(self, workers, waiting, name):
+        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
+        self.slots = asyncio.Semaphore(workers)
+        self.limit = threading.BoundedSemaphore(workers + waiting)
+
+    async def dispatch(self, scope, receive, send):
+        if not self.limit.acquire(blocking=False):
+            return await busy(send)
+        try:
+            await asyncio.wait_for(self.slots.acquire(), timeout=1.5)
+        except TimeoutError:
+            self.limit.release()
+            return await busy(send)
+        except BaseException:
+            self.limit.release()
+            raise
+
+        def finished(future):
+            self.slots.release()
+            self.limit.release()
+            if future is not None and not future.cancelled():
+                future.exception()  # Observe a late failure after client cancellation.
+
+        loop = asyncio.get_running_loop()
+        cancelled = threading.Event()
+        try:
+            work = loop.run_in_executor(self.executor, serve_http, scope, receive, send, loop, cancelled)
+        except BaseException:
+            finished(None)
+            raise
+        # The slot belongs to the worker until response.close() and connection
+        # cleanup finish, even if the ASGI request is cancelled before it starts.
+        work.add_done_callback(finished)
+        try:
+            await asyncio.shield(work)
+        finally:
+            cancelled.set()
+
+
+async def busy(send):
+    await send({'type':'http.response.start', 'status':503,
+                'headers':[(b'content-type', b'text/plain; charset=utf-8'),
+                           (b'cache-control', b'no-store'), (b'retry-after', b'3')]})
+    await send({'type':'http.response.body',
+                'body':b'Server busy. This request was not started. Try again shortly.'})
+
+
+def long_request(scope):
+    path = scope['path']
+    if ('/audio/' in path or '/inspect/' in path or path.endswith(('/download/', '/cover/',
+            '/artwork-upload/', '/database/import/', '/database/import-local/',
+            '/statistics/identification/simulation/'))):
+        return True
+    for name, value in scope['headers']:
+        if name.lower() == b'content-type' and value.lower().startswith(b'multipart/'):
+            return True
+        if name.lower() == b'content-length':
+            try:
+                if int(value) > 1048576:
+                    return True
+            except ValueError:
+                return True
+    return False
+
+
+# Readiness runs through the same bounded Django path as interactive controls.
+interactive = Admission(4, 32, 'http')
+transfers = Admission(2, 4, 'transfer')
 hub = Hub()
 
 
@@ -74,28 +146,44 @@ def serve_http(scope, receive, send, loop, cancelled):
             awaitable.close()
             raise ConnectionAbortedError()
         future = asyncio.run_coroutine_threadsafe(awaitable, loop)
-        try:
-            return future.result(timeout=90)
-        except TimeoutError:
-            future.cancel()
-            raise ConnectionAbortedError() from None
+        deadline = monotonic() + 90
+        while not cancelled.is_set() and monotonic() < deadline:
+            try:
+                return future.result(timeout=0.5)
+            except TimeoutError:
+                if future.done():
+                    return future.result()
+        future.cancel()
+        raise ConnectionAbortedError()
 
     status = 500
     started = False
     start = monotonic()
 
+    pending = None
+
     def begin(line, headers, exc_info=None):
+        # Django calls start_response before handing us its closeable iterable.
+        # Capture only. Even header encoding must wait until we own the response.
+        nonlocal pending
+        pending = line, headers
+
+    def send_headers():
         nonlocal status, started
+        line, headers = pending
         status = int(line.split()[0])
         encoded = [(key.lower().encode('ascii'), value.encode('latin1')) for key, value in headers]
-        exchange(send({'type':'http.response.start', 'status':status, 'headers':encoded}))
         started = True
+        exchange(send({'type':'http.response.start', 'status':status, 'headers':encoded}))
 
     raw = Input(exchange, receive)
     try:
         with io.BufferedReader(raw, buffer_size=65536) as body:
             response = django_http(environ(scope, body), begin)
             try:
+                if getattr(response, "streaming", False):
+                    connections.close_all()
+                send_headers()
                 for chunk in response:
                     if chunk:
                         exchange(send({'type':'http.response.body', 'body':chunk, 'more_body':True}))
@@ -108,6 +196,7 @@ def serve_http(scope, receive, send, loop, cancelled):
         log.error('HTTP stream interrupted type=%s', type(exc).__name__)
         if not started:
             begin('500 Server Error', [('Content-Type', 'text/plain')])
+            send_headers()
             exchange(send({'type':'http.response.body','body':b'Server error'}))
         else:
             raise RuntimeError('Incomplete HTTP stream') from None
@@ -126,9 +215,5 @@ async def application(scope, receive, send):
     elif scope['type'] == 'websocket':
         await hub.connect(scope, receive, send)
     elif scope['type'] == 'http':
-        loop = asyncio.get_running_loop()
-        cancelled = threading.Event()
-        try:
-            await loop.run_in_executor(http_threads, serve_http, scope, receive, send, loop, cancelled)
-        finally:
-            cancelled.set()
+        lane = transfers if long_request(scope) else interactive
+        await lane.dispatch(scope, receive, send)

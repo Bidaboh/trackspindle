@@ -63,9 +63,9 @@ Fresh installations of this source wait for a confirmed first start even if
 an older environment sets PROCESSING_AUTO_START=true. Existing installations
 keep their saved pause state. Keep false for the published alpha.1 image.
 
-### Alpha.2 through alpha.4 configuration
+### Alpha.2 through alpha.5 configuration
 
-For existing installations, follow the [upgrade plan](UPGRADING.md). See [alpha.4 changes](ALPHA-4.md) and [identification examples](FILE_IDENTIFICATION.md). Choose the image digest from the matching release manifest. The historical alpha.1 example below applies only to that version.
+For existing installations, follow the [upgrade plan](UPGRADING.md). See [alpha.5 changes](ALPHA-5.md) and [identification examples](FILE_IDENTIFICATION.md). Choose the image digest from the matching release manifest. The historical alpha.1 example below applies only to that version.
 
 | Choice | Initial setting |
 | --- | --- |
@@ -81,6 +81,17 @@ For faster lookups on your own direct mirror, set the primary or backup endpoint
 
 ## 2. Choose one installation method
 
+These startup commands include PostgreSQL for a **new** instance. For an
+existing project use the application-only instructions in section 4.
+The app allows 600 seconds for startup before failed probes count toward
+unhealthy status. A successful check can establish readiness earlier. Allow
+900 seconds for Compose to wait for the database and application. If it
+times out, check private logs, migration progress and health before retrying.
+
+Leave `MUSIC_MANAGER_IMAGE` unset for the source build unless you deliberately
+choose a local build tag. The image-only file requires an explicit selection.
+Check both your shell and the private environment file for old overrides.
+
 **Build locally from the approved source** (default for custom build UID/GID):
 
 
@@ -88,25 +99,25 @@ Source builds require modern Docker BuildKit. Psycopg is compiled in a separate 
 
 ```sh
 docker compose -p trackspindle-demo build app
-docker compose -p trackspindle-demo up -d --wait --wait-timeout 600 app
+docker compose -p trackspindle-demo up -d --wait --wait-timeout 900 app
 docker compose -p trackspindle-demo logs --tail=100 app
 ```
 
-### Installing an alpha.2, alpha.3 or alpha.4 image
+### Installing an alpha.2 or later image
 
-For a new installation from an approved alpha.2, alpha.3 or alpha.4 image, use compose.image.yaml with a private writable APP_CONFIG_HOST_PATH and nonzero PUID and PGID. Set MUSIC_MANAGER_IMAGE to the approved digest when published. For an isolated private preview that you already loaded locally, specify its exact local tag and use the command below without pulling an application image. Do not use the alpha.1 digest or its CLI provisioning instructions for later versions.
+For a new installation from an approved alpha.2 or later image, use compose.image.yaml with a private writable APP_CONFIG_HOST_PATH and nonzero PUID and PGID. Set MUSIC_MANAGER_IMAGE to the approved digest when published. For an isolated private preview that you already loaded locally, specify its exact local tag and use the command below without pulling an application image. Do not use the alpha.1 digest or its CLI provisioning instructions for later versions.
 
 ```sh
-docker compose -f compose.image.yaml -p trackspindle-demo up -d --pull never --wait --wait-timeout 600 app
+docker compose -f compose.image.yaml -p trackspindle-demo up -d --pull never --wait --wait-timeout 900 app
 ```
 
 The offline command requires both images to be present, including postgres:17. Preserve the original mounts on an upgrade.
 
-For a published alpha.4 installation, copy the full digest reference from the matching release manifest into `.env` as `MUSIC_MANAGER_IMAGE`. It should start with `ghcr.io/bidaboh/trackspindle@sha256:`. For a new installation with the supplied Compose file, run
+For a published alpha.5 installation, copy the full digest reference from the matching release manifest into `.env` as `MUSIC_MANAGER_IMAGE`. It should start with `ghcr.io/bidaboh/trackspindle@sha256:`. For a new installation with the supplied Compose file, run
 
 ```sh
 docker compose -f compose.image.yaml -p trackspindle-demo pull
-docker compose -f compose.image.yaml -p trackspindle-demo up -d --wait --wait-timeout 600
+docker compose -f compose.image.yaml -p trackspindle-demo up -d --wait --wait-timeout 900
 ```
 
 ### Browser setup for this source
@@ -135,7 +146,7 @@ identity is the one the container uses:
 ```sh
 mkdir -m 700 "$HOME/trackspindle-demo/config"
 docker compose -f compose.image.yaml -p trackspindle-demo pull
-docker compose -f compose.image.yaml -p trackspindle-demo up -d --wait --wait-timeout 600 app
+docker compose -f compose.image.yaml -p trackspindle-demo up -d --wait --wait-timeout 900 app
 docker compose -f compose.image.yaml -p trackspindle-demo exec app python manage.py createsuperuser
 ```
 
@@ -179,14 +190,35 @@ do not contain them. A backup or restore is not a replacement for independent
 file backups. Restore only to the intended installation, follow the staff
 restore review while paused/drained and reconcile permanent files afterwards.
 
-Before updating: pause/drain workers and maintenance; export a database backup
-and retain the old version and credentials. Update to an approved compatible
-source revision/image; the app runs Django migrations at startup. For a
-source-build update, build with the same project and then `up -d --wait
---wait-timeout 600 app`. For an image update, change to the approved digest,
-pull app and run the same up command with the image-only Compose file.
-Preserve volumes and configuration; do not use `down -v`. Database major
-version upgrades are separate operations.
+### Update only the existing application
+
+Follow the [upgrade plan](UPGRADING.md) for the installed version. Keep the
+existing project name, Compose file and storage. First pause and drain jobs
+and maintenance. Preserve credentials, configuration, media, the old image
+and a fresh database recovery point. Confirm the existing database service
+is healthy and unchanged, and review any pending environment, mount or
+Compose edits before recreating the app. Stop for separate database review
+if its state or configuration has changed. Never remove the volumes.
+
+For an existing **source build**, after taking the recovery point and
+selecting the approved source revision, use the original project name in
+place of `trackspindle-demo`.
+
+```sh
+docker compose -f compose.yaml -p trackspindle-demo build app
+docker compose -f compose.yaml -p trackspindle-demo up -d --no-deps --no-build --pull never --wait --wait-timeout 900 app
+```
+
+For an existing **image installation**, change only the approved digest in
+the private environment. Use the same image-only file and project as before.
+
+```sh
+docker compose -f compose.image.yaml -p trackspindle-demo pull app
+docker compose -f compose.image.yaml -p trackspindle-demo up -d --no-deps --no-build --pull never --wait --wait-timeout 900 app
+```
+
+Startup applies the bundled migrations. Confirm readiness, the applied
+schema, the unchanged database container and the saved pause before resuming.
 
 If either container fails to start, inspect its ordinary logs using your
 selected Compose file and project. Fix the reported configuration or

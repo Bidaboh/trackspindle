@@ -1,7 +1,6 @@
 """Explicit same-folder searches. These requests can append evidence, never decisions."""
 from itertools import islice
 
-from django.contrib.auth import get_user_model
 from django.core import signing
 from django.db import transaction
 from django.shortcuts import redirect, render
@@ -9,6 +8,10 @@ from django.shortcuts import redirect, render
 from . import group_approval as desk, identity, reviews
 from .configuration import effective
 from .models import Control, Event, Location, ReviewCandidate
+
+
+class SourceUnavailable(Exception):
+    """Leave missing, changed and unreadable sources for the ordinary review sweep."""
 
 
 def eligible(cases):
@@ -114,6 +117,8 @@ def add(request, release, ctx):
     saved = 0
     origin = ctx['origin']
     problem = 'The folder, selection or review changed, or the request expired. Refresh and select eligible files again.'
+    source_problem = ('A source could not be verified. Pending sources are being checked. '
+                      'Wait for the scan to finish before making another decision.')
     try:
         if not origin or desk.paused(Control.objects.get(pk=1)):
             raise desk.Changed
@@ -153,21 +158,31 @@ def add(request, release, ctx):
                 if not choices:
                     raise desk.Changed
                 options[row.pk] = choices
-            if not reviews.sources_current(rows, config):
-                problem = 'A source is missing or changed. Check the pending sources before trying again.'
-                raise desk.Changed
+            observations=reviews.sources_current(rows,config)
+            if not observations:
+                raise SourceUnavailable
             with transaction.atomic():
                 control = Control.objects.select_for_update().get(pk=1)
-                if desk.paused(control) or effective() != config or not get_user_model().objects.select_for_update().filter(
-                        pk=request.user.pk, is_active=True, is_staff=True).exists():
+                if desk.paused(control) or not reviews.staff_current(request.user,config):
                     raise desk.Changed
                 locked = current_batch(*args, lock=True)
+                # Discovery can clear present without changing a folder
+                # version. Check the actual verified source before rejecting
+                # other changes to the job or its unused fallback locations.
+                if not reviews.sources_locked(locked, observations):
+                    raise SourceUnavailable
                 if any(source_stamp(r) != source_stamp(old) for r, old in zip(locked, rows)):
                     raise desk.Changed
                 ticket()
                 save_batch(request, release, locked, options, origin)
             saved += size
-    except (desk.Changed, signing.BadSignature, Location.DoesNotExist):
-        return render(request, 'native/group_folder.html', dict(ctx, problem=problem, saved=saved), status=409)
-    request.session['folder_added'] = [release, origin, saved]
-    return redirect(ctx['directory_url'] + '&recount=1')
+        request.session['folder_added'] = [release, origin, saved]
+        return redirect(ctx['directory_url'] + '&recount=1')
+    except (Location.DoesNotExist, SourceUnavailable):
+        # Persist the sweep after this batch rolls back. Earlier batches
+        # already committed. Only the sweep can mark a source missing.
+        reviews.begin_source_sweep()
+        problem = source_problem
+    except (desk.Changed, signing.BadSignature):
+        pass
+    return render(request, 'native/group_folder.html', dict(ctx, problem=problem, saved=saved), status=409)

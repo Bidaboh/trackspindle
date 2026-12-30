@@ -6,9 +6,9 @@ from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_safe
 from django.views.decorators.cache import never_cache
 from .configuration import effective, ROLES
-from .discovery import AUDIO_SUFFIXES, checked_path, observation_matches
+from .discovery import AUDIO_SUFFIXES
 from .models import Job, Location, Review
-from . import preview, retention
+from .preview import CheckedAudio, observation_current
 
 RAW_REVIEW_STATES = ('pending', 'preparing', 'approved', 'retrying')
 
@@ -33,16 +33,14 @@ def play(request, pk):
         return HttpResponse('Open the pending review to preview this source.', status=409)
     if request.GET.get('generation') != str(loc.generation) or request.GET.get('asset') != str(loc.asset_id):
         return HttpResponse('Catalog observation changed. Reopen the source.', status=409)
-    try:
-        path = checked_path(loc, config)
-        if not observation_matches(path.stat(), loc.signature, loc.portable_signature) or retention.digest(path) != loc.asset.sha256:
-            raise ValueError('Source changed')
-        if checked_path(loc,config)!=path or not observation_matches(path.stat(),loc.signature,loc.portable_signature):
-            raise ValueError('Source changed during preview check')
-        if not Location.objects.filter(pk=pk, present=True, generation=loc.generation, asset_id=loc.asset_id,
-                                       role=loc.role, root=loc.root, relative_path=loc.relative_path).exists():
+    def recheck():
+        if effective()[ROLES[loc.role]] != loc.root or not observation_current(Location.objects, loc):
             raise ValueError('Catalog changed')
-        return preview.fallback(request, path, config) if request.GET.get('compatible') == '1' else preview.audio(request, path)
+        if loc.role == 'raw' and Review.objects.filter(job__location_id=pk, state__in=RAW_REVIEW_STATES).exists():
+            return HttpResponse('Open the pending review to preview this source.', status=409)
+    try:
+        with CheckedAudio.from_location(loc, config, loc.asset.sha256) as source:
+            return source.response(request, config, recheck=recheck)
     except (OSError, ValueError):
         return HttpResponse('Current audio is unavailable or changed. Reconcile before playback.', status=409)
 
@@ -80,28 +78,21 @@ def play_job(request, pk):
     loc = job.location
     config = effective()
     try:
-        path = checked_path(loc, config)
-        if not observation_matches(path.stat(), loc.signature, loc.portable_signature):
-            raise ValueError('Source changed')
         # A failed early analysis may have no recorded byte digest. In that
         # case allow only the exact discovered observation (generation/size/
         # mtime/inode), not an invented digest or a newer replacement file.
         analysis = job.result.get('analysis') or {}
-        expected = analysis.get('sha256') if isinstance(analysis, dict) else None
-        if not expected and loc.asset_id:
-            expected = loc.asset.sha256
-        if expected and retention.digest(path) != expected:
-            raise ValueError('Source content changed')
-        if checked_path(loc, config) != path or not observation_matches(path.stat(), loc.signature, loc.portable_signature):
-            raise ValueError('Source changed during preview check')
-        if not Location.objects.filter(pk=loc.pk, present=True, generation=job.generation,
-                signature=job.signature, portable_signature=loc.portable_signature,
-                role=loc.role, root=loc.root, relative_path=loc.relative_path, asset_id=loc.asset_id).exists():
-            raise ValueError('Observation changed')
-        # A review may have become pending during the check. Never bypass its
-        # source selection/hold and sweep behavior.
-        if Review.objects.filter(job=job, state='pending').exists():
-            return HttpResponse('Review source changed; reopen processing details.', status=409)
-        return preview.fallback(request, path, config) if request.GET.get('compatible') == '1' else preview.audio(request, path)
+        analysis_hash = analysis.get('sha256') if isinstance(analysis, dict) else None
+        expected = analysis_hash or (loc.asset.sha256 if loc.asset_id else None)
+        def recheck():
+            current = Job.objects.filter(pk=job.pk, kind=job.kind, location_id=loc.pk,
+                generation=job.generation, signature=job.signature).values('result__analysis__sha256').first()
+            if (not current or current['result__analysis__sha256'] != analysis_hash
+                    or effective()[ROLES[loc.role]] != loc.root or not observation_current(Location.objects, loc)):
+                raise ValueError('Observation changed')
+            if Review.objects.filter(job=job, state='pending').exists():
+                return HttpResponse('Review source changed; reopen processing details.', status=409)
+        with CheckedAudio.from_location(loc, config, expected, allow_observation=not loc.asset_id) as source:
+            return source.response(request, config, recheck=recheck)
     except (OSError, ValueError):
         return HttpResponse('Original job audio is unavailable or changed. Reconcile before playback.', status=409)

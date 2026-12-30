@@ -10,7 +10,7 @@
   <tr id="metadata-row-{{ r.pk }}" data-metadata-expanded><td colspan="6">
     <div class="metadata-quick">
       <div><strong>{{ r.subject_label }}</strong><p class="detail-help mb-0">{{ r.selection_label }} · Existing share refresh {% if r.refresh_share %}requested{% else %}not requested{% endif %} · Safe restart {% if r.restart_failed %}requested{% else %}not requested{% endif %}</p>{% if r.finished_at %}<p class="detail-help mb-0">Finished {{ r.finished_at }}</p>{% endif %}</div>
-      <div class="detail-action-bar"><a class="dashboard-button dashboard-button-primary dashboard-button-small" href="{% url 'metadata-request' r.pk %}?back={{ back|urlencode }}">Request details</a>{% if r.is_active %}{% include 'native/metadata_stop.html' with record=r back=back only %}{% endif %}</div>
+      <div class="detail-action-bar"><a class="dashboard-button dashboard-button-primary dashboard-button-small" href="{% url 'metadata-request' r.pk %}?back={{ back|urlencode }}">Request details</a>{% if r.is_active %}{% include 'native/metadata_stop.html' with record=r back=back csrf_token=csrf_token only %}{% endif %}</div>
     </div>
   </td></tr>
   {% empty %}<tr><td colspan="6">No requests match these filters.</td></tr>{% endfor %}

@@ -1,5 +1,8 @@
+{% load music_privacy %}
 <section class="manager-overview" data-live-key="manager-metrics" aria-label="Worker status">
   {% include 'native/first_checklist.html' %}
+  {% for warning in discovery_health.data.values %}<p class="dashboard-notice" role="status">{{ warning|safe_diagnostic }}</p>{% endfor %}
+  {% for warning in runtime.warnings %}<p class="dashboard-notice">{{ warning }}</p>{% endfor %}
   <div class="manager-metrics">
     <div class="detail-stat"><span>Configured {% if adaptive %}maximum{% else %}count{% endif %}</span><strong>{{ max_workers }}</strong><small>{{ sources.NUMBER_OF_WORKERS }} · {% if adaptive %}Adaptive{% else %}Manual{% endif %} ({{ sources.ADAPTIVE_WORKERS|lower }})</small></div>
     <div class="detail-stat"><span>Current target</span><strong>{% if runtime %}{{ runtime.target }}{% else %}—{% endif %}</strong><small>Last supervisor target</small></div>

@@ -3,6 +3,12 @@
   {% if control.setup_phase == 'hold' %}
     <strong>Setup complete</strong>
     <p>Restarting keeps processing paused. Automatic music scans and job scheduling begin only after confirmation.</p>
+    <p>Allowed job types · {{ job_policy.allowed|join:", "|default:"None" }}</p>
+    {% if not job_policy.allowed %}
+      <p>All job types are paused. Workers cannot claim any jobs after first start until a type is allowed in <a href="{% url 'workers' %}">Worker Manager</a>.</p>
+    {% elif job_policy.adoption_paused %}
+      <p>Library adoption is paused. If initial adoption is required, other jobs must wait. <a href="{% url 'workers' %}">Review in Worker Manager</a></p>
+    {% endif %}
     {% if user.is_staff %}
       <div class="dashboard-actions">
         <a class="dashboard-button" href="{% url 'settings' %}">Review all settings</a>

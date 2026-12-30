@@ -24,7 +24,7 @@ def scope_of(subject):
 
 @transaction.atomic
 def record(subject, field, values, *, source, source_entity='', rights='unreviewed',
-           confidence=None, precision='', manual=False):
+           confidence=None, precision='', manual=False, select=True):
     scope = scope_of(subject)
     if source not in ('musicbrainz', 'manual', 'local_analysis', 'inherited') or manual != (source == 'manual'):
         raise ValueError('Invalid metadata source')
@@ -46,11 +46,15 @@ def record(subject, field, values, *, source, source_entity='', rights='unreview
     # Serialize selection on the actual catalog subject, not on external IDs.
     locked = SUBJECTS[scope].objects.select_for_update().get(pk=subject.pk)
     query = {scope: locked, 'field': field}
-    current = MetadataFact.objects.filter(**query, selected=True).first()
     fact, _ = MetadataFact.objects.get_or_create(
         **query, source=source, source_entity=source_entity, digest=digest,
         defaults={'values': values, 'rights': rights, 'confidence': confidence,
                   'precision': precision, 'manual': manual})
+    # Ambiguous provider observations cannot select or upgrade a value.
+    # Leave any choice made before this observation intact.
+    if not select:
+        return fact
+    current = MetadataFact.objects.filter(**query, selected=True).first()
     # An explicitly confirmed manual fact may replace selection; provider
     # refresh cannot displace manual or competing previously selected evidence.
     # Existing scalar manual catalog fields retain their separate authority.
@@ -76,6 +80,22 @@ def record(subject, field, values, *, source, source_entity='', rights='unreview
     return fact
 
 
+def provider_rights(subject, field):
+    """Read original observations across the canonical identity's whole merge history."""
+    scope = scope_of(subject)
+    evidence = MetadataFact.objects.filter(field=field, source='musicbrainz')
+    if scope in ('artist', 'album'):
+        # Each catalog merge redirects all prior sources to the new target.
+        # Follow these indexed links even when identical manual projections
+        # coalesced or a later edit replaced the selected fact.
+        identities = SUBJECTS[scope].objects.filter(
+            Q(pk=subject.pk) | Q(merged_into_id=subject.pk)).values('pk')
+        evidence = evidence.filter(**{scope + '_id__in': identities})
+    else:
+        evidence = evidence.filter(**{scope: subject})
+    return evidence.values_list('rights', 'values')
+
+
 def preserve_manual_merge(source,target,actor):
     """Called under catalog maintenance/identity lock, within merge transaction.
 
@@ -93,16 +113,16 @@ def preserve_manual_merge(source,target,actor):
         projection=record(target,fact.field,fact.values,source='manual',manual=True,
             rights=fact.rights,precision=fact.precision,confidence=fact.confidence)
         Event.objects.create(kind='manual_metadata_merge',message='Manual supplementary decision retained on canonical identity',
-            data={'source_subject':str(source.pk),'target_subject':str(target.pk),'field':fact.field,
+            data={'scope':scope,'source_subject':str(source.pk),'target_subject':str(target.pk),'field':fact.field,
                   'origin_fact':fact.pk,'selected_fact':projection.pk,'previous_fact':current.pk if current else None,'actor':actor})
 
 
-def optional(subject, field, values, public_id, precision='', rights='unreviewed'):
+def optional(subject, field, values, public_id, precision='', rights='unreviewed', *, select=True):
     if not values:
         return
     try:
         return record(subject, field, values, source='musicbrainz', source_entity=public_id,
-               precision=precision, rights=rights)
+               precision=precision, rights=rights, select=select)
     except (ValueError, TypeError, KeyError, OverflowError):
         # Malformed or potentially private optional provider data is omitted,
         # not a new identity/retention gate. Do not log the rejected value.
@@ -150,7 +170,8 @@ def capture_release(release, selected, medium, placement, rights='unreviewed'):
     save(edition, 'releasestatus', texts([release.get('status')]), rid)
     save(edition, 'releasetype', texts([group.get('primary-type'), *sequence(group.get('secondary-types'))]), rid)
     original = group.get('first-release-date')
-    if isinstance(original, str) and original:
+    from .edition_date import valid_date
+    if valid_date(original):
         precision = {4: 'year', 7: 'month', 10: 'day'}.get(len(original), '')
         save(edition.album, 'originaldate', [original], gid, precision)
     representation = mapping(release.get('text-representation'))

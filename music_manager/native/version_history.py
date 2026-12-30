@@ -10,7 +10,23 @@ PROJECT = 'https://github.com/Bidaboh/trackspindle'
 
 RELEASES = (
     {
+        'key': '0.1.0-alpha.4',
+        'revision': '3d79c2a9287189c4ff103f91aa0dc2c0a528fbec376440e8007fe0b7ae8e4984',
+        'title': 'Identification and live updates',
+        'stage': 'Prerelease',
+        'published': datetime(2026, 12, 29, 2, 7, 51, tzinfo=timezone.utc),
+        'changes': (
+            ('Identification', 'Compare recordings, editions and track positions separately. Reuse current release evidence during extended searches.'),
+            ('Reconsideration', 'Preview earlier cases with limited search results before scheduling artist release searches.'),
+            ('Live updates', 'Follow queue and review counts without reloading the entire page.'),
+            ('Upgrading', 'Pause and drain processing, save a database recovery point and allow startup to apply migrations through 0046.'),
+            ('Reviews', 'Keep candidate comparisons visible when MusicBrainz identifiers disagree.'),
+            ('Diagnostics', 'Report server errors using route patterns and code locations. Omit request URLs and headers from access logs.'),
+        ),
+    },
+    {
         'key': '0.1.0-alpha.3',
+        'revision': 'a79fe0478c53680be5d9797175ac5fb5d3da27519f9b55f1752dff9774ce23de',
         'title': 'Recording and edition comparisons',
         'stage': 'Prerelease',
         'published': datetime(2026, 12, 23, 9, 27, 31, tzinfo=timezone.utc),
@@ -24,6 +40,7 @@ RELEASES = (
     },
     {
         'key': '0.1.0-alpha.2',
+        'revision': '1bcb67f264340f0b48fd858957574e16fcfa31b0749d78bb78982954fe6ee843',
         'title': 'Identification and library management',
         'stage': 'Prerelease',
         'published': datetime(2026, 12, 23, 5, 9, 6, tzinfo=timezone.utc),
@@ -51,6 +68,7 @@ RELEASES = (
     },
     {
         'key': '0.1.0-alpha.1',
+        'revision': '59798848aaaac4e091476e601586368cb5fac441986a60596ce353ecdb884f85',
         'title': 'First public alpha',
         'stage': 'Prerelease',
         'published': datetime(2026, 12, 19, 0, 46, 59, tzinfo=timezone.utc),
@@ -64,33 +82,53 @@ RELEASES = (
     },
 )
 
-DEVELOPMENT = {
-    'key': '0.1.0-alpha.4',
-    'title': '0.1.0-alpha.4 · Identification and live updates',
-    'stage': 'Development',
-    'published': None,
-    'changes': (
-        ('Identification', 'Compare recordings, editions and track positions separately. Reuse current release evidence during extended searches.'),
-        ('Reconsideration', 'Preview earlier cases with limited search results before scheduling artist release searches.'),
-        ('Live updates', 'Follow queue and review counts without reloading the entire page.'),
-        ('Upgrading', 'Pause and drain processing, save a database recovery point and allow startup to apply migrations through 0046.'),
-        ('Reviews', 'Keep candidate comparisons visible when MusicBrainz identifiers disagree.'),
-        ('Diagnostics', 'Report server errors using route patterns and code locations. Omit request URLs and headers from access logs.'),
-    ),
-}
+DEVELOPMENT = {'key': 'development',
+ 'candidate': '0.1.0-alpha.5',
+ 'title': 'TrackSpindle 0.1.0-alpha.5',
+ 'stage': 'Candidate',
+ 'published': None,
+ 'changes': (('Publication',
+              'Preserve work in progress and review destination conflicts before retrying an '
+              'interrupted operation.'),
+             ('Processing',
+              'Use saved pause and job revisions. Inspect worker limits, current provider evidence '
+              'and retry activity.'),
+             ('Reviews',
+              'Recheck placement choices and tracklists against the current catalog. Earlier '
+              'previews may need to be opened again.'),
+             ('Live updates',
+              'Reopen existing tabs after upgrading. Keep edits while reviewing new information.'),
+             ('Diagnostics',
+              'Review the selected cases, local date filters and privacy options. ZIP exports use '
+              'manifest version 2.'),
+             ('Upgrading',
+              'Pause and drain work, finish maintenance and retain the previous image, '
+              'configuration, keys and database and media backups. Startup advances alpha.4 '
+              'databases from 0046 through 0054. Allow time and space for indexes. Check the '
+              'applied migration and saved pause before resuming.'),
+             ('Updated components',
+              'Processing, Identification, Reviews, Library, Administration.'),
+             ('Performance',
+              'Inspect raw processing time by stage and reuse verified measurements for identical '
+              'inputs. Each new analysis retains its own scanner verdict.'),
+             ('Identification engine', 'Engine 71. Inspect ambiguous placements before approval.'),
+             ('Configuration',
+              'Compare the changed environment or Compose examples with your installation. '
+              'Preserve private values and mounts.'))}
 
 
-def history(selected, installed):
+def history(selected, installed, revision=''):
     entries = ((DEVELOPMENT,) if DEVELOPMENT else ()) + RELEASES
-    # Prefer the installed label, then the latest bundled public release.
-    latest = entries.index(RELEASES[0]) if RELEASES else 0
-    if selected == 'development' and DEVELOPMENT:
-        selected = DEVELOPMENT['key']
-    default = next((i for i, item in enumerate(entries) if item['key'] == installed), latest)
+    # A source version can remain unchanged for many development commits.
+    published = next((item for item in RELEASES if revision and
+                      item['key'] == installed and item.get('revision') == revision), None)
+    default = entries.index(published) if published else 0
     index = next((i for i, item in enumerate(entries) if item['key'] == selected), default)
     entry = entries[index] if entries else None
     return {
         'project': PROJECT,
+        'installed_release': published,
+        'channel': published['stage'] if published else 'Development · release identity unconfirmed',
         'versions': entries,
         'entry': entry,
         'unknown_version': bool(selected and (not entry or entry['key'] != selected)),

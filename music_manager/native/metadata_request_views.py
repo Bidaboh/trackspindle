@@ -21,7 +21,7 @@ from .pagination import page as keyset_page
 
 MODES = {'enrich': 'Enrich catalog only', 'apply': 'Apply existing catalog metadata', 'enrich_apply': 'Enrich, then apply'}
 SCOPES = {'track': 'Track', 'edition': 'Album edition', 'artist': 'Artist', 'library': 'Managed library'}
-STATES = ('queued', 'running', 'succeeded', 'partial', 'failed', 'stopped')
+STATES = ('queued', 'running', 'succeeded', 'partial', 'failed', 'stopped', 'held')
 OUTCOMES = ('pending', 'succeeded', 'partial', 'failed', 'skipped', 'stopped')
 ITEM_KINDS = {'track': 'Track', 'edition': 'Edition', 'artist': 'Artist lookup'}
 TASK_KINDS = {'enrich': 'Enrich track', 'apply': 'Apply metadata', 'artist': 'Enrich artist', 'share': 'Refresh existing share'}
@@ -131,7 +131,7 @@ def sampled_page(request, qs, filters, order, live, *, count=True):
     nearby = [{'number': n, 'url': url} for n, url in page.nearby
               if n == page.number or pages is None or n <= pages or n == page.number + 1 and page.next_url]
     # Use the shared delta pager normalization (signed anchors, not token timestamps).
-    return {'page': page, 'sample': stats, 'nearby': nearby, 'numbered_queue': True, 'running': [],
+    return {'page': page, 'sample': stats, 'nearby': nearby, 'numbered_pager': True,
             'recount_url': '?' + params.urlencode() + '&recount=1', 'sizes': SIZES, 'params': params}
 
 
@@ -313,6 +313,8 @@ def stop(request, pk):
         return HttpResponse('Confirm the action to stop dispatch', status=400)
     try:
         metadata_requests.stop(pk, request.user.pk)
+    except ValueError as exc:
+        return HttpResponse(str(exc), status=409)
     except MetadataRequest.DoesNotExist:
         return HttpResponse('Request no longer active', status=409)
     back = request.POST.get('back', '')

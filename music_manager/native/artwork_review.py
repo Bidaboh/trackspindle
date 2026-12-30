@@ -16,6 +16,7 @@ from .configuration import effective
 from .models import Edition, Location, MaintenanceEvent
 
 SALT='native.artwork.review'
+UPLOAD_SALT='native.artwork.upload'
 
 
 def context(edition,actor,lock=False):
@@ -35,10 +36,17 @@ def context(edition,actor,lock=False):
             'stale':choice not in ('automatic','local','embedded','upload') and not any(c['image_id']==choice for c in choices)}
 
 
+def require_access(request,config):
+    from .reviews import staff_current
+    if not staff_current(request.user,config):
+        raise ValueError('Staff access, settings or restore status changed. Reopen Review artwork.')
+
+
 def decide(request,pk):
+    config=effective()
     state=signing.loads(request.POST.get('token',''),salt=SALT,max_age=900)
     choice=request.POST.get('choice')
-    with maintenance():
+    with maintenance(request.user.pk, reconciled=True):
         edition=get_object_or_404(Edition.objects.select_for_update(),pk=pk)
         current=context(edition,request.user.pk,lock=True)
         if state!=current['state']:
@@ -57,14 +65,23 @@ def decide(request,pk):
         if embedded:
             from uuid import UUID
             track = UUID(request.POST.get('placement','').strip())
-            matches = list(Location.objects.filter(track_id=track, track__edition=edition,
-                role='jellyfin', root=effective()['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'],
+            matches = list(Location.objects.select_for_update(of=('self',)).filter(track_id=track, track__edition=edition,
+                role='jellyfin', root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'],
                 present=True, managed=True, asset__isnull=False)[:2])
             if len(matches) != 1:
                 raise ValueError('Choose a placement with one managed Jellyfin copy in this edition.')
             loc = matches[0]
             decision.update(location=str(loc.pk), asset=str(loc.asset_id), placement=str(track))
             edition.publication_dirty = True
+        # An event is part of the installation journal's ownership proof.
+        # Keep its actor and ID when the effective preference has not changed.
+        if choice==current['choice'] and (not embedded or all(
+                decision[key]==previous.get(key) for key in ('placement','location','asset'))):
+            return
+        if artwork.open_installs(edition).filter(state='ready').select_for_update().exists():
+            raise ValueError('Finish or explicitly close the ready cover installation before changing the preference.')
+        require_access(request,config)
+        signing.loads(request.POST['token'],salt=SALT,max_age=900)
         event=MaintenanceEvent.objects.create(kind='artwork_review',state='done',
             details={'edition':str(pk),'previous':previous,**decision})
         edition.provenance={**edition.provenance,'artwork_review':{**decision,'event':event.pk}}
@@ -75,12 +92,36 @@ def decide(request,pk):
 INSTALL_SALT='native.artwork.install'
 
 
+def stage_label(pending):
+    """Display only. Never resolve a recorded path or infer ownership here."""
+    from pathlib import PurePosixPath
+    import re
+    if not pending:
+        return ''
+    details = pending.details
+    stage = details.get('stage')
+    if not isinstance(stage, str) or not re.fullmatch(r'\.mm-art-[0-9a-f]{32}\.tmp', stage):
+        return ''
+    workspace = details.get('workspace')
+    folder = workspace or details.get('root')
+    if not isinstance(folder, str) or not folder.startswith('/'):
+        return ''
+    directory = PurePosixPath(folder)
+    if not workspace:
+        relative = details.get('relative')
+        if not isinstance(relative, str) or not relative or relative.startswith('/'):
+            return ''
+        directory = (directory / relative).parent
+    return '' if '..' in directory.parts else str(directory / stage)
+
+
 def install_state(row,actor):
     digest=hashlib.sha256(json.dumps(row.details,sort_keys=True).encode()).hexdigest()
     return [row.pk,row.state,digest,str(actor)]
 
 
 def recover(request,pk):
+    config=effective()
     state=signing.loads(request.POST.get('attempt',''),salt=INSTALL_SALT,max_age=900)
     closing=request.POST['action']=='close'
     if getattr(request, 'confirmed_action', None)!=('CLOSE' if closing else 'RECOVER'):
@@ -88,11 +129,14 @@ def recover(request,pk):
     # Keep the path lock across I/O. Only admission and the audit record
     # need the control transaction. The existing recovery gate blocks resume.
     with retention.resource_lock('native-discovery-settings'):
-        with maintenance():
+        with maintenance(request.user.pk, reconciled=True):
             edition=get_object_or_404(Edition,pk=pk)
             row=artwork.open_installs(edition).select_for_update().first()
             if not row or state!=install_state(row,request.user.pk):
                 raise ValueError('The installation changed. Review the current attempt.')
+            require_access(request,config)
+            signing.loads(request.POST['attempt'],salt=INSTALL_SALT,max_age=900)
+            signing.loads(request.POST.get('_approval',''),salt='native.action.approval',max_age=900)
             if closing:
                 row.state='closed'
                 row.details={**row.details,'closed_by':request.user.pk}
@@ -103,7 +147,6 @@ def recover(request,pk):
             event=MaintenanceEvent.objects.create(kind='recovery_cleanup',state='running',
                 details={'kind':'folder_cover','attempt':row.pk,'actor':request.user.pk})
         try:
-            config=effective()
             if not config['MEDIA_WRITE_ENABLED']:
                 raise artwork.ProtectedCover('Media writes are disabled.')
             path=artwork.cover_path(edition,config)
@@ -121,7 +164,8 @@ def recover(request,pk):
 
 
 def install_upload(request,pk):
-    state=signing.loads(request.POST.get('token',''),salt=SALT,max_age=900)
+    token=request.POST.get('token','')
+    signing.loads(token,salt=UPLOAD_SALT,max_age=900)
     if set(request.FILES)!={'cover'} or len(request.FILES.getlist('cover'))!=1:
         raise ValueError('Choose exactly one image from your computer.')
     uploaded=request.FILES['cover']
@@ -134,18 +178,24 @@ def install_upload(request,pk):
     picture=artwork.embedded_art.picture(data)
     data=artwork.folder_jpeg(picture)
     digest=hashlib.sha256(data).hexdigest()
-    with retention.resource_lock('native-discovery-settings'):
-        # Match the existing artwork maintenance admission and recovery
-        # gate. Decode and write outside the short Control transaction.
-        with maintenance():
+    with retention.resource_lock('native-edition:'+str(pk)),retention.resource_lock('native-discovery-settings'):
+        # Resolve competing folders outside the shared Control transaction.
+        # Recheck just the chosen observation under lock and the whole
+        # destination again during installation.
+        edition=get_object_or_404(Edition,pk=pk)
+        config=effective()
+        path=artwork.cover_path(edition,config)
+        anchor=artwork.installation_copy(edition,config,path)
+        if not anchor:
+            raise ValueError('Media writes and a managed Jellyfin track in this album are required.')
+        with maintenance(request.user.pk, reconciled=True):
             edition=get_object_or_404(Edition.objects.select_for_update(),pk=pk)
             current=context(edition,request.user.pk,lock=True)
-            if state!=current['state']:
-                raise ValueError('The edition or preference changed. Reopen Review artwork.')
-            config=effective()
-            path=artwork.cover_path(edition,config)
-            if not artwork.can_install(edition,config,path):
-                raise ValueError('Media writes and a managed Jellyfin track in this album are required.')
+            locked=artwork.installation_copy(edition,config,path,lock_id=anchor.pk)
+            target=artwork.upload_target(edition,path,locked)
+            require_access(request,config)
+            if signing.loads(token,salt=UPLOAD_SALT,max_age=900)!=[current['state'],target]:
+                raise ValueError('The edition, preference or managed destination changed. Reopen Review artwork.')
             if artwork.open_installs(edition).exists():
                 raise ValueError('Finish or close the outstanding cover installation first.')
             if os.path.lexists(path):
@@ -164,7 +214,7 @@ def install_upload(request,pk):
                 details={'kind':'folder_cover_upload','edition':str(pk),'actor':request.user.pk,'decision':audit.pk})
         try:
             with retention.resource_lock('native-destination:'+str(path)):
-                artwork.stage_install(edition,config,path,data)
+                artwork.stage_install(edition,config,path,data,reviewed_target=target)
         except Exception:
             event.state='failed'
             raise
@@ -233,6 +283,7 @@ def review(request,pk):
         edition.refresh_from_db()
     info=context(edition,request.user.pk)
     upload_ready=False
+    upload={}
     has_cover=False
     uploaded_current=False
     upload_reason='A managed Jellyfin track and writable media are required before uploading.'
@@ -247,15 +298,18 @@ def review(request,pk):
             upload_reason='An existing folder cover is protected from replacement.'
         elif pending:
             upload_reason='Finish or close the outstanding cover installation before uploading.'
-        elif artwork.can_install(edition,config,path):
+        elif anchor:=artwork.installation_copy(edition,config,path):
+            target=artwork.upload_target(edition,path,anchor)
+            upload={'destination':str(path),'placement':str(anchor.track_id),
+                    'token':signing.dumps([info['state'],target],salt=UPLOAD_SALT)}
             upload_ready=True
             upload_reason=''
     except artwork.ProtectedCover as exc:folder=str(exc);upload_reason='An existing cover or directory is protected.'
     except (OSError,ValueError):folder='Could not inspect the folder cover safely.'
     notice=request.session.pop('cover_notice',None)
     return render(request,'native/artwork_review.html',{**info,'edition':edition,'section':'albums',
-        'pending':pending,'notice':notice[1] if notice and notice[0]==str(pk) else '',
+        'pending':pending,'stage_label':stage_label(pending),'notice':notice[1] if notice and notice[0]==str(pk) else '',
         'attempt':signing.dumps(install_state(pending,request.user.pk),salt=INSTALL_SALT) if pending else '',
         'folder':folder,'upload_ready':upload_ready,'upload_reason':upload_reason,'has_cover':has_cover,'uploaded_current':uploaded_current,'error':error,'saved':request.session.pop('artwork_saved',None)==str(pk),
-        'token':signing.dumps(info['state'],salt=SALT),
+        'token':signing.dumps(info['state'],salt=SALT),'upload':upload,
         'history':MaintenanceEvent.objects.filter(kind='artwork_review',details__edition=str(pk)).order_by('-pk')[:5]})

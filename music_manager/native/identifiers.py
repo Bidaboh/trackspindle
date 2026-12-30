@@ -1,6 +1,38 @@
 """Separate recording identifiers from release claims. Keep the raw tags."""
 import re
+from uuid import UUID
 from .matching import normalize
+
+
+PEER_ROLES = ('musicbrainz_albumid', 'musicbrainz_releasetrackid', 'musicbrainz_recordingid',
+              'musicbrainz_trackid', 'musicbrainz_artistid', 'musicbrainz_albumartistid',
+              'musicbrainz_releasegroupid')
+
+
+def peer_ids(tags):
+    """Keep every claim, including a marker for an invalid supplied UUID."""
+    def canonical_id(value):
+        try:
+            return str(UUID(str(value)))
+        except ValueError:
+            return ''
+    return {key: sorted({canonical_id(v) for v in tags.get(key, [])}) for key in PEER_ROLES}
+
+
+def peer_conflicts(row, release, track):
+    """Check each claim against its own role, including discarded copies."""
+    ids = row.get('peer_ids')
+    if not isinstance(ids, dict) or not all(k in ids for k in PEER_ROLES):
+        return ['missing_peer_ids']
+    recording = track['recording']
+    valid = {'musicbrainz_albumid': {release['id']},
+             'musicbrainz_releasetrackid': {track['id']},
+             'musicbrainz_recordingid': {recording['id']},
+             'musicbrainz_trackid': {track['id'], recording['id']}}
+    conflicts = {key for key,allowed in valid.items() if set(ids[key]) - allowed}
+    conflicts.update(key for key in PEER_ROLES if '' in ids[key])
+    conflicts.update(key for key,status in credits(ids,release,track,recording).items() if status!='match')
+    return sorted(conflicts)
 
 
 def canonical(field, value):

@@ -8,7 +8,7 @@
     {% if dispatching.mode != 'enrich' and not writes %}<p class="alert alert-warning">Waiting for media writes to be enabled. The request cannot dispatch further file application while writes are disabled.</p>{% endif %}
     <div class="detail-action-bar">
       <a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request' dispatching.pk %}?back={{ back|urlencode }}">View request</a>
-      {% include 'native/metadata_stop.html' with record=dispatching back=back only %}
+      {% include 'native/metadata_stop.html' with record=dispatching back=back csrf_token=csrf_token only %}
     </div>
   {% else %}<p>No request is currently dispatching.</p>{% endif %}
   <div class="metadata-dispatch-foot"><span>{% if waiting %}<a href="{% url 'metadata-requests' %}?state=queued">Queued requests waiting</a>{% else %}No requests waiting{% endif %}</span>

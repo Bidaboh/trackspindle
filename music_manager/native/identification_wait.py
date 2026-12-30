@@ -5,10 +5,11 @@ from django.db.models import F
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from . import queue
-from .models import Event, Job, ReviewDecision
+from .models import Attempt, Event, Job, ReviewDecision
 
 DELAY=timedelta(seconds=45)
 WINDOW=timedelta(minutes=5)
+WAKE_BATCH=32
 FRONTIER_WINDOWS=48
 FRONTIER_DEADLINE=timedelta(minutes=90)
 
@@ -18,14 +19,26 @@ def protected_decisions():
     from django.db.models import Q, Case, When, Value, BooleanField, Exists, OuterRef, CharField
     from django.db.models.functions import Cast
     from django.db.models.fields.json import KeyTextTransform
-    routine = Q(decision__action__in=['retry','reconsider','automatic_reconsider'])
+    from .identity_progress import RETRY_STATES
+    base=Q(decision__action__in=['retry','reconsider','automatic_reconsider'])
+    resumed=Q(decision__action='queue_retry',decision__version=2)
+    earlier=ReviewDecision.objects.filter(review_id=OuterRef('review_id'),pk__lt=OuterRef('pk'),
+        actor__isnull=True,decision__action='retry_outcome',decision__version=2,
+        decision__outcome__in=list(RETRY_STATES.values())).alias(
+            linked_id=KeyTextTransform('retry_event','decision'),
+            prior_label=KeyTextTransform('outcome','decision')).filter(
+                linked_id=KeyTextTransform('previous_retry_event',OuterRef('decision')),
+                prior_label=KeyTextTransform('prior_outcome',OuterRef('decision')))
+    routine=base | (resumed & Exists(earlier))
     # Only a generated result linked to a prior request on this very review
     # is bookkeeping. Never trust an action string as proof of origin.
-    paired = ReviewDecision.objects.filter(routine,review_id=OuterRef('review_id'),
+    paired = ReviewDecision.objects.filter(base | resumed,review_id=OuterRef('review_id'),
         pk__lt=OuterRef('pk')).alias(event_text=Cast('pk',CharField())).filter(
             event_text=KeyTextTransform('retry_event',OuterRef('decision')))
-    result = Q(actor__isnull=True,decision__action='retry_outcome',
-               decision__outcome__in=['Pending','Recovered','Automatic']) & Exists(paired)
+    allowed=Q(decision__outcome__in=['Pending','Recovered','Automatic'])
+    for state,outcome in RETRY_STATES.items():
+        allowed |= Q(decision__version=2,decision__job_state=state,decision__outcome=outcome)
+    result = Q(actor__isnull=True,decision__action='retry_outcome') & allowed & Exists(paired)
     # CASE defaults to protected even for SQL NULL from a missing JSON key.
     return ReviewDecision.objects.alias(routine_event=Case(
         When(routine | result,then=Value(True)),default=Value(False),
@@ -43,16 +56,48 @@ def enabled(job, config):
             and config.get('IDENTIFY_PROFILE')!='review')
 
 
+def _active_peers(kind, scope):
+    return Job.objects.filter(identification_scope=scope,
+        kind=kind,state__in=('queued','running'),location__present=True,
+        generation=F('location__generation'),signature=F('location__signature')
+    ).exclude(result__has_key='album_wait').exclude(step='waiting_for_identity_search')
+
+
 def pending(job):
     # Do not wait on other deferred jobs. Initial adoption cannot wait on a
     # nonblocking job that the queue would hold until initial adoption drains.
-    peers=Job.objects.filter(identification_scope=job.identification_scope,
-        kind=job.kind,state__in=('queued','running'),location__present=True,
-        generation=F('location__generation'),signature=F('location__signature')
-    ).exclude(pk=job.pk).exclude(result__has_key='album_wait').exclude(step='waiting_for_identity_search')
+    peers=_active_peers(job.kind, job.identification_scope).exclude(pk=job.pk)
     if job.kind=='adopt' and job.blocking_adoption:
         peers=peers.filter(blocking_adoption=True)
     return peers.exists()
+
+
+@transaction.atomic
+def wake_album_waiters(kind, scope):
+    """Advance only the next poll. Admission and still_waiting recheck current work."""
+    from django.db.models import Exists, OuterRef, Q
+    now = timezone.now()
+    # Both subqueries use the same indexed scope, independent of the individual
+    # waiter. A parked row already excludes itself from the peer set.
+    peers = _active_peers(kind, scope)
+    resolved = Q(~Exists(peers))
+    if kind == 'adopt':
+        resolved |= Q(~Exists(peers.filter(blocking_adoption=True)), blocking_adoption=True)
+    # A failed attempt can leave the old step and album marker behind. Never
+    # shorten a retry or cooldown based on those fields alone.
+    parked = Attempt.objects.filter(job_id=OuterRef('pk'), number=OuterRef('attempts'),
+                                    outcome='album_wait', finished_at__isnull=False)
+    waiters = Job.objects.filter(resolved, Exists(parked), kind=kind, identification_scope=scope,
+        state='queued', step='waiting_for_album', result__has_key='album_wait',
+        token__isnull=True, worker='', error='', available_at__gt=now)
+    # Discovery exclusions can reschedule a job without creating an attempt.
+    # Only advance the exact poll we set. Older, busy and excess rows keep
+    # their ordinary timed fallback.
+    rows = waiters.select_for_update(skip_locked=True).values_list(
+        'pk', 'available_at', 'result__album_wait__poll_at')[:WAKE_BATCH]
+    ids = [pk for pk, scheduled, poll in rows if scheduled.isoformat() == poll]
+    if ids:
+        Job.objects.filter(pk__in=ids).update(available_at=now, updated_at=timezone.now())
 
 
 PASS_REASONS = ('disabled','already_waited','incomplete','conflicting','protected','waiting','no_pending_peers')
@@ -77,6 +122,7 @@ def should_defer(job,config,summary):
 
 def park(row,deadline):
     row.available_at=min(deadline,timezone.now()+DELAY)
+    row.result['album_wait']['poll_at']=row.available_at.isoformat()
     row.retry_baseline=min(row.attempts,row.retry_baseline+1)
     row.worker=''
     row.step='waiting_for_album'
@@ -107,6 +153,22 @@ def still_waiting(job,config):
     return True
 
 
+@transaction.atomic
+def yield_before_lookup(job):
+    """Resume from verified audio through ordinary admission, without spending a retry."""
+    row = queue.owned(job)
+    if (row.kind != 'raw' or row.attempts != 1 or row.step != 'audio_analyzed'
+            or row.progress != 60 or not row.result.get('analysis', {}).get('sha256')):
+        raise ValueError('No fresh audio checkpoint for scheduling')
+    row.step = 'waiting_for_slot'
+    row.worker = ''
+    row.available_at = timezone.now() + timedelta(seconds=2)
+    row.retry_baseline = min(row.attempts, row.retry_baseline + 1)
+    Event.objects.create(job=row, kind='provider_slot_wait',
+                         message='Resuming from verified audio after MusicBrainz contention')
+    queue.finish_locked(row, 'queued', attempt_outcome='provider_wait')
+
+
 def retry_provider(row, review, config, data):
     """Only park unresolved work. Keep the protected source and completed analysis."""
     summary=data.get('album_context',{})
@@ -120,13 +182,22 @@ def retry_provider(row, review, config, data):
     if not provider:
         return False
     count=row.result.get('provider_retries',0)
-    shared = provider == 'musicbrainz' and summary.get('shared_cooldown')
+    wait=(acoustic if provider=='acoustid' else summary).get('provider_wait') or {}
+    deadline=None
+    if isinstance(wait,dict) and wait.get('provider')==provider:
+        try:
+            deadline=parse_datetime(wait.get('until',''))
+        except (TypeError,ValueError,OverflowError):
+            pass
+        if deadline and timezone.is_naive(deadline):
+            deadline=None
+    shared = bool(deadline and wait.get('requested') is False)
     if not shared and count>=config['PROCESSING_MAX_RETRIES']:
         return False
     now=timezone.now()
     from .models import ProviderLimit
     until=ProviderLimit.objects.filter(pk=provider).values_list('next_request',flat=True).first()
-    row.available_at=max(until or now,now+timedelta(seconds=min(300,15*2**min(count,5))))
+    row.available_at=max(until or now,deadline or now,now+timedelta(seconds=min(300,15*2**min(count,5))))
     review.state='retrying'
     review.save(update_fields=['state','updated_at'])
     if not shared:
@@ -136,8 +207,8 @@ def retry_provider(row, review, config, data):
     row.worker=''
     row.retry_baseline=min(row.attempts,row.retry_baseline+1)
     Event.objects.create(job=row,kind='provider_retry',
-                         message='Waiting for shared MusicBrainz cooldown' if shared else 'Waiting for identification provider',
-                         data={'provider':provider,'retry':count})
+                         message='Waiting for shared provider cooldown' if shared else 'Waiting for identification provider',
+                         data={'provider':provider,'retry':count,'shared':shared,'until':row.available_at.isoformat()})
     queue.finish_locked(row,'queued',attempt_outcome='provider_wait')
     return True
 

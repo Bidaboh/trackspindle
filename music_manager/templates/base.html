@@ -1,5 +1,5 @@
 {% load static orientation tz %}{% orientation as way %}{% firstof way.section section as nav_section %}<!doctype html>
-{% get_current_timezone as refresh_zone %}<html data-refresh-zone="{{ refresh_zone }}" lang="en" data-bs-theme="light" data-layout="standard">
+{% get_current_timezone as refresh_zone %}<html data-refresh-zone="{{ refresh_zone }}" data-server-time="{% now 'U' %}" data-live-page="{% live_page %}" lang="en" data-bs-theme="light" data-layout="standard">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1,viewport-fit=cover">
 <title>{% block page_title %}{% endblock %}TrackSpindle</title><link rel="icon" type="image/svg+xml" href="{% static 'brand/trackspindle.svg' %}"><script src="{% static 'appearance.js' %}"></script><link rel="stylesheet" href="{% static 'vendor/bootstrap/bootstrap.min.css' %}"><link rel="stylesheet" href="{% static 'app.css' %}?v=trackspindle-id43">
 <link rel="stylesheet" href="{% static 'responsive.css' %}?v=id54">
@@ -7,11 +7,20 @@
 <script defer src="{% static 'accessibility.js' %}?v=at5"></script>
 <script defer src="{% static 'status-notices.js' %}?v=sf6"></script>
 <script defer src="{% static 'responsive.js' %}?v=at5"></script>
-<script defer src="{% static 'vendor/alpinejs/cdn.min.js' %}"></script><script defer src="{% static 'vendor/htmx.org/htmx.min.js' %}"></script><script defer src="{% static 'audio-preferences.js' %}"></script><script defer src="{% static 'worker-motion.js' %}?v=ak6"></script><script defer src="{% static 'confirmations.js' %}?v=cf6b"></script><script defer src="{% static 'player.js' %}?v=er3"></script><script defer src="{% static 'refresh.js' %}?v=ws10"></script><script defer src="{% static 'live-status.js' %}?v=ws10"></script><script defer src="{% static 'worker-chrome.js' %}?v=ws10"></script>{% if way %}<link rel="stylesheet" href="{% static 'orientation.css' %}?v=no6">
-<script defer src="{% static 'orientation.js' %}?v=at5"></script>{% endif %}<link rel="stylesheet" href="{% static 'recovery.css' %}?v=er6">
+<script defer src="{% static 'page-session.js' %}?v=p5d1"></script>
+<script defer src="{% static 'vendor/alpinejs/cdn.min.js' %}"></script><script defer src="{% static 'vendor/htmx.org/htmx.min.js' %}"></script><script defer src="{% static 'audio-preferences.js' %}"></script><script defer src="{% static 'worker-motion.js' %}?v=ak6"></script><script defer src="{% static 'confirmations.js' %}?v=p5d1"></script><script defer src="{% static 'player.js' %}?v=er3"></script><script defer src="{% static 'refresh.js' %}?v=p5c1"></script><script defer src="{% static 'live-status.js' %}?v=p5d1"></script><script defer src="{% static 'worker-chrome.js' %}?v=rf1"></script>{% if way %}<link rel="stylesheet" href="{% static 'orientation.css' %}?v=no6">
+<script defer src="{% static 'orientation.js' %}?v=p5d1"></script>{% endif %}<link rel="stylesheet" href="{% static 'recovery.css' %}?v=er6">
 <script defer src="{% static 'recovery.js' %}?v=er1"></script><link rel="stylesheet" href="{% static 'confirmations.css' %}?v=cf6"><link rel="stylesheet" href="{% static 'status-notices.css' %}?v=lr6"><link rel="stylesheet" href="{% static 'actionable-tables.css' %}?v=at6">
-<script defer src="{% static 'actionable-tables.js' %}?v=at6"></script></head>
+<script defer src="{% static 'actionable-tables.js' %}?v=p5d1"></script></head>
 <body><a class="skip-link" href="#main-content">Skip to content</a><div id="ak-jumps" role="navigation" aria-label="Jump to page controls" hidden></div>
+{% if user.is_authenticated %}
+<section id="session-ended" class="detail-panel m-3" role="alert" tabindex="-1" hidden>
+  <h1 class="h4">Your sign-in changed</h1>
+  <p>Live updates stopped. Open a fresh page before acting. Unsaved edits stay out of the new session.</p>
+  <a class="dashboard-button" href="{% url 'dashboard' %}">Open dashboard</a>
+  <a class="dashboard-button" href="{% url 'login' %}">Sign in</a>
+</section>
+{% endif %}
 <div id="ak-status" class="visually-hidden" role="status" aria-atomic="true"></div><header><a class="brand" href="/"><img width="42" height="42" src="{% static 'brand/trackspindle-light.svg' %}" alt=""> <span>TrackSpindle</span></a>{% if user.is_authenticated %}<button class="rm-menu" type="button" aria-haspopup="dialog" aria-controls="rm-directory">☰ Menu</button>{% endif %}<div class="actions">{% if user.is_authenticated %}<a class="header-worker-status" href="{% url 'workers' %}" data-live-url="/workers/live/" data-count-url="{% url 'live-counts' %}" data-worker-chrome="{% url 'worker-chrome' %}" aria-label="Worker Manager status"><span aria-hidden="true">◉</span> <span data-overall-workers>Checking workers…</span> <small data-count-health title="Live connection status">Checking counts…</small></a>{% endif %}
 <div id="appearance-options" class="appearance-options" hidden>
 <label>Appearance <select id="appearance-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>

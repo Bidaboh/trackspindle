@@ -3,15 +3,17 @@ from collections import Counter
 
 from django import forms
 from django.contrib.auth.decorators import login_required
-from django.core.paginator import Paginator
+from django.db.models import F
 from django.http import HttpResponseForbidden
 from django.shortcuts import render
+from django.utils import timezone
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_safe
 
 from . import diagnostics, identification_policy as policy
 from .decision_checks import acoustic_requirement, combined_trial, measured, profile_trial, recommended_trial, score_trial, timing_change
-from .diagnostic_views import Filters, cohorts
+from .diagnostic_views import Filters, canonical, cohorts
+from .library_browse import library_page
 from .models import Job, ReviewCandidate, ReviewDecision
 from .review_comparison import RANKING
 
@@ -86,20 +88,64 @@ def timing(facts, params):
         return 'Incomplete comparison'
 
 
-def profile_result(facts, first, params, automatic):
-    legacy = first.gates if first else None
-    result = profile_trial(facts.get('replay'), legacy, params['proposed'], automatic)
-    if not legacy or result[0] != 'Partial history':
-        return result
-    # Legacy GateInput can illustrate the proposed profile only. The stage at which
-    # the job stopped, settings and original placement guards cannot be inferred.
-    try:
-        config = {**policy.snapshot({}), 'IDENTIFY_PROFILE':params['proposed']}
-        reason = policy.review_reason(config, **legacy)
-        return ('Partial hold' if reason else 'Partial pass',
-                reason or 'Only the profile check passed under default settings.', None)
-    except (KeyError, TypeError, AttributeError, ValueError, IndexError):
-        return 'Unavailable', 'Incompatible legacy profile inputs.', None
+# Schema 1 stores sparse flags. Read only positive observations, never infer
+# that an omitted field was false or that withdrawing it changes the outcome.
+DEPENDENCY_FLAGS = {
+    'album_supported': 'Independent album timing',
+    'whole_release_total': 'Album-wide count',
+    'single_without_hit': 'Single without acoustic hit',
+    'short_track_exact': 'Short track with exact placement',
+    'repeated_guest': 'Repeated guest credit',
+    'remix_exception': 'Remix description',
+    'structured_version_exception': 'Structured version wording',
+    'country_equivalent': 'Country equivalence',
+    'domestic_equivalent': 'Same-country edition equivalence',
+    'year_equivalent': 'Dates in the same year',
+    'release_event_date': 'Release event date',
+    'dateless_exact': 'Exact placement without a date',
+    'album_member_exception': 'Album credit member',
+    'album_hint_colon': 'Album title punctuation',
+    'shared_resolution': 'Shared acoustic match resolved',
+    'isrc_set_match': 'Multiple recording codes matched',
+}
+
+
+def recorded_dependencies(facts, engine):
+    """Only read evidence for the original automatic proposal."""
+    lead = obj(facts.get('lead'))
+    requirements = obj(facts.get('requirements'))
+    if (type(engine) is not int or not 54 <= engine <= 71
+            or type(facts.get('schema')) is not int or facts['schema'] != 1):
+        return []
+    sources = [lead, requirements]
+    replay = obj(facts.get('replay'))
+    gates = obj(replay.get('gates'))
+    if (type(replay.get('version')) is int and replay['version'] == 1
+            and replay.get('stage') == 'passed'):
+        option = obj(gates.get('option'))
+        if engine == 71 and gates.get('version') == 2:
+            sources.append(option)
+        elif (engine == 70 and gates.keys() == {'option','data','summary'}
+              and isinstance(gates['data'],dict) and isinstance(gates['summary'],dict)
+              and 'version' not in option):
+            # This unversioned projection stored three provider exceptions
+            # missing from the lead. Never use it to rerun a profile.
+            saved = replay.get('placement')
+            key = placement(lead)
+            if (key and key[0] == 'provider' and isinstance(saved, (list, tuple))
+                    and tuple(saved) == key == placement(option)
+                    and not option.get('local_track_id') and 'provider_link' not in option):
+                sources.append({k:option.get(k) for k in (
+                    'credit_exception','album_member_exception','album_hint_colon')})
+    labels = [label for key, label in DEPENDENCY_FLAGS.items()
+              if any(source.get(key) is True for source in sources)]
+    if any(source.get('credit_exception') in ('partial', 'equivalent') for source in sources):
+        labels.append('Corroborated artist credit')
+    if engine >= 63:
+        scopes = obj(facts.get('evidence_dimensions')).get('scopes')
+        if isinstance(scopes, list) and 'distinct_slot_comparison' in scopes:
+            labels.append('Distinct competing edition slot')
+    return labels
 
 
 def report(records, params):
@@ -115,7 +161,7 @@ def report(records, params):
                   'pk','result__review_id','result__analysis__album_context__acoustic_comparison',
                   'result__analysis__acoustid')}
     rows = []
-    totals = {name:Counter() for name in ('Profile check','Combined evidence','Without exceptions','Recording timing','Score scenario','Manual comparison','Require complete lookup')}
+    totals = {name:Counter() for name in ('Profile check','Combined evidence','Recorded exceptions and support','Recording timing','Score scenario','Manual comparison','Require complete lookup')}
     for event in records:
         row = event.review if manual else event
         facts = obj(row.diagnostic)
@@ -127,7 +173,8 @@ def report(records, params):
             proof, raw = linked[row.job_id,str(row.pk)]
             facts = dict(comparison=proof, acoustic=evidence(raw)['scores'])
             source = 'Linked pending analysis'
-        status, detail, proposal = profile_result(facts, row if first else None, params, automatic)
+        status, detail, proposal = profile_trial(
+            facts.get('replay'), row.gates if first else None, params['proposed'], automatic)
         timing_result = timing(facts, params)
         trial = combined_trial(facts, timing_result, params['proposed'])
         if quick:
@@ -141,19 +188,14 @@ def report(records, params):
         territory = facts.get('territory_check')
         if territory:
             details.append('Country comparison · ' + str(territory).replace('_',' '))
-        # A stricter counterfactual withdraws individual exceptions from saved
-        # decisions. No inference about alternative candidates or older data.
         if automatic:
-            dependencies = [label for key,label in (
-                ('album_supported','Independent album timing'),
-                ('whole_release_total','Album-wide count'), ('single_without_hit','Single without acoustic hit'),
-                ('repeated_guest','Repeated guest credit'), ('remix_exception','Remix description'))
-                if saved.get(key) is True]
-            if territory == 'equivalent' and saved.get('country_equivalent') is True:
-                dependencies.append('Country equivalence')
+            dependencies = recorded_dependencies(facts, row.diagnostic_engine)
             if dependencies:
-                details.append('Would require review without · ' + ', '.join(dependencies))
-                totals['Without exceptions'].update(dependencies)
+                details.append('Recorded · ' + ', '.join(dependencies))
+            else:
+                dependencies = ['Cannot assess from saved flags']
+                details.append('Exceptions · ' + dependencies[0])
+            totals['Recorded exceptions and support'].update(dependencies)
         totals['Profile check'][status] += 1
         totals['Recording timing'][timing_result] += 1
         lookup = acoustic_requirement(row.acoustic) if automatic else ''
@@ -188,6 +230,7 @@ def report(records, params):
                     matches.append('No comparable proposal')
                 totals['Manual comparison'].update(matches)
         rows.append(dict(lookup=lookup,job=row.job_id, date=event.created_at, source=source,
+                         adoption=first and row.job_kind == 'adopt',
                          engine=row.diagnostic_engine, original=row.route if first else
                          'Manual approval' if manual else 'Pending review',
                          reason=row.reason, result=status, detail=detail, timing=timing_result,
@@ -204,7 +247,7 @@ def report(records, params):
 def simulation(request):
     if not request.user.is_staff:
         return HttpResponseForbidden()
-    quick = request.GET.get('preset') == 'recommended' or not (set(request.GET)-{'page'})
+    quick = request.GET.get('preset') == 'recommended' or not (set(request.GET)-{'page','cursor','recount'})
     options = {} if quick else request.GET.dict()
     form = Simulation({'source':'raw','population':'pending','proposed':'balanced',
                        'maximum':250,'advantage':1000,'minimum':99,'size':100, **options})
@@ -213,7 +256,7 @@ def simulation(request):
         return render(request,'native/simulation.html',context,status=400)
     params = form.cleaned_data
     _, first, cases = cohorts(params)
-    cases = cases.exclude(reason__startswith='Quality').exclude(diagnostic_code='QUALITY_REVIEW')
+    cases = cases.filter(purpose='identity')
     population = params['population']
     if population == 'manual':
         query = ReviewDecision.objects.filter(review_id__in=cases.values('pk'),actor_id__isnull=False,
@@ -221,8 +264,16 @@ def simulation(request):
     elif population == 'pending':
         query = cases.filter(state='pending')
     else:
+        first = first.annotate(job_kind=F('job__kind'))
         query = first.exclude(route='Review') if population=='success' else first
-    page = Paginator(query.order_by('-created_at','-pk'),params['size']).get_page(request.GET.get('page'))
-    rows, totals = report(list(page),dict(params,recommended=quick))
-    return render(request,'native/simulation.html',dict(context,page=page,rows=rows,totals=totals,
+    filters = {**params, **canonical(params), 'timezone': timezone.get_current_timezone_name()}
+    if quick:
+        filters['preset'] = 'recommended'
+    # Leave the session untouched. An independent count is opt-in and is not
+    # carried to the next page or used as the denominator for page results.
+    context.update(library_page(request, query, ('-created_at','pk'), filters, count=False))
+    if request.GET.get('recount') == '1':
+        context['matching'] = query.count()
+    rows, totals = report(context['page'].object_list,dict(params,recommended=quick))
+    return render(request,'native/simulation.html',dict(context,rows=rows,totals=totals,
                   ranked=not quick and population in ('manual','pending'),manual=population=='manual'))

@@ -2,7 +2,7 @@
 from collections import Counter
 from datetime import timedelta
 from django.utils import timezone
-from .album_context import digest
+from .identification_evidence import digest
 from .models import ProviderCache
 from . import matching
 
@@ -23,6 +23,11 @@ def compare(rows,slots,tolerance):
                 if len(candidates)!=1:
                     continue
                 j=candidates[0]
+                medium,track=slots[j]
+                if (row.get('ambiguous') or row.get('tag_conflict')
+                        or row.get('disc') and str(medium)!=row['disc']
+                        or number and number.upper() not in (key,str(track['position']))):
+                    continue
             else:
                 if not (number.isdecimal() and disc.isdecimal() and max(len(number),len(disc))<8):
                     continue
@@ -62,7 +67,12 @@ def compare(rows,slots,tolerance):
         d,t=slots[j]
         # Alternate interpretations only guide assignment. Embedded claims
         # still face the independent placement and conflict checks.
-        if name!='disc' and not rows[i].get('tag_disc'):
+        if name=='side':
+            # Only fill a missing numerical position. Preserve embedded
+            # track and disc claims for the independent assignment checks.
+            if not rows[i].get('tag_position') and not rows[i].get('position'):
+                revised[i]=dict(rows[i],disc=str(d),position=str(t['position']))
+        elif name!='disc' and not rows[i].get('tag_disc'):
             revised[i]=dict(rows[i],disc=str(d),position=str(t['position']))
     return revised,summary
 
@@ -73,10 +83,15 @@ def matrix(rows,release,slots,tolerance,edge):
     # Same album, different worker focus. Reuse only identical evidence
     # snapshots. Restore focus order before solving or comparing margins.
     keys=[digest(row) for row in rows]
-    key=digest('album-edges-v4',sorted(keys),release,tolerance)
+    # Sort object keys recursively, including JSONB round trips. Only the
+    # worker focus may move. Track order and evidence arrays are meaningful.
+    key=digest(['album-edges-v6',sorted(keys),release,tolerance,
+                [(disc,track['id']) for disc,track in slots]])
     cached=ProviderCache.objects.filter(pk=key,provider='album-local',
         expires_at__gt=timezone.now()).values_list('response',flat=True).first()
-    if cached and all(k in cached and len(cached[k])==len(slots) for k in keys):
+    if (isinstance(cached,dict) and set(cached)==set(keys)
+            and all(isinstance(cached[k],list) and len(cached[k])==len(slots)
+                    and all(type(v) is int and v>=0 for v in cached[k]) for k in keys)):
         return [cached[k] for k in keys]
     weights=[[edge(row,release,s,tolerance) for s in slots] for row in rows]
     if len(rows)*len(slots)<=50000:

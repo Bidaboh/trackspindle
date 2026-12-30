@@ -3,6 +3,7 @@ from collections import Counter
 from django.db.models import Count
 from . import matching
 from .models import IdentificationOutcome, StatisticsDirty, Review
+from .decision_checks import GATE_FIELDS, GATE_VERSION, REPORT_FIELDS, profile_inputs
 
 FIELDS = ('title','artist','album','albumartist','date','discnumber','tracknumber','releasecountry')
 LABELS = ('Title','Artist','Album','Album artist','Date','Disc','Track','Country')
@@ -67,6 +68,12 @@ def diagnose(data, options, reason, summary):
 def record(row, choice=None, track_id=None):
     # Caller holds the owned job lock. Human approvals and quality decisions
     # never replace an earlier observation.
+    # A retry is already a successor. An absent legacy first decision must
+    # stay unknown rather than being reconstructed from a later outcome.
+    from .models import ReviewDecision
+    if ReviewDecision.objects.filter(review__job=row,decision__action__in=(
+            'retry','reconsider','automatic_reconsider','queue_retry','retry_outcome')).exists():
+        return
     data=row.result.get('analysis') or {}
     group=data.get('album_context') or {}
     diagnostics=group.get('diagnostics')
@@ -136,10 +143,8 @@ def revision(row, track_id):
 
 def gate_input(option, data, summary):
     """Keep the final decision inputs without audio, provider payloads or tag values."""
-    candidate={key:option.get(key) for key in ('local_track_id','title_relation','version_conflict','assessment','explicit_ids','placement_match','edition_match',
-                                                'track_id','release_id','credit_exception','incomplete_artist_ids',
-                                                'domestic_equivalent','whole_release_total','short_track_exact','single_without_hit','remix_exception','isrc_set_match','isrc_corroborated',
-                                                'explicit_recording','acoustic_class','shared_resolution','acoustic_block')}
+    candidate={key:option.get(key) for key in GATE_FIELDS}
+    candidate['structured_version_exception']=bool(option.get('structured_version_exception'))
     candidate['filename_conflicts']=bool(option.get('filename_conflicts'))
     from .identification_policy import source_path_conflict
     source=dict(filename=dict(conflicts=source_path_conflict(option, data)),
@@ -149,31 +154,39 @@ def gate_input(option, data, summary):
     match=next((r for r in reports if r.get('release')==candidate['release_id']),None)
     editions=[]
     if match:
-        editions.append({k:match.get(k) for k in ('release','focus','incomplete','tied','competing',
-            'rank','isolated','collisions','order_breaks','coverage','margin','separation','country_resolved','excluded_by')})
+        editions.append({k:match.get(k) for k in REPORT_FIELDS})
         if 'distinct_separation' in match:
             editions[0]['distinct_separation'] = match['distinct_separation']
     if len(reports)>len(editions):
         editions.append({'release':'other','incomplete':True})
-    return dict(option=candidate,data=source,summary=dict(editions=editions,context_limited=bool(summary.get('context_limited')),
+    return dict(version=GATE_VERSION,option=candidate,data=source,summary=dict(editions=editions,context_limited=bool(summary.get('context_limited')),
         incomplete=bool(summary.get('incomplete')),conflicts=bool(summary.get('conflicts'))))
 
 
 def compare_profiles(config, facts):
     from . import identification_policy as policy
-    return {label:policy.review_reason({**config,'IDENTIFY_PROFILE':key},**facts)
-            for key,label in policy.CHOICES['IDENTIFY_PROFILE'].items()}
+    inputs = profile_inputs(facts)
+    if inputs is None:
+        return None
+    try:
+        return {label:policy.review_reason({**config,'IDENTIFY_PROFILE':key},**inputs)
+                for key,label in policy.CHOICES['IDENTIFY_PROFILE'].items()}
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        return None
 
 
 def recent_profiles():
     from .configuration import effective
     from . import identification_policy as policy
     config=effective()
-    totals={label:[0,0,0] for label in policy.CHOICES['IDENTIFY_PROFILE'].values()}
+    totals={label:[0,0,0,0] for label in policy.CHOICES['IDENTIFY_PROFILE'].values()}
     for facts,route in IdentificationOutcome.objects.order_by('-created_at','job').values_list('gates','route')[:500]:
-        if not facts:
+        comparisons = compare_profiles(config,facts)
+        if comparisons is None:
+            for counts in totals.values():
+                counts[3] += 1
             continue
-        for label,reason in compare_profiles(config,facts).items():
+        for label,reason in comparisons.items():
             counts=totals[label]
             counts[0]+=1
             counts[1]+=int(not reason and route=='Review')
@@ -183,15 +196,21 @@ def recent_profiles():
 
 def preview(before, after):
     from . import identification_policy as policy
-    counts=Counter(total=0,measured=0,passed=0,additional=0,held=0)
+    counts=Counter(total=0,measured=0,passed=0,additional=0,held=0,unavailable=0)
     sample=IdentificationOutcome.objects.order_by('-created_at','job').values_list('gates','route')[:500]
     for facts,route in sample:
         counts['total']+=1
-        if not facts:
+        inputs = profile_inputs(facts)
+        if inputs is None:
+            counts['unavailable'] += 1
+            continue
+        try:
+            old=policy.review_reason(before,**inputs)
+            new=policy.review_reason(after,**inputs)
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+            counts['unavailable'] += 1
             continue
         counts['measured']+=1
-        old=policy.review_reason(before,**facts)
-        new=policy.review_reason(after,**facts)
         counts['passed']+=int(not new)
         counts['additional']+=int(bool(old) and not new and route=='Review')
         counts['held']+=int(not old and bool(new))

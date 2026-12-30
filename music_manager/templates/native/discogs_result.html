@@ -1,7 +1,7 @@
 {% if error %}<p class="alert alert-warning">{{ error }}</p>
 {% elif release %}
 <h3 class="h5">{{ artist }} — {{ release.title }} · {{ release.country }} {{ release.year }}</h3>
-<p><a href="https://www.discogs.com/release/{{ release.id }}" target="_blank" rel="noopener noreferrer">Data provided by Discogs.</a></p>
+<p>Discogs release #{{ release.id }} · <a href="https://www.discogs.com/release/{{ release.id }}" target="_blank" rel="noopener noreferrer">Data provided by Discogs.</a></p>
 {% if editions %}
 {% if not aligned %}<p class="alert alert-warning">At least one edition has different counts, positions or layouts, or uses nonnumeric labels. Unaligned columns follow listed order only. Check sides, discs and bonus tracks manually.</p>
 {% elif agreement %}<p class="alert alert-info">All listed titles agree with MusicBrainz release {{ agreement }}. Check edition details before approving. Title agreement alone cannot establish identity.</p>

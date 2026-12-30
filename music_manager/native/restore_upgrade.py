@@ -6,10 +6,8 @@ is eligible for automatic removal. Crash leftovers are reported, not guessed.
 """
 from contextlib import contextmanager
 import os
-from pathlib import Path
-import logging
+import hashlib
 import sys
-import tempfile
 import uuid
 from urllib.parse import urlsplit,urlunsplit
 import psycopg
@@ -40,8 +38,8 @@ def release_created(db,name,oid):
 
 
 @contextmanager
-def prepared_archive(archive,data,config,event,progress):
-    from . import backups, space
+def prepared_archive(archive,data,config,event,progress,persist):
+    from . import archive_io, backups, space
     schema=backups.require_supported(data)
     if schema==backups.SCHEMA:
         yield archive
@@ -60,67 +58,77 @@ def prepared_archive(archive,data,config,event,progress):
     # At least room for another compressed archive; PostgreSQL storage must
     # separately have room for scratch data, indexes and the live transaction.
     space.require(folder,data['size'],config)
-    fd,name=tempfile.mkstemp(prefix='.upgrade-',suffix='.dump',dir=folder)
-    os.close(fd);tmp=Path(name)
-    created=False
-    oid=None
-    try:
-        event.details={**event.details,'temporary_database':scratch,'temporary_archive':tmp.name,'source_schema':schema,
-                       'target_schema':backups.SCHEMA,'phase':'Creating isolated restore database'}
-        event.save(update_fields=['details','updated_at'])
-        progress('Creating isolated restore database')
-        with db_connection(live) as db:
-            try:
-                db.execute(sql.SQL('CREATE DATABASE {} TEMPLATE template0').format(sql.Identifier(scratch)))
-            except psycopg.errors.InsufficientPrivilege as exc:
-                raise ValueError('Earlier-schema restore needs PostgreSQL CREATEDB privilege; live catalog unchanged') from exc
-            created=True
-            oid=db.execute('SELECT oid FROM pg_database WHERE datname=%s',(scratch,)).fetchone()[0]
-        event.details={**event.details,'temporary_oid':oid}
-        event.save(update_fields=['details','updated_at'])
-        progress('Restoring older backup into isolated database')
-        backups.command(['pg_restore','--dbname',scratch,'--exit-on-error','--single-transaction',
-                         '--no-owner','--no-privileges'],env=backups.pg_env(scratch),stdin=archive)
-        if applied(scratch)!=required:
-            raise ValueError('Archive migration history differs from its signed schema or installed Django version')
-        progress('Applying native schema migrations in isolated database')
-        url=urlsplit(os.environ['DATABASE_URL'])
-        env={**os.environ,'DATABASE_URL':urlunsplit(url._replace(path='/'+scratch))}
-        # The command uses a separate process and connection configuration;
-        # the supervisor's Django connection still points at the live DB.
-        backups.command([sys.executable,'manage.py','migrate','--noinput'],env=env)
-        if applied(scratch)!=expected:
-            raise ValueError('Upgraded migration history does not match the running application')
-        # Keep restored accounts/settings and all historical records; normal
-        # transactional install handles pause/reconcile and maintenance state.
-        progress('Exporting migrated native database')
-        backups.command(['pg_dump','--format=custom','--no-owner','--no-privileges','--file',str(tmp)],env=backups.pg_env(scratch))
-        with tmp.open('rb') as stream:os.fsync(stream.fileno())
-        space.require(folder,0,config)
-        if tmp.stat().st_size<=0:raise ValueError('Migrated archive is empty')
-        # Drop only our own created scratch database, before touching live
-        # contents. No FORCE and no wildcard deletion.
-        progress('Releasing isolated restore database')
-        with db_connection(live) as db:
-            release_created(db,scratch,oid)
+    with archive_io.private_stage(folder, upgrade=True) as (stage, upgraded):
         created=False
-        event.details={**event.details,'temporary_database_released':True,'phase':'Migrated archive ready'}
-        event.save(update_fields=['details','updated_at'])
-        with tmp.open('rb') as upgraded:
+        oid=None
+        try:
+            event.details={**event.details,'temporary_database':scratch,'temporary_archive':stage.name,'source_schema':schema,
+                           'target_schema':backups.SCHEMA,'phase':'Creating isolated restore database'}
+            persist()
+            progress('Creating isolated restore database')
+            with db_connection(live) as db:
+                try:
+                    db.execute(sql.SQL('CREATE DATABASE {} TEMPLATE template0').format(sql.Identifier(scratch)))
+                except psycopg.errors.InsufficientPrivilege as exc:
+                    raise ValueError('Earlier-schema restore needs PostgreSQL CREATEDB privilege; live catalog unchanged') from exc
+                created=True
+                oid=db.execute('SELECT oid FROM pg_database WHERE datname=%s',(scratch,)).fetchone()[0]
+            event.details={**event.details,'temporary_oid':oid}
+            persist()
+            progress('Restoring older backup into isolated database')
+            backups.command(['pg_restore','--dbname',scratch,'--exit-on-error','--single-transaction',
+                             '--no-owner','--no-privileges'],env=backups.pg_env(scratch),stdin=archive)
+            if applied(scratch)!=required:
+                raise ValueError('Archive migration history differs from its signed schema or installed Django version')
+            progress('Applying native schema migrations in isolated database')
+            url=urlsplit(os.environ['DATABASE_URL'])
+            env={**os.environ,'DATABASE_URL':urlunsplit(url._replace(path='/'+scratch))}
+            # The command uses a separate process and connection configuration;
+            # the supervisor's Django connection still points at the live DB.
+            backups.command([sys.executable,'manage.py','migrate','--noinput'],env=env)
+            if applied(scratch)!=expected:
+                raise ValueError('Upgraded migration history does not match the running application')
+            # Keep restored accounts/settings and all historical records; normal
+            # transactional install handles pause/reconcile and maintenance state.
+            phase='Exporting migrated native database'
+            progress(phase)
+            connections.close_all()
+            stage.check_folder()
+            stage.check(links=1)
+            size,checksum=archive_io.export_dump(upgraded,folder,config,backups.pg_env(scratch),progress,phase)
+            # Verify the actual stream retained for pg_restore. Never reopen the name.
+            stamp=backups.file_stamp(stage.check(links=1))
+            upgraded.seek(0)
+            digest=hashlib.sha256()
+            count=0
+            while chunk:=upgraded.read(archive_io.BLOCK):
+                count+=len(chunk)
+                if count>size:raise ValueError('Migrated archive grew during read-back')
+                digest.update(chunk)
+                progress('Checking migrated native database',count,size)
+            if count!=size or digest.hexdigest()!=checksum:
+                raise ValueError('Migrated archive differs from the completed export')
+            upgraded.seek(0)
+            # Drop only our own created scratch database, before touching live
+            # contents. No FORCE and no wildcard deletion.
+            progress('Releasing isolated restore database')
+            with db_connection(live) as db:
+                release_created(db,scratch,oid)
+            created=False
+            event.details={**event.details,'temporary_database_released':True,'phase':'Migrated archive ready'}
+            persist()
+            stage.check_folder()
+            if backups.file_stamp(stage.check(links=1))!=stamp:
+                raise ValueError('Migrated archive changed after export')
             yield upgraded
-    finally:
-        if created:
-            try:
-                with db_connection(live) as db:
-                    release_created(db,scratch,oid)
-                event.details={**event.details,'temporary_database_released':True}
-                event.save(update_fields=['details','updated_at'])
-            except Exception:
-                # The event already names the exact temporary database.
-                # An operator can inspect it; never delete another database.
-                pass
-        try:tmp.unlink(missing_ok=True)
-        except OSError:
-            # Do not turn a successful live commit into a reported restore
-            # failure because a private scratch archive could not be removed.
-            logging.getLogger(__name__).warning('Temporary upgraded archive remains: %s',tmp.name)
+        finally:
+            if created:
+                try:
+                    with db_connection(live) as db:
+                        release_created(db,scratch,oid)
+                    event.details={**event.details,'temporary_database_released':True}
+                    persist()
+                except Exception:
+                    # The event already names the exact temporary database.
+                    # An operator can inspect it; never delete another database.
+                    pass

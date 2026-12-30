@@ -10,6 +10,10 @@
 {% if plan %}
 <section class="detail-panel">
 <h2>{% if plan.scope.kind == 'discovery' %}Artist release search{% else %}{{ plan.scope.kind|capfirst }}{% endif %} · {{ plan.state|capfirst }}</h2>
+{% if plan.state == 'held' %}
+<p>Database restore held this plan. Its previous state was {{ plan.scope.restored_from }}. The files and selection may have changed. Pending cases will stay in this record without being queued. Existing jobs remain in Queue.</p>
+<p>After permanent inventory finishes, check the cases in <a href="{% url 'reviews' %}">Reviews</a> and start a fresh preview for the ones you still want to reconsider.</p>
+{% endif %}
 {% if plan.scope.kind == 'discovery' %}<p>Earlier raw reviews with no candidates or limited discovery results. The preview uses saved evidence. Confirmation starts normal identification. The artist lookup runs only if the main search still finds no releases and the tags support a search.</p>{% endif %}
 <p>{{ page.paginator.count }} examined · {{ plan.total }} initially in scope · {{ plan.policy.IDENTIFY_PROFILE }} profile</p>
 {% if plan.scope.filters %}<p>{{ plan.scope.filters.kind|default:"All types" }} · {{ plan.scope.filters.q|default:"All paths" }}{% if plan.scope.filters.topic %} · Review focus {{ plan.scope.filters.topic }}{% endif %}</p>{% endif %}
@@ -25,7 +29,7 @@
 <section class="detail-panel"><div class="table-responsive"><table class="table">
 {% if plan %}<thead><tr><th>Original case</th><th>Estimate</th><th>Queue action</th><th>Current job</th></tr></thead>
 <tbody>{% for item in page %}<tr><td class="text-break"><a href="{% url 'review' item.review_id %}">{{ item.review.job.location.relative_path }}</a></td>
-<td>{{ item.prediction }}</td><td>{{ item.state }}</td><td>{{ item.review.job.get_state_display|default:item.review.job.state }} · {{ item.review.job.step }}</td></tr>{% empty %}<tr><td colspan="4">No cases examined yet.</td></tr>{% endfor %}</tbody>
+<td>{{ item.prediction }}</td><td>{% if item.state == "changed" %}Skipped · the case, evidence or selection changed. Preview again.{% else %}{{ item.state }}{% endif %}</td><td>{{ item.review.job.get_state_display|default:item.review.job.state }} · {{ item.review.job.step }}</td></tr>{% empty %}<tr><td colspan="4">No cases examined yet.</td></tr>{% endfor %}</tbody>
 {% else %}<thead><tr><th>Started</th><th>Scope</th><th>State</th></tr></thead>
 <tbody>{% for item in page %}<tr><td><a href="{% url 'reconsider-plan' item.pk %}">{{ item.created_at }}</a></td><td>{{ item.scope.kind }} · {{ item.total }}</td><td>{{ item.state }}</td></tr>{% empty %}<tr><td colspan="3">Start a preview from Reviews or an unresolved file.</td></tr>{% endfor %}</tbody>{% endif %}
 </table></div>

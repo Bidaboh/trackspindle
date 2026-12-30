@@ -6,6 +6,7 @@ editions. Policies apply during normal processing or explicit managed updates.
 from copy import deepcopy
 import hashlib
 import json
+import re
 
 CATEGORIES = {
     'core': 'Core identification and manually confirmed metadata (always included)',
@@ -86,17 +87,67 @@ def validate_policy(value):
     return result
 
 
-def parse_form(post):
+def edit_fields(post):
+    """Read only recognized controls. Keep validation and redisplay in sync."""
+    errors = {}
+    def choice(key, choices, message):
+        values = post.getlist(key)
+        if len(values) != 1 or values[0] not in choices:
+            errors[key] = message
+            return None
+        return values[0]
+
+    categories = post.getlist('categories')
+    if any(key not in CATEGORIES for key in categories):
+        errors['categories'] = 'Select recognized metadata categories.'
+    inheritance = choice('inheritance', INHERITANCE, 'Choose how to preserve inherited tags.')
     artwork = {}
-    for kind in ARTWORK_TYPES:
+    dimensions = {str(k): k for k in DIMENSIONS}
+    for kind, label in ARTWORK_TYPES.items():
+        mode = choice(kind + '_mode', ARTWORK_MODES, f'{label} needs an embedding rule.')
+        target = choice(kind + '_dimensions', dimensions, f'{label} needs a target dimension.')
+        key = kind + '_size_kb'
+        values = post.getlist(key)
+        raw = values[0] if len(values) == 1 else ''
         try:
-            dimensions = int(post.get(kind + '_dimensions', ''))
-            size = int(post.get(kind + '_size_kb', ''))
-        except (TypeError, ValueError):
-            raise ValueError('Artwork size must be a nonnegative whole number of kB') from None
-        artwork[kind] = {'mode': post.get(kind + '_mode'), 'dimensions': dimensions, 'size_kb': size}
-    return validate_policy({'categories': post.getlist('categories'),
-                            'inheritance': post.get('inheritance'), 'artwork': artwork})
+            if not raw.isascii() or not raw.isdecimal():
+                raise ValueError()
+            size = int(raw)
+        except ValueError:
+            errors[key] = f'{label} needs a nonnegative whole number of kB.'
+            size = raw if len(raw) <= 64 and re.fullmatch(r'-?[0-9]+(?:\.[0-9]+)?', raw) else ''
+        artwork[kind] = {'mode': mode, 'dimensions': dimensions.get(target), 'size_kb': size}
+    return dict(categories=[k for k in CATEGORIES if k in categories],
+                inheritance=inheritance, artwork=artwork), errors
+
+
+def parse_form(post):
+    from django.core.exceptions import ValidationError
+    fields, errors = edit_fields(post)
+    if errors:
+        raise ValidationError(list(errors.values()))
+    return validate_policy(fields)
+
+
+def redisplay(row, post):
+    fields, errors = edit_fields(post)
+    row['redisplayed'] = True
+    row['categories_error'] = errors.get('categories')
+    row['inheritance_error'] = errors.get('inheritance')
+    for option in row['categories']:
+        option['checked'] = option['key'] in fields['categories']
+    for option in row['inheritance']:
+        option['selected'] = option['key'] == fields['inheritance']
+    for art in row['artwork']:
+        key = art['key']
+        proposal = fields['artwork'][key]
+        for name in ('mode', 'dimensions', 'size_kb'):
+            art[name + '_error'] = errors.get(key + '_' + name)
+        for option in art['modes']:
+            option['selected'] = option['key'] == proposal['mode']
+        for option in art['dimensions']:
+            option['selected'] = option['key'] == proposal['dimensions']
+        art['size'] = proposal['size_kb']
 
 
 def for_output(output, saved=None):
@@ -173,6 +224,7 @@ def settings_rows():
             'name': output, 'label': 'Jellyfin playback' if output == 'jellyfin' else output,
             'saved': SETTING_PREFIX + output in saved,
             'changed': policy != default_policy(),
+            'effective': policy_fields(policy),
             'differences': policy_differences(policy),
             'included': len(policy['categories']),
             'preserve': INHERITANCE[policy['inheritance']],

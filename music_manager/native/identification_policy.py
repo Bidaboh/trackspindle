@@ -118,10 +118,11 @@ def assess_local(options, data, policy):
         delta = option.get('duration_delta_ms')
         option['outside_tolerance'] = bool(not option.get('exact_bytes') and
                                            delta is not None and delta > tolerance)
-        relation, sources = matching.compare_titles(data['tags'], hints, option['text']['title'])
+        recording_title = option.get('version_recording_title','')
+        relation, sources = matching.compare_titles(data['tags'], hints, option['text']['title'], recording_title)
         option['title_relation'] = relation
         from .version_evidence import observe
-        option['version_evidence'] = observe(data['tags'],hints,option['text']['title'],'',option['text'].get('album',''))
+        option['version_evidence'] = observe(data['tags'],hints,option['text']['title'],recording_title,option['text'].get('album',''))
         if sources or option.get('version_conflict'):
             option['version_sources'] = sources
         if hints:
@@ -131,6 +132,74 @@ def assess_local(options, data, policy):
         assess(option, data)
     from .catalog_agreement import annotate_placements
     annotate_placements(options, data, policy)
+    compare_facts(options, codes)
+
+
+def facts_current(choice, current, data):
+    """An explicit decision accepts the comparison that was actually shown."""
+    from .identifiers import claims
+    codes = claims(data['tags'])
+    compare_facts([current], codes)
+    saved = choice.get('compared_facts', {})
+    fresh = current['compared_facts'].copy()
+    # Older comparisons never captured a track override. They remain usable
+    # only while no such selection exists. Keep all prior recording checks.
+    if 'track_isrc' not in saved and fresh['track_isrc'][2] is None:
+        fresh.pop('track_isrc')
+        if 'isrc' not in saved and 'isrc' not in codes and 'isrc' not in codes['multiple']:
+            fresh.pop('isrc')
+    return saved == fresh
+
+
+def _track_isrc_rows(track_ids):
+    """Bind the selected track fact and its precedence over recording facts."""
+    from django.db.models import Exists, OuterRef
+    from .models import MetadataFact
+    from .identification_evidence import digest
+    ids = list({pk for pk in track_ids if pk})
+    selected = MetadataFact.objects.filter(selected=True, field='isrc')
+    protected = selected.filter(recording_id=OuterRef('track__recording_id'), manual=True)
+    for start in range(0, len(ids), 500):
+        rows = selected.filter(track_id__in=ids[start:start+500]).annotate(
+            recording_manual=Exists(protected)).values_list(
+                'track_id', 'values', 'pk', 'manual', 'rights', 'recording_manual')
+        for track, values, pk, manual, rights, recording_manual in rows:
+            yield str(track), [pk, digest(values), manual, rights, recording_manual and not manual], values
+
+
+def track_isrc_stamps(track_ids):
+    return {track:stamp for track, stamp, _ in _track_isrc_rows(track_ids)}
+
+
+def compare_track_isrc(options, codes, *, key='local_track_id'):
+    """Keep placement overrides separate from evidence for the recording."""
+    from . import identifiers
+    from .metadata_fields import safe_display
+    selected = {track:(stamp, values) for track, stamp, values in
+                _track_isrc_rows(o.get(key) for o in options)}
+    wanted = identifiers.claimed(codes, 'isrc')
+    for option in options:
+        if not option.get(key):
+            continue
+        track = str(option[key])
+        stamp, values = selected.get(track, (None, []))
+        option.setdefault('compared_facts', {})['track_isrc'] = ['track_id', track, stamp]
+        manual = bool(stamp and stamp[2])
+        superseded = bool(stamp and stamp[4])
+        allowed = bool(stamp and stamp[3] == 'allowed')
+        effective = allowed and not superseded
+        relation = ('Missing' if stamp is None else 'Invalid' if 'isrc' in codes.get('invalid', [])
+                    else identifiers.recording_codes(wanted, values) if wanted else 'No source')
+        option['track_isrc'] = dict(values=[safe_display(v) or 'Withheld' for v in values],
+            relation=relation, manual=manual, allowed=allowed, superseded=superseded, effective=effective)
+        option['track_isrc_conflict'] = effective and relation != 'No source' and relation != 'Exact'
+        if option['track_isrc_conflict'] and 'assessment' in option:
+            option['assessment']['recording'] = 'different'
+
+
+def compare_facts(options, codes):
+    from . import identifiers
+    from .identification_evidence import digest
     # Selected catalog facts describe the review. They cannot supply extra
     # corroboration to an automatic profile or replace the locked catalog checks.
     from .models import MetadataFact
@@ -139,16 +208,18 @@ def assess_local(options, data, policy):
                                  ('edition_uuid', 'edition_id', 'barcode'),
                                  ('edition_uuid', 'edition_id', 'label'),
                                  ('edition_uuid', 'edition_id', 'catalognumber')):
-        if column not in codes and column not in codes['multiple']:
+        if column != 'isrc' and column not in codes and column not in codes['multiple']:
             continue
         ids = list({o[key] for o in options})
         facts = {}
         comparisons = {}
+        revisions = {}
         protected = set()
         for start in range(0, len(ids), 500):
             rows = MetadataFact.objects.filter(selected=True, field=column,
-                **{subject+'__in': ids[start:start+500]}).values_list(subject, 'values', 'manual')
-            for pk, values, manual in rows:
+                **{subject+'__in': ids[start:start+500]}).values_list(subject, 'values', 'manual', 'pk', 'rights')
+            for pk, values, manual, fact_id, rights in rows:
+                revisions[str(pk)] = [fact_id, digest(values), manual, rights]
                 if column == 'isrc':
                     relation = identifiers.recording_codes(identifiers.claimed(codes, column), values)
                     comparisons.setdefault(str(pk), set()).add(relation)
@@ -160,18 +231,24 @@ def assess_local(options, data, policy):
                 previous = facts.get(str(pk), (set(), []))[1] if column == 'isrc' else []
                 facts[str(pk)] = (known, list(dict.fromkeys(previous + [safe_display(v) or 'Withheld' for v in values or []])))
         for option in options:
+            # Bind absence as well. A newly selected code can contradict a
+            # previously missing one without changing the track or its title.
+            option.setdefault('compared_facts', {})[column] = [subject, option[key], revisions.get(option[key])]
             known, saved = facts.get(option[key], (set(), []))
+            if column == 'isrc':
+                option.setdefault('identifier_values', {})[column] = saved
+                option['catalog_isrc_manual'] = option[key] in protected
+                if column not in codes and column not in codes['multiple']:
+                    continue
             if column == 'isrc' and column in codes['multiple']:
                 results = comparisons.get(option[key], {'Missing'})
                 relation = next(iter(results)) if len(results) == 1 else 'Inconsistent'
                 if column in codes['invalid']:
                     relation = 'Invalid'
                 option['catalog_isrc'] = relation
-                option['catalog_isrc_manual'] = option[key] in protected
                 option['catalog_isrc_state'] = identifiers.recording_evidence(relation)
                 status = {'Exact':'match', 'Missing':'missing', 'Disjoint':'different',
                           'Overlapping':'partial', 'Inconsistent':'different'}.get(relation, 'unverified')
-                option.setdefault('identifier_values', {})[column] = saved
                 if status in ('partial', 'unverified'):
                     option['code_conflict'] = True
             elif column in codes['multiple']:
@@ -184,7 +261,8 @@ def assess_local(options, data, policy):
             option.setdefault('identifiers', {})[column] = status
             if status == 'different':
                 option['code_conflict'] = True
-                option['assessment']['recording' if column == 'isrc' else 'edition'] = 'different'
+                option.setdefault('assessment', {})['recording' if column == 'isrc' else 'edition'] = 'different'
+    compare_track_isrc(options, codes)
 
 
 def assess(option, data):
@@ -205,6 +283,7 @@ def assess(option, data):
               'position':'supported' if position else 'suggested' if option.get('joint_assignment') else 'missing'}
     conflicts = set(option.get('mismatches',[]))
     if ('title' in conflicts or codes.get('isrc')=='different' or option.get('recording_conflict')
+            or option.get('track_isrc_conflict')
             or option.get('version_conflict') or option.get('title_relation') == 'version difference'):
         result['recording']='different'
     if conflicts.intersection(('album','albumartist','date','releasecountry')) or any(
@@ -247,6 +326,11 @@ def review_reason(policy, option, data, summary):
             if option.get('acoustic_class') == 'Unavailable':
                 return 'The ISRC sets match but no qualifying acoustic recording is available.'
             return 'The ISRC sets match. Confirm the recording ID and unique acoustic match.'
+    if (not option.get('local_track_id') and option.get('acoustic_class') in ('Shared','Dominant')
+            and not option.get('shared_resolution')):
+        return option.get('acoustic_block') or 'Multiple acoustic recordings qualify. Compare the unresolved alternatives.'
+    if (option.get('album_member_exception') or option.get('album_hint_colon')) and profile not in ('balanced','permissive'):
+        return 'This profile requires matching album credits and descriptions'
     if option.get('credit_exception') == 'partial' and profile not in ('balanced', 'permissive'):
         return 'This profile requires complete track artist credits'
     if profile == 'strict' and option.get('incomplete_artist_ids'):

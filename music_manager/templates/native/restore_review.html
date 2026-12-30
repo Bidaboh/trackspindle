@@ -1,9 +1,10 @@
 {% extends 'base.html' %}{% load static %}{% block content %}
-<script defer src="{% static 'database.js' %}?v=3"></script>
+<script defer src="{% static 'database.js' %}?v=p5c1"></script>
 <div class="detail-page db-page">
 <p><a href="{% url 'database' %}">Database backups</a></p>
 <div class="cf-label">Step 1 of 2 · Verify backup and storage</div><h1 class="h3">Review database restore</h1>
 <p>Review expires after 15 minutes. Replacement requires a separate confirmation.</p>
+<p>Before replacement, the app checks that the restored settings work here and that an administrator can sign in. Success ends all sessions and keeps processing paused. Sign in with a restored administrator account. Review unfinished metadata and reconsideration requests before submitting new selections.</p>
 {% if issue %}<p class="alert alert-warning">Restore blocked · {{ issue }} <a href="{% url 'dashboard' %}">Dashboard</a> · <a href="{% url 'system' %}">System</a></p>{% endif %}
 <section class="detail-panel">
 <h2>Selected backup</h2>

@@ -3,6 +3,9 @@
     <h2>Job activity</h2>
     <p class="detail-help">Current queue · <span data-current-total="queue">{% if estimate.counts_available %}{{ estimate.queued|add:estimate.running }}{% else %}—{% endif %}</span> jobs · <span data-count-time>Waiting for live counts</span></p>
   </div>
+  {% if invalid_statistics_interval %}
+    <p class="detail-help">The statistics refresh interval is invalid. The default is in use. Correct it in Settings.</p>
+  {% endif %}
   <div class="dashboard-job-grid">
     <a class="album-metric dashboard-job-card dashboard-job-good" href="{% url 'queue' %}?state=running">
       <span>Running</span><strong data-active-count="running">{% if estimate.counts_available %}{{ estimate.running }}{% else %}—{% endif %}</strong><small>View jobs</small>

@@ -44,6 +44,41 @@ CODES = {name for name, _ in RULES} | {'AUTOMATIC','PLACEMENT_REQUIREMENTS','TIM
 PROFILES = ('balanced','permissive','strict','custom','review')
 
 
+# Before diagnostic codes, first outcomes stored the category produced by
+# identification_stats.diagnose. These are labels, not free-text reasons.
+# Ambiguous labels (for example, a duration with no measurement source) and
+# unknown history must never inherit the live classifier's default.
+HISTORICAL_FIRST_CODES = {
+    'Album context limit': 'OTHER',
+    'Systematic tag conflict': 'SOURCE_CONFLICT',
+    'Temporary provider failure': 'PROVIDER_INCOMPLETE',
+    'Search budget': 'PROVIDER_INCOMPLETE',
+    'Incomplete evidence': 'PROVIDER_INCOMPLETE',
+    'Conflicting claims': 'SOURCE_CONFLICT',
+    'Review policy': 'POLICY_REVIEW',
+    'No candidates': 'PROVIDER_NO_CANDIDATES',
+    'Competing placements': 'EDITION_AMBIGUOUS',
+    'Local placement comparison': 'CATALOG_CONFLICT',
+    'Insufficient corroboration': 'INSUFFICIENT_METADATA',
+    'Unresolved identifiers': 'IDENTIFIER_CONFLICT',
+    'Conflicting disc or track totals': 'TRACK_POSITION_CONFLICT',
+    'Acoustic recording disagreement': 'ACOUSTIC_CONFLICT',
+    'Version difference': 'VERSION_CONFLICT',
+    'Missing timing': 'TIMING_MISSING',
+    'Multiple tag claims': 'SOURCE_CONFLICT',
+    'Tied assignment': 'ALBUM_ASSIGNMENT_AMBIGUOUS',
+    'Different album': 'ALBUM_TITLE_CONFLICT',
+    'Different discnumber': 'TRACK_POSITION_CONFLICT',
+    'Different tracknumber': 'TRACK_POSITION_CONFLICT',
+    'Different artist': 'SOURCE_CONFLICT',
+    'Different albumartist': 'SOURCE_CONFLICT',
+    'Placement requirements': 'PLACEMENT_REQUIREMENTS',
+    # Some categories were generated directly from a placement code.
+    **{code.replace('_', ' ').capitalize(): code for code in CODES
+       if code not in ('AUTOMATIC', 'NO_DECISION', 'QUALITY_REVIEW')},
+}
+
+
 def reason_code(reason):
     value = (reason or '').lower()
     if value.startswith('quality'):
@@ -54,6 +89,20 @@ def reason_code(reason):
 
 def checks(option):
     result = dict(failed=[], missing=[], waiting=[], advisory=[])
+    # Local conflicts block automatic selection even when corroboration is
+    # absent. The diagnostic must not imply a contradictory catalog claim.
+    local = option.get('local_comparison') if option.get('local_track_id') else None
+    if isinstance(local, dict):
+        statuses = set(local.values()) | set((option.get('identifiers') or {}).values())
+        if 'missing' in statuses:
+            result['missing'].append('INSUFFICIENT_METADATA')
+        if statuses.intersection(('partial','unverified','multiple')):
+            result['advisory'].append('INSUFFICIENT_METADATA')
+        option = {**option,
+                  'id_conflict':any(field.startswith('musicbrainz_') and state=='different'
+                                    for field,state in local.items()),
+                  'code_conflict':'different' in (option.get('identifiers') or {}).values(),
+                  'mismatches':[field for field,state in local.items() if state=='different']}
     for key, code in (('assignment_tied','ALBUM_ASSIGNMENT_AMBIGUOUS'),
                       ('version_conflict','VERSION_CONFLICT'), ('totals_conflict','TRACK_POSITION_CONFLICT'),
                       ('id_conflict','IDENTIFIER_CONFLICT'), ('code_conflict','IDENTIFIER_CONFLICT'),
@@ -78,6 +127,8 @@ def checks(option):
             result['failed'].append('TRACK_POSITION_CONFLICT')
         elif field == 'album':
             result['failed'].append('ALBUM_TITLE_CONFLICT')
+        elif field in ('artist','albumartist'):
+            result['failed'].append('SOURCE_CONFLICT')
     if option.get('slot_check') == 'contested':
         result['failed'].append('ALBUM_ASSIGNMENT_AMBIGUOUS')
     if option.get('assignment_waiting'):
@@ -109,6 +160,8 @@ SEARCH_GAPS = {
     'duplicate_page':'Duplicate result identifiers',
     'invalid_page':'Incomplete or inconsistent result page',
     'invalid_response':'Invalid provider response',
+    'invalid_recording_rows':'Recording search returned incomplete titles or artist credits',
+    'short_track_credit':'Album artist credit missing for short-track comparison',
     'context_limit':'Additional related editions exceeded the comparison budget',
     'release_limit':'More than 96 possible editions',
     'arrangement_limit':'Additional arrangement suggestions exceeded the recording budget',
@@ -129,6 +182,63 @@ SHARED_CHECKS = ('complete_details','exact_target_codes','catalog_clear','ordina
                  'album_timing','mixed_competitor_timing','verified_title_relation','two_independent_tracks','assigned_witnesses','unopposed','leading_assignment','complete_search')
 
 
+def witness_counts(proof):
+    """Count the same peers through the independent and final solves.
+
+    The engine records 'assigned' by matching job, disc, position, recording
+    and track against the final solve. Totals over eligible peers alone cannot
+    establish which of the independent anchors survived.
+    """
+    anchors = proof.get('independent_assignments')
+    neighbors = proof.get('neighbors')
+    count = proof.get('independent_assigned_peer_count')
+    if (not isinstance(anchors, dict) or not isinstance(neighbors, list)
+            or type(count) is not int or count != len(anchors)):
+        return None, None
+    seen, positions, recordings, tracks = set(), set(), set(), set()
+    assigned = 0
+    for peer in neighbors:
+        if not isinstance(peer, dict):
+            return None, None
+        job = peer.get('job')
+        if not isinstance(job, str) or not job:
+            return None, None
+        if job not in anchors:
+            if peer.get('anchor_assigned') is True:
+                return None, None
+            continue
+        anchor = anchors[job]
+        if (job in seen or not isinstance(anchor, dict) or peer.get('recording') is not True
+                or peer.get('anchor_assigned') is not True
+                or any(not isinstance(anchor.get(key), str) or not anchor[key] or peer.get(key) != anchor[key]
+                       for key in ('disc','position','recording_id','track_id'))):
+            return None, None
+        position = (anchor['disc'], anchor['position'])
+        if (position in positions or anchor['recording_id'] in recordings
+                or anchor['track_id'] in tracks):
+            return None, None
+        seen.add(job)
+        positions.add(position)
+        recordings.add(anchor['recording_id'])
+        tracks.add(anchor['track_id'])
+        if type(peer.get('assigned')) is not bool:
+            assigned = None
+        elif assigned is not None:
+            assigned += int(peer['assigned'])
+    return (count, assigned) if len(seen) == count else (None, None)
+
+
+def witness_report(proof, saved):
+    """Project older observations without changing their recorded decisions."""
+    checks = {key:saved[key] for key in SHARED_CHECKS if type(saved.get(key)) is bool}
+    independent, assigned = witness_counts(proof)
+    if checks or proof.get('track'):
+        checks.update(two_independent_tracks=independent >= 2 if independent is not None else None,
+                      assigned_witnesses=assigned >= 2 and assigned == independent if assigned is not None else None)
+    return dict(checks=checks, independent=independent, assigned=assigned,
+                unassigned=independent-assigned if assigned is not None else None)
+
+
 def shared_checks(options, group):
     proof = group.get('acoustic_comparison') or {}
     if not proof.get('track'):
@@ -142,12 +252,9 @@ def shared_checks(options, group):
                     and all(v=='complete' for v in proof.get('detail_status',{}).values()))
     result = dict(complete_details=complete, exact_target_codes=selected.get('isrc')=='Exact',
                   catalog_clear=not proof.get('catalog_conflict'),
-                  two_independent_tracks=proof.get('peer_count',0)>=2,
                   leading_assignment=bool(option.get('joint_assignment') and option.get('album_rank')==1
                       and not option.get('assignment_tied') and option.get('assignment_margin',0)>0),
                   complete_search=not group.get('incomplete') and not group.get('context_limited'))
-    if 'assigned_peer_count' in proof:
-        result['assigned_witnesses'] = proof['assigned_peer_count']>=2 and proof['assigned_peer_count']==proof['peer_count']
     if option.get('slot_check'):
         result['unopposed'] = option['slot_check']=='unopposed'
     if complete and proof.get('unknown_codes'):
@@ -156,7 +263,7 @@ def shared_checks(options, group):
                       mixed_competitor_timing=mixed_competitor_timing(proof))
     if proof.get('title_equivalence'):
         result['verified_title_relation'] = True
-    return result
+    return witness_report(proof, result)['checks']
 
 
 def placement_explanation(options, summary, reason):
@@ -349,6 +456,77 @@ def observation(data, reason, options, choice=None):
     return dict(diagnostic=values, diagnostic_code=primary, diagnostic_engine=group.get('engine'))
 
 
+def bind_review(review, job, local=None):
+    """Pin the exact input at preparation, including deferred and automatic cases."""
+    from .models import Evidence
+    data = job.result.get('analysis') or {}
+    policy = local.payload.get('identification_policy') if local else job.result.get('identification_policy')
+    original = job.evidence_set.filter(kind='audio_analysis_v2').order_by('-pk').first()
+    if original and original.payload.get('sha256') != data.get('sha256'):
+        original = None
+    # The audio observation precedes comparison. Reuse identical fields, and
+    # keep only the subsequent changes and a list of the exact keys in use.
+    base = original.payload if original else {}
+    extra = {k:v for k,v in data.items() if k not in base or base[k]!=v}
+    album = bool(local and 'album_context' in extra and 'album_context' in local.payload
+                 and extra['album_context']==local.payload['album_context'])
+    if album:
+        extra.pop('album_context')
+    saved = Evidence.objects.create(job=job,kind='review_analysis',payload={
+        'review':str(review.pk), 'attempt':job.attempts, 'policy':policy,
+        'base':original.pk if original else None, 'keys':list(data), 'extra':extra,
+        'local':local.pk if local else None, 'album_from_local':album})
+    review.diagnostic = {**(review.diagnostic or {}), 'review_evidence':{
+        'attempt':job.attempts, 'record':saved.pk, 'purpose':'identity' if local else 'quality'}}
+    review.save(update_fields=['diagnostic'])
+
+
+def review_inputs(review, *, preloaded=None):
+    """Never borrow an earlier or later attempt's job result for history."""
+    reference = (review.diagnostic or {}).get('review_evidence')
+    unknown = ({}, {}, None, None)
+    if reference is None and review.state=='pending' and review.job.state=='review':
+        # Legacy active decisions still use the job checkpoint. Its unrelated
+        # local evidence rows cannot be attributed to this case with certainty.
+        result = review.job.result
+        return result.get('analysis') or {}, {}, result.get('identification_policy'), None
+    def valid_id(pk):
+        return type(pk) is int and 0 < pk < 2**63
+    if not isinstance(reference,dict) or not valid_id(reference.get('record')):
+        return unknown
+    evidence = review.job.evidence_set
+    if preloaded is None:
+        data = evidence.filter(kind='review_analysis',pk=reference['record']).values_list('payload',flat=True).first()
+    else:
+        entry = preloaded.get(reference['record'])
+        if not entry or entry.job_id!=review.job_id or entry.kind!='review_analysis':
+            return unknown
+        data = entry.payload
+    if (not isinstance(data,dict) or data.get('review')!=str(review.pk)
+            or not valid_id(data.get('attempt')) or data['attempt']!=reference.get('attempt')
+            or not isinstance(data.get('extra'),dict) or not isinstance(data.get('keys'),list)):
+        return unknown
+    ids = {k:data[k] for k in ('base','local') if data.get(k) is not None}
+    if not all(valid_id(pk) for pk in ids.values()):
+        return unknown
+    saved = evidence.in_bulk(ids.values()) if preloaded is None else preloaded
+    parts = {}
+    for key,kind in (('base','audio_analysis_v2'),('local','local_identity')):
+        entry = saved.get(ids.get(key))
+        if key in ids and (not entry or entry.job_id!=review.job_id or entry.kind!=kind
+                           or not isinstance(entry.payload,dict)):
+            return unknown
+        parts[key] = entry.payload if entry else {}
+    inputs = {**parts['base'], **data['extra']}
+    if data.get('album_from_local'):
+        if 'album_context' not in parts['local']:
+            return unknown
+        inputs['album_context'] = parts['local']['album_context']
+    if any(not isinstance(key,str) or key not in inputs for key in data['keys']):
+        return unknown
+    return {k:inputs[k] for k in data['keys']}, parts['local'], data.get('policy'), data['attempt']
+
+
 def position(option):
     link = option.get('provider_link') or option
     if link.get('release_id') and link.get('track_id'):
@@ -358,8 +536,17 @@ def position(option):
     return None
 
 
+RANK_LABELS = {
+    'top': 'First', 'second': 'Second', 'lower': 'Below second',
+    'manual_search': 'Manual search only', 'manual_unranked': 'Manually created placement',
+    'unknown': 'Unavailable',
+}
+
+
 def agreement(selected, ranked):
     """Compare one approval with distinct original placements, never with search order."""
+    if selected.get('method') == 'manual_local':
+        return 'manual_unranked'
     key = position(selected)
     if not key:
         return 'unknown'
@@ -372,8 +559,11 @@ def agreement(selected, ranked):
             continue
         if key == other:
             return 'top' if not seen else 'second' if len(seen) == 1 else 'lower'
-        seen.add(other)
-    return 'manual_search' if selected.get('manual_lookup') else 'unknown'
+        # Once there are two different predecessors every later match is
+        # lower. Further duplicate suppression cannot change that result.
+        if len(seen)<2:
+            seen.add(other)
+    return 'manual_search' if selected.get('manual_lookup') or selected.get('method')=='manual_catalog' else 'unknown'
 
 
 

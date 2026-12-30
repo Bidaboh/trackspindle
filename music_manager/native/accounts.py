@@ -1,13 +1,14 @@
 """Local accounts. Initial ownership is handled separately in first_setup."""
 import hashlib
 import json
+from copy import copy
 from urllib.parse import urlencode
 
-from django.contrib.auth import get_user_model
+from django.contrib.auth import get_user_model, update_session_auth_hash
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
-from django.contrib.auth.views import LoginView, PasswordChangeView
-from django.db import IntegrityError, transaction
+from django.contrib.auth.views import LoginView, LogoutView, PasswordChangeView
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Count, Q
 from django.db.models.expressions import RawSQL
 from django.http import HttpResponse, HttpResponseForbidden
@@ -44,6 +45,20 @@ class SignIn(LoginView):
         return super().get_success_url()
 
 
+class SignOut(LogoutView):
+    """Keep Django's CSRF-protected POST and revoke the session when available."""
+
+    def post(self, request, *args, **kwargs):
+        try:
+            return super().post(request, *args, **kwargs)
+        except DatabaseError:
+            # A database swap can interrupt session lookup or deletion. Give
+            # SessionMiddleware an empty, unbound store so it expires the
+            # browser cookie without trying to persist the old session.
+            request.session = type(request.session)()
+            return redirect('login')
+
+
 def maintenance_pending():
     return MaintenanceEvent.objects.filter(kind='restore', state__in=['queued', 'running']).exists()
 
@@ -57,6 +72,11 @@ class ChangePassword(PasswordChangeView):
         return super().get_context_data(section='accounts', restoring=maintenance_pending(), **kwargs)
 
     def form_valid(self, form):
+        # Preserve the authenticated instance on rejection. Django's form
+        # prepares the hash now and keeps its password-change hooks for save.
+        original = form.user
+        form.user = copy(original)
+        prepared = form.save(commit=False)
         with transaction.atomic():
             Control.objects.select_for_update().get(pk=1)
             if maintenance_pending():
@@ -64,16 +84,19 @@ class ChangePassword(PasswordChangeView):
             actor = get_user_model().objects.select_for_update().filter(pk=self.request.user.pk, is_active=True).first()
             if not actor:
                 return HttpResponseForbidden()
-            if actor.password != form.user.password:
-                form.add_error(None, 'Password changed during this request. Sign in and try again.')
+            if (actor.password != original.password or actor.is_staff != original.is_staff
+                    or actor.is_superuser != original.is_superuser
+                    or actor.username != original.username or actor.email != original.email
+                    or actor.first_name != original.first_name or actor.last_name != original.last_name):
+                form.add_error(None, 'Account changed during this request. Sign in and try again.')
             else:
-                # Save the current row, preserving any intervening changes to account fields.
-                form.user = actor
-                response = super().form_valid(form)
+                prepared.save(update_fields=['password'])
                 Event.objects.create(kind='password_changed', message='Account password changed', data={'actor':actor.pk})
-                self.request.session['password_notice'] = True
-                return response
-        return self.form_invalid(form)
+        if form.errors:
+            return self.form_invalid(form)
+        update_session_auth_hash(self.request, prepared)
+        self.request.session['password_notice'] = True
+        return redirect(self.get_success_url())
 
 
 def role(user):
@@ -152,19 +175,24 @@ def directory(request, restoring):
 
 
 def create_account(request, form, staff):
+    account = form.save(commit=False)
+    account.is_staff = staff
     with transaction.atomic():
         Control.objects.select_for_update().get(pk=1)
         if maintenance_pending():
             return HttpResponse('Restore queued or running', status=409)
         actor = get_user_model().objects.select_for_update().filter(
             pk=request.user.pk, is_active=True, is_staff=True).first()
-        if not actor or (staff and not actor.is_superuser):
+        if (not actor or (staff and not actor.is_superuser)
+                or actor.password != request.user.password
+                or actor.is_superuser != request.user.is_superuser):
             return HttpResponseForbidden()
+        if get_user_model().objects.filter(username__iexact=account.username).exists():
+            form.add_error('username', 'Username already exists.')
+            return None
         try:
             with transaction.atomic():
-                account = form.save(commit=False)
-                account.is_staff = staff
-                account.save()
+                account.save(force_insert=True)
                 Event.objects.create(kind='account_created', message='Local account created',
                                      data={'actor':actor.pk, 'user':account.pk, 'staff':staff})
         except IntegrityError:

@@ -8,10 +8,10 @@
   {% include 'native/worker_progress.html' with job=job only %}
   <div class="job-detail-checkpoint"><span class="detail-help">Last saved checkpoint, not a time estimate.</span>{% if job.finished_at %}<time class="detail-help" datetime="{{ job.finished_at|date:'c' }}">Finished {{ job.finished_at }}</time>{% endif %}</div>
   {% if job.state == 'queued' %}<p class="detail-help mb-0">Available at {{ job.available_at }}</p>{% endif %}
-  {% if job.state == 'blocked' and job.result.retention_reasons %}
+  {% if job.state == 'blocked' and retention_reasons %}
     <h3 class="h6 mt-3">Why retention stopped</h3>
-    {% for role,reason in job.result.retention_reasons.items %}<p>{{ role|capfirst }} · {{ reason }}</p>{% endfor %}
-    {% for role,pair in job.result.quality_comparisons.items %}
+    {% for role,reason in retention_reasons.items %}<p>{{ role|capfirst }} · {{ reason }}</p>{% endfor %}
+    {% for role,pair in quality_comparisons.items %}
     <details><summary>{{ role|capfirst }} · Compare recorded audio properties</summary>
       <div class="table-responsive"><table class="table table-sm">
         <thead><tr><th>Source</th><th>Codec</th><th>Channels</th><th>Hz</th><th>Bitrate (bps)</th><th>Duration (ms)</th><th>Effective bits</th></tr></thead>

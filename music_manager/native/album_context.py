@@ -5,12 +5,14 @@ import uuid
 
 from django.db import transaction
 from django.db.models import F, Q, Case, When, Value, IntegerField
-from . import matching as m, queue
+from . import acoustid, identifiers, matching as m, queue
 from .metadata_fields import safe_display
-from .models import AlbumObservation, MetadataCopy
+from .models import AlbumObservation, Job, Location, MetadataCopy
 from .path_hints import album_directory
 
 WINDOW = 160
+LINEAGE_WINDOW = 32
+SCOPE_KEYS = ('release', 'barcode', 'album', 'folder')
 
 
 def digest(*parts):
@@ -39,6 +41,9 @@ def describe(job, asset, data, local, policy):
     artist = m.discovery_text(field('albumartist') or hints.get('folder_artist_hint'))
     tagged = mbid(field('musicbrainz_albumid'))
     exact = [v for v in local if v['method'] in ('exact_pcm','exact_bytes')]
+    if any(v.get('exact_overflow') for v in exact):
+        ambiguous.append('incomplete exact placements')
+        exact=[]
     anchors = {mbid(r) for v in exact for r in v['catalog_releases']} - {''}
     if len(anchors | ({tagged} if tagged else set())) > 1:
         # An independently tagged release may be another placement of the
@@ -46,18 +51,24 @@ def describe(job, asset, data, local, policy):
         if not tagged or not exact or any(not v['evidence_recording_id'] or v['local_state'] for v in exact) or len({
                 (v['recording_uuid'],v['evidence_recording_id']) for v in exact})!=1:
             ambiguous.append('edition')
-    release = tagged or (next(iter(anchors)) if len(anchors)==1 else '')
+    enabled_exact = [v for v in exact if
+        (v['method']=='exact_bytes' and policy['IDENTIFY_EXACT_BYTES']) or
+        (v['method']=='exact_pcm' and policy['IDENTIFY_EXACT_PCM']
+         and v.get('duration_delta_ms') is not None
+         and v['duration_delta_ms']<=min(2000,policy['IDENTIFY_DURATION_MS']))]
+    permitted = {mbid(r) for v in enabled_exact for r in v['catalog_releases']} - {''}
+    release = tagged or (next(iter(permitted)) if len(permitted)==1 else '')
     recordings = {}
     def support(value, strength):
         rid = mbid(value)
         if rid:
             recordings[rid] = max(strength, recordings.get(rid,0))
-    for option in local:
-        support(option.get('evidence_recording_id'), 5 if option in exact else 2)
-    if policy['IDENTIFY_ACOUSTID']:
-        for hit in data.get('acoustid',{}).get('matches',[]):
-            if hit['score']*100 >= policy['IDENTIFY_ACOUSTID_MIN']:
-                support(hit['recording_id'], 2)
+    for option in enabled_exact:
+        support(option.get('evidence_recording_id'), 5)
+    advisory = {mbid(v.get('evidence_recording_id')) for v in local if v['method']=='acoustic'} - {''}
+    hits = acoustid.competition(data.get('acoustid'), policy)['hits']
+    for recording in hits:
+        support(recording, 2)
     support(field('musicbrainz_recordingid'), 3)
     loc = job.location
     scope = (loc.role, loc.root)
@@ -67,7 +78,10 @@ def describe(job, asset, data, local, policy):
                 album=digest(scope,album,artist) if album and artist else '',
                 release=digest(scope,release) if release else '',
                 barcode=digest(scope,barcode.zfill(13)) if barcode else '')
-    lineage=set(MetadataCopy.objects.filter(output=asset).values_list('source__sha256',flat=True).distinct()[:2])
+    lineage=list(MetadataCopy.objects.filter(output=asset).order_by('source__sha256')
+                 .values_list('source__sha256',flat=True).distinct()[:LINEAGE_WINDOW+1])
+    if len(lineage)>LINEAGE_WINDOW:
+        ambiguous.append('incomplete audio lineage')
     roots={asset.sha256,asset.pcm_sha256} - {'',None}
     roots.update(lineage)
     if len(exact)==1:
@@ -79,14 +93,24 @@ def describe(job, asset, data, local, policy):
                duration=data['technical'].get('duration_ms'), recordings=recordings,
                track=mbid(field('musicbrainz_releasetrackid')), ambiguous=ambiguous,
                path_enabled=bool(hints), sidecars=policy['IDENTIFY_SIDECARS'], codes=data['identifiers'],
-               acoustic_policy=[policy[k] for k in ('IDENTIFY_ACOUSTID','IDENTIFY_ACOUSTID_MIN',
-                                                     'IDENTIFY_LOCAL_ACOUSTIC','IDENTIFY_SECTIONS','IDENTIFY_LOCAL_SIMILARITY')])
+               advisory_local=sorted(advisory), peer_ids=identifiers.peer_ids(tags),
+               # Old snapshots combined local suggestions with qualifying hits
+               # and rounded the minimum differently. Never reuse those votes.
+               acoustic_policy=[2]+[policy[k] for k in ('IDENTIFY_ACOUSTID','IDENTIFY_ACOUSTID_MIN',
+                   'IDENTIFY_LOCAL_ACOUSTIC','IDENTIFY_SECTIONS','IDENTIFY_LOCAL_SIMILARITY',
+                   'IDENTIFY_EXACT_BYTES','IDENTIFY_EXACT_PCM','IDENTIFY_DURATION_MS')])
     positions = {str(c['position']) for c in data['disc_evidence']['claims']
                  if c.get('structured') or (c.get('offsets') and c.get('crc')!='differ')}
     if any(c.get('image') for c in data['disc_evidence']['claims']):
         ambiguous.append('multi-track disc image')
     if row['position']:
         positions.add(row['position'])
+    def numbers(field):
+        return {number for v in tags.get(field,[]) if (number:=m.number_key(v)).isdecimal()
+                and len(number)<10 and int(number)>0}
+    row['claimed_tracks'] = sorted({mbid(v) for v in tags.get('musicbrainz_releasetrackid',[])} - {''})
+    row['claimed_positions'] = sorted(numbers('tracknumber') | positions)
+    row['claimed_discs'] = sorted(numbers('discnumber') | ({row['disc']} if row['disc'] else set()))
     if len(positions)==1:
         row['position']=positions.pop()
     elif positions:
@@ -94,20 +118,19 @@ def describe(job, asset, data, local, policy):
     def single(key):
         values=tags.get(key) or []
         return values[0] if len(values)==1 else ''
-    seeds=set()
-    if policy['IDENTIFY_ACOUSTID']:
-        seeds.update(v['recording_id'] for v in data.get('acoustid',{}).get('matches',[])
-                     if v['score']*100>=policy['IDENTIFY_ACOUSTID_MIN'])
+    seeds=set(hits)
     acoustic_ids = sorted(seeds)
     seeds.update(key for key,value in recordings.items() if value>=3)
     # Preserve the distinction between embedded IDs, inferred catalog
     # anchors and independent acoustic evidence for later peer decisions.
     row.update(tag_release=tagged, acoustic_ids=acoustic_ids,
         tag_albumartist=(tags.get('albumartist') or [''])[0] if len(tags.get('albumartist') or [])==1 else '',
-        acoustic_complete=(data.get('acoustid') or {}).get('status') == 'complete',
+        acoustic_complete=bool(policy['IDENTIFY_ACOUSTID'] and (data.get('acoustid') or {}).get('status') == 'complete'),
         legacy_ids=sorted({mbid(v) for v in tags.get('musicbrainz_trackid', [])}),
         conflicting_totals=any(len(tags.get(k) or []) > 1 for k in ('tracktotal','disctotal')),
         version_tags=tags.get('edition_version', []))
+    if row['acoustic_complete']:
+        row['acoustic_binding']=data['acoustid'].get('binding')
     row.update(path_title=hints.get('title_hint',''),tag_artist=single('artist'),tag_recording=single('musicbrainz_recordingid'),
                compilation=m.discovery_text(single('albumartist')) in ('various','various artists','va') or
                    single('compilation').lower() in ('1','yes','true'),
@@ -121,66 +144,221 @@ def describe(job, asset, data, local, policy):
     return keys, row
 
 
-def collect(job, asset, data, local, policy):
-    keys, focus = describe(job,asset,data,local,policy)
-    with transaction.atomic():
-        queue.owned(job)
-        AlbumObservation.objects.update_or_create(job=job, defaults={**keys,'evidence':focus})
+def lock_scopes(*scopes):
+    """Order group locks before job, observation and catalog rows on every writer."""
+    from .identity import lock_key
+    for key in sorted({v for scope in scopes for v in scope.values() if v}):
+        lock_key('album-observation/' + key)
+
+
+def _peers(job, keys, focus):
     scope = Q(pk__in=[])
     for name, key in keys.items():
         if key:
             scope |= Q(**{name:key})
     priority=Case(*(When(**{k:v},then=Value(rank)) for rank,k in enumerate(
-        ('release','barcode','album','folder')) if (v:=keys[k])),default=Value(5),output_field=IntegerField())
-    peers = AlbumObservation.objects.filter(
+        SCOPE_KEYS) if (v:=keys[k])),default=Value(5),output_field=IntegerField())
+    return AlbumObservation.objects.filter(
         scope, job__location__present=True, job__generation=F('job__location__generation'),
         job__signature=F('job__location__signature')).exclude(job=job).exclude(
         job__state__in=('failed','cancelled','superseded')).filter(
             evidence__path_enabled=focus['path_enabled'],evidence__sidecars=focus['sidecars'],
-            evidence__acoustic_policy=focus['acoustic_policy']).order_by(priority,'job_id').values(
-            *keys, 'evidence','job__location__asset__sha256','job__location__relative_path')[:WINDOW*3+1]
-    rows = [focus]
-    summary = dict(duplicates=0, excluded=0, incomplete=False, bases={}, conflicts=[])
-    summary['inputs'] = []
-    def describe_input(row, path, bases, kind):
-        name = safe_display(path.rsplit('/', 1)[-1]) if path else None
-        summary['inputs'].append(dict(job=row['job'], name=name or 'Filename withheld',
-            disc=row['disc'], number=row['position'], bases=bases, kind=kind))
-    describe_input(focus, job.location.relative_path, [], 'This file')
-    seen = set(focus['roots'])
-    for i, entry in enumerate(peers):
-        if i==WINDOW*3:
-            summary['context_limited']=True
-            break
+            evidence__acoustic_policy=focus['acoustic_policy']).order_by(priority,'job_id')[:WINDOW*3+1]
+
+
+def _snapshot(peers, *, lock=False):
+    from . import witness_history
+    snapshot=list(peers.values(*SCOPE_KEYS, 'job_id', 'job__generation', 'job__signature',
+        'job__state','job__step',
+        'job__location_id','job__location__asset__sha256','job__location__relative_path','evidence'))
+    witness_history.annotate(snapshot)
+    # Reuse older observations only when the complete tag projection can
+    # be recovered from the same bytes. Missing proof still allows opposition.
+    legacy = {e['job_id']:e['evidence'] for e in snapshot if 'peer_ids' not in e['evidence']}
+    if legacy:
+        fields = ['result__analysis__tags__'+key for key in identifiers.PEER_ROLES]
+        for job,digest,*values in Job.objects.filter(pk__in=legacy,result__analysis__tags__has_key='album').values_list(
+                'pk','result__analysis__sha256',*fields):
+            if digest==legacy[job]['file'] and all(v is None or isinstance(v,list) for v in values):
+                tags = {key:v or [] for key,v in zip(identifiers.PEER_ROLES,values)}
+                legacy[job]['peer_ids'] = identifiers.peer_ids(tags)
+    # Preserve the observation on disk. Recompute which peers may supply
+    # live AcoustID evidence, both before ranking and at the commit boundary.
+    bindings={}
+    for entry in snapshot:
+        peer=entry['evidence']
+        binding=peer.get('acoustic_binding')
+        if (peer.get('acoustic_complete') and isinstance(binding,dict)
+                and binding.get('source')==peer['file']==entry['job__location__asset__sha256']
+                and binding.get('duration_ms')==peer.get('duration')):
+            bindings[peer['job']]=binding
+    current=acoustid.current_bindings(bindings,lock=lock) if bindings else set()
+    for entry in snapshot:
+        peer=entry['evidence']
+        if peer['job'] in current or not (peer.get('acoustic_complete') or peer.get('acoustic_ids')):
+            continue
+        # Strip just the expired lookup. Keep IDs, exact audio, placement
+        # opposition and independent history for the ordinary conflict checks.
+        strong={mid:value for mid,value in peer['recordings'].items() if value>=3}
+        peer.update(acoustic_complete=False,acoustic_ids=[],recordings=strong,
+                    seed=next(iter(strong)) if len(strong)==1 else '',acoustic_stale=True)
+    return snapshot
+
+
+def _revision(snapshot):
+    # Column order and the JSONB round trip do not change the musical facts.
+    return sha256(json.dumps(snapshot, sort_keys=True, default=str, separators=(',', ':')).encode()).hexdigest()
+
+
+def check_inputs(job, rows, summary):
+    """Called after lock_scopes. Include discarded copies and the overflow sentinel."""
+    keys = summary['peer_scope']
+    own = AlbumObservation.objects.filter(job=job, **keys).values_list('evidence',flat=True).first()
+    if not own:
+        raise ValueError('Album observation changed. Retry identification.')
+    peers = _peers(job, keys, own)
+    dependencies = list(peers.values_list('job_id', 'job__location_id'))
+    # Never wait on another worker holding a job, location or control row.
+    # Query the whole bounded window again after these locks to catch phantoms.
+    job_ids = {jid for jid,_ in dependencies}
+    states = dict(Job.objects.filter(pk__in=job_ids).order_by('pk')
+        .select_for_update(skip_locked=True).values_list('pk','state'))
+    locations = {lid for _,lid in dependencies} | {job.location_id}
+    locked = set(Location.objects.filter(pk__in=locations).order_by('pk')
+        .select_for_update(skip_locked=True).values_list('pk',flat=True))
+    current = _snapshot(peers,lock=True)
+    if (states.keys()!=job_ids or locations!=locked or
+            dependencies != [(e['job_id'], e['job__location_id']) for e in current] or
+            _revision([own, current]) != summary.get('peer_revision') or
+            _revision(rows) != summary.get('assignment_revision')):
+        raise ValueError('Album inputs changed or are busy. Retry identification.')
+    return {str(key):value for key,value in states.items()}
+
+
+def _families(inputs):
+    """Union intersecting byte, decoded-audio, derivative and placement roots."""
+    parent = list(range(len(inputs)))
+    def find(i):
+        while parent[i]!=i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    seen = {}
+    for i,(row, _, _, _) in enumerate(inputs):
+        for root in row['roots']:
+            a, b = find(i), find(seen.setdefault(root,i))
+            parent[max(a,b)] = min(a,b)
+    result = {}
+    for i, item in enumerate(inputs):
+        result.setdefault(find(i), []).append(item)
+    return result.values()
+
+
+def _representative(family, summary):
+    # A discarded copy can contradict an assignment, never strengthen it.
+    primary = next((entry for entry in family if entry[3]), None)
+    if not primary:
+        return None
+    row, path, bases, _ = primary
+    if len(family)==1:
+        return row, path, bases
+    copies = [item[0] for item in family]
+    summary['duplicates'] += len(copies)-1
+    fields = ('claimed_tracks','claimed_discs','claimed_positions')
+    merged = {name:sorted({v for item in copies for v in item[name]}) for name in fields}
+    disputed = any(len(values)>1 for values in merged.values())
+    merged['negative_legacy_ids'] = sorted({v for item in copies for v in item['legacy_ids'] if v})
+    if all(item.get('peer_ids') for item in copies):
+        merged['peer_ids'] = {key:sorted({v for item in copies for v in item['peer_ids'][key]})
+                              for key in identifiers.PEER_ROLES}
+    else:
+        merged['peer_ids'] = None
+    if 'vote_history' in row and any(item.get('vote_history')=='protected' for item in copies):
+        merged['vote_history'] = 'protected'
+    for name in ('release','tag_recording','tag_total','disc_total','seed'):
+        if len({item[name].lower() for item in copies if item.get(name)})>1:
+            disputed = True
+    if any(item.get('ambiguous') or item.get('tag_conflict') or item.get('conflicting_totals')
+           for item in copies):
+        disputed = True
+    claims = ('job', 'release', 'tag_release','tag_recording','tag_total','disc_total','legacy_ids',
+              'seed','acoustic_ids','ambiguous','peer_ids','vote_history', *fields)
+    summary.setdefault('duplicate_claims', []).append(dict(disputed=disputed,
+        representative=row['job'], members=[{key:item.get(key) for key in claims} for item in copies]))
+    row = dict(row, **merged, roots=sorted({v for item in copies for v in item['roots']}))
+    if disputed:
+        row['ambiguous'] = [*row['ambiguous'],'duplicate placement']
+        summary['conflicts'].append('Duplicate audio has different placement claims')
+    return row, path, bases
+
+
+def collect(job, asset, data, local, policy):
+    keys, focus = describe(job,asset,data,local,policy)
+    with transaction.atomic():
+        previous = AlbumObservation.objects.filter(job=job).values(*SCOPE_KEYS).first() or {}
+        lock_scopes(previous, keys)
+        queue.owned(job)
+        AlbumObservation.objects.update_or_create(job=job, defaults={**keys,'evidence':focus})
+    peers = _snapshot(_peers(job, keys, focus))
+    summary = dict(duplicates=0, excluded=0, incomplete=False, bases={}, conflicts=[], inputs=[],
+                   peer_scope=keys, peer_revision=_revision([focus, peers]))
+    if len(peers)>WINDOW*3:
+        summary['context_limited']=True
+    inputs = [(focus, job.location.relative_path, [], True)]
+    opposition = {}
+    for index,entry in enumerate(peers):
         other = entry['evidence']
+        if (other['job'] != str(entry['job_id']) or
+                other['file'] != entry['job__location__asset__sha256']):
+            summary['excluded'] += 1
+            continue
+        # Project claims before comparing album/artist text. A matching
+        # UUID remains material even if this file cannot join the solve.
+        opposition[other['job']] = {k:other[k] for k in (
+            'job','tag_release','track','claimed_tracks','legacy_ids','peer_ids',
+            'tag_position','tag_disc','claimed_positions','claimed_discs') if k in other}
+        opposition[other['job']]['opposition_only'] = True
+        if index>=WINDOW*3:
+            continue
         bases = [key for key,value in keys.items() if value and value == entry[key]]
         anchored = 'release' in bases or 'barcode' in bases
         disagree = any(focus[k] and other[k] and focus[k]!=other[k] for k in ('album','artist'))
-        if (other['file'] != entry['job__location__asset__sha256'] or
-                other['path_enabled'] != focus['path_enabled'] or other.get('sidecars') != focus['sidecars'] or
-                other['acoustic_policy'] != focus['acoustic_policy'] or
-                (not anchored and (disagree or ('folder' in bases and
-                 not (focus['album'] and other['album']) and not (focus['position'] and other['position']))))):
+        relevant = anchored or not (disagree or ('folder' in bases and
+            not (focus['album'] and other['album']) and not (focus['position'] and other['position'])))
+        if not relevant:
             summary['excluded'] += 1
+        inputs.append((other, entry['job__location__relative_path'], bases, relevant))
+    rows = []
+    for family in _families(inputs):
+        representative = _representative(family, summary)
+        if not representative:
             continue
-        if seen.intersection(other.get('roots',[other['audio'],other['file']])):
-            summary['duplicates'] += 1
-            if any(other[k] and focus[k] and other[k]!=focus[k] for k in ('release','disc','position')) and (
-                    focus['audio']==other['audio'] or focus['file']==other['file']):
-                summary['conflicts'].append('Duplicate audio has different placement claims')
-            continue
+        row, path, bases = representative
+        if 'incomplete audio lineage' in row['ambiguous']:
+            summary['conflicts'].append('Incomplete audio lineage')
         if len(rows)>WINDOW:
             summary['context_limited']=True
-            break
-        seen.update(other.get('roots',[other['audio'],other['file']]))
-        kind = ('Shared release' if 'release' in bases else 'Shared barcode' if anchored
-                else 'Shared folder' if 'folder' in bases else 'Album and artist only')
-        describe_input(other, entry['job__location__relative_path'], bases, kind)
-        rows.append(other)
-        summary['bases'][other['job']] = bases
-    if focus['ambiguous']:
-        summary['conflicts'].append('Conflicting source claims for '+', '.join(focus['ambiguous']))
+            continue
+        kind = ('This file' if not rows else 'Shared release' if 'release' in bases
+                else 'Shared barcode' if 'barcode' in bases else 'Shared folder' if 'folder' in bases
+                else 'Album and artist only')
+        name = safe_display(path.rsplit('/', 1)[-1]) if path else None
+        summary['inputs'].append(dict(job=row['job'],name=name or 'Filename withheld',
+            disc=row['disc'],number=row['position'],bases=bases,kind=kind))
+        if rows:
+            summary['bases'][row['job']] = bases
+        rows.append(row)
+        # The merged representative already carries its whole family's
+        # negative claims. Never count one audio lineage as two claimants.
+        for member, *_ in family:
+            opposition.pop(member['job'], None)
+    if opposition:
+        rows[0] = dict(rows[0], opposition_claims=list(opposition.values()))
+        summary['opposition_count'] = len(opposition)
+    if rows[0]['ambiguous']:
+        summary['conflicts'].append('Conflicting source claims for '+', '.join(rows[0]['ambiguous']))
     from .album_patterns import issues
     summary['patterns']=issues(rows)
     summary['members'] = len(rows)
+    summary['assignment_revision'] = _revision(rows)
     return rows, summary

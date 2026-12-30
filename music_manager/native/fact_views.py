@@ -87,8 +87,15 @@ def lyric_editor(field,selected,raw):
 
 
 def safe_display(fact,scope):
-    try:return fields.display_values(fact.field,fields.normalize(fact.field,scope,fact.values)),True
-    except (ValueError,TypeError,KeyError,OverflowError):return ['Invalid or potentially private value withheld'],False
+    try:
+        values=fields.normalize(fact.field,scope,fact.values)
+        return fields.display_values(fact.field,values,credit_members=True),True
+    except (ValueError,TypeError,KeyError,OverflowError):
+        if fact.field=='isrc':
+            return ['Invalid ISRC evidence withheld. Review the recording codes before choosing a replacement.'],False
+        if fact.field=='originalyear':
+            return ['Invalid original year withheld. Choose a recorded calendar year from 1 to 9999.'],False
+        return ['Invalid or potentially private value withheld'],False
 
 
 def edit_text(fact):
@@ -158,6 +165,33 @@ def label_for(scope, subject):
     return fields.safe_display(getattr(subject, 'name', None) or getattr(subject, 'title', None)) or str(subject.pk)
 
 
+def check_output_permission(subject, field, scope, values):
+    """Compare complete typed members, independent of list order and neighbors."""
+    def key(value):
+        # Keep timed segments, role pairs and native lyric tracks intact.
+        # Never equate two different records by a shared display string.
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+    requested = {key(v) for v in values}
+    restricted, allowed = set(), set()
+    provider = facts.provider_rights(subject, field)
+    for rights, observed in provider.iterator(chunk_size=100):
+        if not isinstance(observed, list):
+            continue
+        for member in observed:
+            try:
+                normalized = fields.normalize(field, scope, [member])[0]
+            except (ValueError, TypeError, KeyError, OverflowError, IndexError):
+                # A malformed historical entry can never grant permission.
+                continue
+            token = key(normalized)
+            if token in requested:
+                (allowed if rights == 'allowed' else restricted).add(token)
+    if restricted - allowed:
+        raise ValueError('At least one value has restricted or unreviewed provider rights. '
+                         'Keep the set catalog-only or remove the restricted values.')
+
+
 def proposal(request, scope, subject):
     """Build the same typed, rights-checked decision for preview and locked save."""
     if getattr(subject, 'merged_into_id', None):
@@ -205,19 +239,8 @@ def proposal(request, scope, subject):
     if field in structured_tags.TEXT_KEYS and not structured_tags.frame_unique(values):
         raise ValueError('Use a distinct language and description for each lyric track.')
     rights='allowed' if request.POST.get('authorized')=='1' else 'withheld'
-    # Retyping an already restricted provider value is not a
-    # way to grant it new redistribution rights.
-    if rights=='allowed' and query.filter(source='musicbrainz',values=values,rights__in=['unreviewed','withheld']).exists() and not query.filter(source='musicbrainz',values=values,rights='allowed').exists():
-        raise ValueError('Existing provider evidence has restricted or unreviewed rights. Select or retain it without output permission.')
-    if rights=='allowed' and field in structured_tags.TEXT_KEYS:
-        # Changing the surrounding set must not upgrade a
-        # restricted track. Compare each complete JSON record.
-        provider=query.filter(source='musicbrainz')
-        for record in values:
-            containing=provider.filter(values__contains=[record])
-            if (containing.filter(rights__in=['unreviewed','withheld']).exists()
-                    and not containing.filter(rights='allowed').exists()):
-                raise ValueError('A lyric track has restricted provider rights. Keep this set catalog-only.')
+    if rights == 'allowed':
+        check_output_permission(subject, field, scope, values)
     return current, None, values, rights
 
 
@@ -236,7 +259,7 @@ def confirmation(request, scope, pk):
     choices = [('Field', fields.FIELDS[field].label), ('Decision', ACTIONS[action]),
                ('Current', summary(current, scope)),
                ('Origin', f'{SOURCES.get(origin.source, "Evidence")} · #{origin.pk}' if origin else 'Manual entry'),
-               ('Proposed', '\n'.join(fields.display_values(field, values))),
+               ('Proposed', '\n'.join(fields.display_values(field, values, credit_members=True))),
                ('Protection', 'No manual lock' if action == 'unlock' else 'Protected'),
                ('Redistribution', rights.capitalize())]
     return f'{scope.capitalize()} · {label_for(scope, subject)} · {subject.pk}', choices
@@ -262,13 +285,27 @@ def numbered(qs, request, order, param):
 
 
 def decisions(request, scope, subject, field, query):
-    qs = Event.objects.filter(kind='manual_metadata_fact', data__scope=scope,
-                              data__subject=str(subject.pk), data__field=field)
+    history = Q(kind='manual_metadata_fact', data__scope=scope, data__subject=str(subject.pk))
+    if scope in ('artist','album') and query.filter(manual=True).exists():
+        # Older transfers have no scope. Match their immutable destination
+        # fact as well as the subject UUID, even after another merge.
+        from django.db.models import Func, JSONField
+        destination = query.filter(manual=True).annotate(
+            fact_number=Func('pk',function='to_jsonb',output_field=JSONField())).values('fact_number')
+        history |= (Q(kind='manual_metadata_merge', data__target_subject=str(subject.pk),
+                      data__selected_fact__in=destination)
+                    & (Q(data__scope=scope) | Q(data__scope__isnull=True)))
+    qs = Event.objects.filter(history, data__field=field)
     page = numbered(qs, request, ('-pk',), 'decision_cursor')
     keys = ('previous_fact', 'origin_fact', 'selected_fact')
     ids = {event.data.get(key) for event in page for key in keys
            if type(event.data.get(key)) is int and 0 < event.data[key] < 2**63}
     found = {row.pk: summary(row, scope) for row in query.filter(pk__in=ids)}
+    source_ids = {event.data.get('origin_fact') for event in page
+                  if event.kind=='manual_metadata_merge' and type(event.data.get('origin_fact')) is int
+                  and event.data['origin_fact'] in ids}
+    sources = {row.pk: row for row in MetadataFact.objects.filter(
+        pk__in=source_ids, field=field, manual=True, **{scope+'__isnull':False})}
     rows = []
     for event in page:
         data = event.data
@@ -278,10 +315,21 @@ def decisions(request, scope, subject, field, query):
                 return f'#{value} · ' + found.get(value, 'Unavailable')
             return 'None recorded'
         actor = data.get('actor')
+        action = ACTIONS.get(str(data.get('action')), 'Recorded decision')
+        origin = item('origin_fact')
+        source = None
+        if event.kind=='manual_metadata_merge':
+            action = 'Protected selection copied by merge'
+            source_id = data.get('origin_fact')
+            original = sources.get(source_id) if type(source_id) is int else None
+            origin = 'Original evidence unavailable'
+            if original and str(getattr(original, scope+'_id')) == data.get('source_subject'):
+                source = data['source_subject']
+                origin = f'#{original.pk} · ' + summary(original, scope)
         rows.append({'date': event.created_at, 'actor': actor if type(actor) is int else None,
-                     'action': ACTIONS.get(str(data.get('action')), 'Recorded decision'),
+                     'action': action, 'source_subject': source, 'origin_id': data.get('origin_fact'),
                      'before': item('previous_fact'), 'after': item('selected_fact'),
-                     'origin': item('origin_fact')})
+                     'origin': origin})
     return page, rows
 
 
@@ -341,7 +389,7 @@ def detail(request,scope,pk):
             spec=specs.get(field)
             if not spec or not decidable(spec):raise ValueError('Core identity and measurements have separate controls.')
             action=request.POST.get('action','')
-            with maintenance():
+            with maintenance(request.user.pk):
                 locked=facts.SUBJECTS[scope].objects.select_for_update().get(pk=subject.pk)
                 if getattr(locked,'merged_into_id',None):raise ValueError('Catalog entity was merged; reopen the canonical identity')
                 current, origin, values, rights = proposal(request, scope, locked)

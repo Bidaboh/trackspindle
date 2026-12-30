@@ -59,6 +59,26 @@ def prefix_length(value, rows):
     return 0
 
 
+def album_member(tags, release):
+    """One named member backed by the same ID or the entire release credit."""
+    source = tags.get('albumartist') or []
+    ids = [artist_id(v) for v in tags.get('musicbrainz_albumartistid') or []]
+    if len(source) != 1 or not ids or '' in ids or len(set(ids)) != len(ids):
+        return None
+    rows = members(release.get('artist-credit'))
+    known = {r['id'] for r in rows}
+    names = {key(r['name']) for r in rows}
+    if (len(rows) < 2 or len(known) != len(rows) or len(names) != len(rows)
+            or rows[-1]['join'].strip() or key(source[0]) in ('various', 'various artists')
+            or any(key(r['join']) not in ('/', '&', '+', ',', 'and', 'vs', 'vs.', '•')
+                   for r in rows[:-1])):
+        return None
+    named = next((r['id'] for r in rows if key(r['name']) == key(source[0])), None)
+    if named == rows[0]['id'] and set(ids) in ({named}, known):
+        return dict(named=named, ordered=[r['id'] for r in rows], supplied=sorted(ids))
+    return None
+
+
 def compare(tags, release, track, recording):
     credit = track.get('artist-credit') or []
     rows = members(credit)

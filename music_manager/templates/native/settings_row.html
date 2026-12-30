@@ -9,17 +9,18 @@
 <details class="setting-edit" {% if row.problem or row.blocked or row.invalid_environment %}open{% endif %}>
 <summary>{% if row.blocked %}Why changes are blocked{% else %}Edit and inspect sources{% endif %}</summary>
 <p class="small">Environment · {% if row.invalid_environment %}Invalid value{% elif row.origin == 'Environment' %}{{ row.fallback|default:"Empty" }}{% else %}Unset{% endif %}<br>Application default · {{ row.default|default:"Empty" }}</p>
-{% if row.invalid_environment %}<p class="alert alert-warning">Correct the environment value before clearing this override.</p>{% endif %}
+{% if row.repairable %}<p class="alert alert-warning">The environment value is invalid. Without a saved override, the application uses its default until you correct the environment.</p>
+{% elif row.invalid_environment %}<p class="alert alert-warning">Correct the environment value before clearing this override.</p>{% endif %}
 {% for reason in row.blocked %}<p class="alert alert-warning">{{ reason }}</p>{% endfor %}
 {% if row.impact == 'Pause and drain' %}<p>Choose an existing, canonical directory separate from the other roots. Files stay in place. {% if row.name != 'BACKUP_DIRECTORY_PATH' %}Changing a music root triggers a read-only reconciliation.{% endif %} Refresh after resolving blockers.</p>{% endif %}
-{% if row.problem %}<p class="alert alert-warning" id="issue-{{ row.name }}">{{ row.problem }} No change saved. {% if row.proposal %}Check the proposed value below.{% else %}Review the current value before trying again.{% endif %}</p>{% endif %}
+{% if row.problem %}<p class="alert alert-warning" id="issue-{{ row.name }}">{{ row.problem }} No change saved. {% if row.redisplayed %}Check the proposed value below.{% else %}Review the current value before trying again.{% endif %}</p>{% endif %}
 {% if not row.blocked %}
 <form method="post" action="{% url 'settings' %}">{% csrf_token %}<input type="hidden" name="name" value="{{ row.name }}">
 <label class="w-100">Proposed {{ row.label }}
-{% if row.choices %}<select {% if row.problem %}aria-describedby="issue-{{ row.name }}" aria-invalid="true"{% endif %} name="value" class="form-select">{% for value,label in row.choices.items %}<option value="{{ value }}" {% if value == row.proposal|default:row.value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
-{% else %}<input class="form-control" {% if row.problem %}aria-describedby="issue-{{ row.name }}" aria-invalid="true"{% endif %} name="value" value="{{ row.proposal|default:row.value }}" {% if row.numeric %}type="number" min="{{ row.minimum|default:0 }}"{% if row.maximum %} max="{{ row.maximum }}"{% endif %} step="1" required{% endif %}>{% endif %}</label>
+{% if row.choices %}<select {% if row.problem %}aria-describedby="issue-{{ row.name }}" aria-invalid="true"{% endif %} name="value" class="form-select">{% for value,label in row.choices.items %}<option value="{{ value }}" {% if value == row.proposal %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+{% else %}<input class="form-control" {% if row.problem %}aria-describedby="issue-{{ row.name }}" aria-invalid="true"{% endif %} name="value" value="{{ row.proposal }}" {% if row.numeric %}type="number" min="{{ row.minimum|default:0 }}"{% if row.maximum %} max="{{ row.maximum }}"{% endif %} step="1" required{% endif %}>{% endif %}</label>
 <div class="dashboard-actions mt-2"><button class="dashboard-button dashboard-button-primary" name="action" value="save">Review change</button>
-{% if row.saved and not row.invalid_environment %}<button class="dashboard-button" name="action" value="clear" formnovalidate>Clear override…</button><small>Returns to {{ row.origin }} · {{ row.fallback|default:"Empty" }}</small>{% endif %}</div></form>
+{% if row.saved and not row.invalid_environment or row.saved and row.repairable %}<button class="dashboard-button" name="action" value="clear" formnovalidate>Clear override…</button><small>Returns to {{ row.origin }} · {{ row.fallback|default:"Empty" }}</small>{% endif %}</div></form>
 {% endif %}</details>
 {% endif %}{% if row.name == 'DISCOVERY_EXCLUDE_GLOBS' and user.is_staff %}
 <details {% if preview %}open{% endif %}><summary>Preview exclusions</summary>

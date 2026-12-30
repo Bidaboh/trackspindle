@@ -18,7 +18,7 @@
   }
 
   // Scope is supplied by the page, never inferred from an arbitrary checkbox.
-  function selection({root,actions,end,count}) {
+  function selection({root,actions,end,count,navigate=null}) {
     const jump=document.createElement('button');
     jump.type='button';
     jump.className='dashboard-button dashboard-button-small at-jump';
@@ -46,19 +46,23 @@
       if (dirty) losses.push('unsaved priority changes');
       return window.confirm('Changing this view clears '+losses.join(' and ')+'. Continue?');
     }
-    // Capture before orientation records a destination. Preserve modified clicks,
-    // same-document jumps, downloads, previews and all action submissions.
-    root.addEventListener('click',event=>{
+    // A page with independent drafts can also guard the shell and actions.
+    // Keep ordinary bounded selection scoped to its own links and GET forms.
+    const area=navigate ? document : root;
+    area.addEventListener('click',event=>{
       const link=event.target.closest('a[href]');
       if (!link || event.defaultPrevented || event.button!==0 || event.ctrlKey || event.metaKey ||
-          event.shiftKey || event.altKey || link.matches('[download],[data-play]') ||
+          event.shiftKey || event.altKey || link.matches('[download],[data-play],[data-dismiss-confirm]') ||
           (link.target && link.target!=='_self') || link.origin!==location.origin ||
           (link.pathname===location.pathname && link.search===location.search && link.hash)) return;
-      if (!allow()) event.preventDefault();
+      if (navigate) navigate(event,null);
+      else if (!allow()) event.preventDefault();
     },true);
-    root.addEventListener('submit',event=>{
-      if (!event.defaultPrevented && event.target.method==='get' && !event.target.target && !allow())
-        event.preventDefault();
+    area.addEventListener('submit',event=>{
+      const form=event.target;
+      if (event.defaultPrevented || (form.target && form.target!=='_self') || form.method==='dialog') return;
+      if (navigate) navigate(event,form);
+      else if (form.method==='get' && !allow()) event.preventDefault();
     },true);
     return update;
   }

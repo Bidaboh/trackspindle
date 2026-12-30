@@ -7,7 +7,7 @@ TIMING=('missing','both within tolerance','release only','recording only','both 
 
 def variant(config,report,mid,item,tags):
     """Fetch a distinct recording representation. Never infer an alias from a name."""
-    from .recording_competition import lookup
+    from .recording_competition import lookup, metadata_differences
     from .identity import valid_external_id
     facts=report.setdefault('variants',{}).setdefault(mid,dict(status='unavailable'))
     try:
@@ -20,11 +20,7 @@ def variant(config,report,mid,item,tags):
         return None
     if not isinstance(detail,dict):
         return None
-    codes=detail.get('isrcs',[])
-    if (detail.get('id')!=mid or detail.get('title')!=item.get('title')
-            or detail.get('artist-credit')!=item.get('artist-credit')
-            or not isinstance(codes,list) or not all(isinstance(x,str) for x in codes)
-            or sorted(codes)!=sorted(item.get('isrcs',[]))):
+    if metadata_differences(item,detail):
         facts['status']='conflict'
         return None
     links=detail.get('relations')

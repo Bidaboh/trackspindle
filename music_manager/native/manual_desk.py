@@ -109,4 +109,4 @@ def context(row, form):
 def comparison(tags, proposal):
     for key, label in FIELDS:
         yield (label, ' · '.join(tags.get(key, [])), proposal['text'].get(key, ''),
-               key in proposal['conflicts'])
+               proposal['local_comparison'].get(key) or ('missing' if not tags.get(key) else ''))

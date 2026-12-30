@@ -27,7 +27,7 @@ from typing import Any
 
 from mutagen import File
 from mutagen.aac import AAC
-from mutagen.apev2 import APEv2File
+from mutagen.apev2 import APEBinaryValue, APEExtValue, APETextValue, APEv2File
 from mutagen.asf import ASF, ASFUnicodeAttribute
 from mutagen.flac import FLAC
 from mutagen.id3 import (
@@ -171,9 +171,23 @@ ID3_TXXX_MAP = {
 }
 
 
+def ape_text_values(value: Any) -> list[str] | None:
+    """Expand APE text only. The scalar .value joins entries with NUL."""
+    if not isinstance(value, APETextValue):
+        return None
+    # Keep the original text for portable read-back, including whitespace.
+    # An external reference or binary item must never become a text claim.
+    return list(value)
+
+
 def _decode(value: Any) -> str:
     if value is None:
         return ""
+    if isinstance(value, (APEBinaryValue, APEExtValue)):
+        return ""
+    if isinstance(value, APETextValue):
+        # A scalar consumer may not pick a winner from competing claims.
+        return value[0].strip() if len(value) == 1 else ""
     if isinstance(value, bytes):
         try:
             return value.decode("utf-8").strip("\x00")
@@ -194,18 +208,15 @@ def _decode(value: Any) -> str:
 def _values(value: Any) -> list[str]:
     if value is None:
         return []
-    if isinstance(value, (str, bytes)):
-        text = _decode(value)
-        return [text] if text else []
-    if isinstance(value, (tuple, list)):
-        result = []
-        for item in value:
-            text = _decode(item)
+    result = []
+    items = value if isinstance(value, (tuple, list)) else (value,)
+    for item in items:
+        entries = item if isinstance(item, APETextValue) else (item,)
+        for entry in entries:
+            text = _decode(entry)
             if text:
                 result.append(text)
-        return result
-    text = _decode(value)
-    return [text] if text else []
+    return result
 
 
 def _dict_lookup(tags: Any, candidates: list[str]) -> list[str]:
@@ -389,7 +400,9 @@ def _dedupe(values: list[str]) -> list[str]:
     seen: set[str] = set()
     for item in values:
         value = _decode(item).strip()
-        if not value:
+        # APE lists have already been expanded. A residual NUL in any
+        # scalar is malformed and cannot be stored in a JSONB checkpoint.
+        if not value or "\x00" in value:
             continue
         marker = value.casefold()
         if marker not in seen:
@@ -459,7 +472,7 @@ def _read_generic(audio: Any, family: str) -> dict[str, list[str]]:
             ("Disc", "discnumber", "disctotal"),
         ):
             values = _dict_lookup(tags, [tag_key])
-            if values:
+            if len(values) == 1:
                 number, total = _split_pair(values[0])
                 if number:
                     result[number_key] = [number]
@@ -470,11 +483,11 @@ def _read_generic(audio: Any, family: str) -> dict[str, list[str]]:
         # total if the composite Track/Disc value did not provide one.
         if not result.get("tracktotal"):
             values = _dict_lookup(tags, ["TRACKTOTAL", "TOTALTRACKS", "TOTAL TRACKS"])
-            if values:
+            if len(values) == 1:
                 result["tracktotal"] = [values[0]]
         if not result.get("disctotal"):
             values = _dict_lookup(tags, ["DISCTOTAL", "TOTALDISCS", "TOTAL DISCS"])
-            if values:
+            if len(values) == 1:
                 result["disctotal"] = [values[0]]
 
     elif family == "asf":
@@ -680,9 +693,16 @@ def _write_generic(audio: Any, family: str, changes: dict[str, str]) -> list[str
     for field, value in changes.items():
         if field not in mapping:
             raise TagAdapterError(f"Field {field} has no {family} mapping.")
+        if family == "ape":
+            if not isinstance(value, str) or "\0" in value:
+                raise TagAdapterError("Expected one APE text value")
+            if mapping[field] in tags and not isinstance(tags[mapping[field]], APETextValue):
+                raise TagAdapterError("Refusing to replace a non-text APE item")
         if family == "ape" and field in ("tracknumber", "tracktotal", "discnumber", "disctotal"):
             base = "Track" if field.startswith("track") else "Disc"
             old_vals = _dict_lookup(tags, [base])
+            if len(old_vals) > 1:
+                raise TagAdapterError("Ambiguous APE track or disc position")
             old_n, old_t = _split_pair(old_vals[0]) if old_vals else ("", "")
             number_key, total_key = ("tracknumber", "tracktotal") if base == "Track" else ("discnumber", "disctotal")
             number, total = _set_pair(old_n, old_t,

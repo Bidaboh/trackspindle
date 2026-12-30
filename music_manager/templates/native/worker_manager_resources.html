@@ -10,7 +10,9 @@
       <div class="detail-stat"><span>Container I/O pressure</span><strong>{% if runtime.pressure.io != None %}{{ runtime.pressure.io }}%{% else %}—{% endif %}</strong></div>
       <div class="detail-stat"><span>CPU capacity in use</span><strong>{% if runtime.pressure.cpu_use != None %}{{ runtime.pressure.cpu_use }}%{% else %}—{% endif %}</strong></div>
       <div class="detail-stat"><span>Memory headroom</span><strong>{% if runtime.pressure.memory_free != None %}{{ runtime.pressure.memory_free }} MiB{% else %}—{% endif %}</strong></div>
-      <div class="detail-stat"><span>Workers waiting on providers</span><strong>{{ runtime.pressure.provider_waits|default_if_none:"—" }}</strong></div>
+      <div class="detail-stat"><span>Workers analyzing audio</span><strong>{{ runtime.pressure.audio_workers|default_if_none:"—" }}</strong></div>
+      <div class="detail-stat"><span>Workers contacting MusicBrainz or AcoustID</span><strong>{{ runtime.pressure.provider_requests|default_if_none:"—" }}</strong></div>
+      <div class="detail-stat"><span>Workers waiting for provider slots or shared results</span><strong>{{ runtime.pressure.provider_waits|default_if_none:"—" }}</strong></div>
       <div class="detail-stat"><span>Recently sustained slots</span><strong>{{ runtime.recommended|default:"—" }}</strong></div>
       <div class="detail-stat"><span>PostgreSQL pool waiters</span><strong>{{ runtime.pool_wait }}</strong></div>
       <div class="detail-stat"><span>Nonfailed terminal jobs/min</span><strong>{% if runtime.rate != None %}{{ runtime.rate }}{% else %}—{% endif %}</strong></div>
@@ -28,8 +30,9 @@
   <details data-live-disclosure="manager-resource-help">
     <summary>How adaptive mode and resource readings work</summary>
     <p class="detail-help mt-2">Pressure is the share of recent time tasks waited for CPU or I/O within the container, not disk usage or a diagnosis of an individual worker. A dash means unavailable or insufficient evidence. The job rate counts recent terminal outcomes excluding failures, including review and blocked outcomes; it is not a rate of successfully processed tracks.</p>
-    <p class="detail-help">Adaptive mode checks up to eight claimable jobs about every five seconds. It can grow before jobs finish. Busy slots, ready work and the selected speed determine each increase. Sustained pressure reduces the target. Idle slots retire gradually after 30 seconds. Claimed jobs finish normally.</p>
+    <p class="detail-help">Adaptive mode checks up to eight claimable jobs about every five seconds. It can grow before jobs finish. Once jobs finish regularly, it may hold an intermediate worker count for up to 30 seconds to compare throughput under similar demand. Provider waits and resource pressure interrupt the measurement. Busy slots, ready work and the selected speed determine each increase. Sustained pressure reduces the target. Idle slots retire gradually after 30 seconds. Claimed jobs finish normally.</p>
     <p class="detail-help">The rate uses roughly 30 seconds of activity. Recently sustained slots show a suggested starting point learned under steady demand for up to 15 minutes. Resource checks still apply. CPU use reflects the process affinity and container quota. Memory headroom discounts inactive file cache and requires a finite container limit.</p>
+    <p class="detail-help">When provider work occupies at least half the slots and fresh audio is ready, adaptive mode can add one worker within the maximum if CPU and I/O readings show room. This allowance resets after 30 seconds clear of observed provider waits. All slots follow the usual queue order.</p>
     <p class="detail-help">Missing CPU or I/O pressure readings hold ordinary growth. One long task can still trigger a second slot if other work is ready and measured resources permit. Provider pacing and conversion queues can limit growth. Job timing estimates below refresh separately.</p>
   </details>
 </section>

@@ -17,18 +17,25 @@ def require(ok, message):
 from . import worker_runtime
 
 
-def command(args, timeout):
+def command(args, timeout, *, initial_probe=False):
     label = 'FFprobe: inspect stream' if str(args[0]).endswith('ffprobe') else 'FFmpeg: decode audio'
     out = worker_runtime.run(label, subprocess.run, [str(a) for a in args], capture_output=True, text=True, timeout=timeout, result=lambda v: 'Exit OK' if v.returncode == 0 else 'Decoder failed')
+    if out.returncode and initial_probe:
+        # Preserve the classification failure category used by queue.fail().
+        raise RuntimeError('FFprobe failed: ' + out.stderr[-2000:])
     require(out.returncode == 0, 'Audio tool failed: ' + out.stderr[-2000:])
     return out.stdout
 
-@worker_runtime.decorate('Exact lossless PCM fingerprint', lambda v: 'Fingerprint ready' if v[0] else 'Not applicable')
-def pcm(path, ffmpeg, ffprobe, timeout=180):
+def inspect_streams(path, ffprobe, timeout, *, initial=False):
+    return json.loads(command([ffprobe, '-v', 'error', *LOCAL_INPUT, '-show_streams',
+                               '-show_format', '-of', 'json', path], min(timeout, 30), initial_probe=initial))
+
+
+def integer_layout(path, ffprobe, timeout, *, probe=None):
     # Do not apply canonical lossless matching to compressed lossy or float PCM.
     if path.suffix.lower() not in EXTENSIONS:
         return None, 'UNSUPPORTED_CONTAINER'
-    data = json.loads(command([ffprobe, '-v', 'error', *LOCAL_INPUT, '-show_streams', '-show_format', '-of', 'json', path], min(timeout, 30)))
+    data = inspect_streams(path, ffprobe, timeout) if probe is None else probe
     streams = [s for s in data['streams'] if s.get('codec_type') == 'audio']
     if len(streams) != 1 or any(s.get('codec_type')=='video' and not s.get('disposition',{}).get('attached_pic') for s in data['streams']):
         return None, 'EXPECTED_ONE_AUDIO_STREAM'
@@ -50,14 +57,21 @@ def pcm(path, ffmpeg, ffprobe, timeout=180):
     layout = 'mono' if n == 1 else 'stereo'
     if a.get('channel_layout') not in (None, '', 'unknown', layout):
         return None, 'UNSUPPORTED_CHANNEL_LAYOUT'
+    return dict(version=PCM_VERSION, sample_rate=rate, channels=n, layout=layout), None
+
+
+@worker_runtime.decorate('Exact lossless PCM fingerprint', lambda v: 'Fingerprint ready' if v[0] else 'Not applicable')
+def pcm(path, ffmpeg, ffprobe, timeout=180):
+    layout, reason = integer_layout(path, ffprobe, timeout)
+    if not layout:
+        return None, reason
     # FFmpeg hash muxer streams decoded bytes directly, no PCM temp files.
     # No -ar/-ac, no filters, no dither, no normalization.
     result = command([ffmpeg,'-nostdin','-v','error','-xerror',*LOCAL_INPUT,'-i',path,'-map','0:a:0','-vn','-sn','-dn',
                       '-c:a','pcm_s32le','-f','hash','-hash','sha256','-'], timeout).strip()
     match = re.fullmatch(r'SHA256=([0-9a-fA-F]{64})', result)
     require(match and match[1].lower() != hashlib.sha256(b'').hexdigest(), 'Invalid or empty decoded PCM')
-    return dict(version=PCM_VERSION, sample_rate=rate, channels=n, layout=layout,
-                pcm_sha256=match[1].lower()), None
+    return dict(layout, pcm_sha256=match[1].lower()), None
 
 
 
@@ -77,4 +91,3 @@ def display_reason(analysis):
 
 def key(result):
     return hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest() if result else ''
-

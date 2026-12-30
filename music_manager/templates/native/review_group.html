@@ -3,7 +3,7 @@
 {% block page_title %}Group Approval · {% endblock %}
 {% block content %}
 <link rel="stylesheet" href="{% static 'group-approval.css' %}?v=2">
-<script defer src="{% static 'group-approval.js' %}?v=3"></script>
+<script defer src="{% static 'group-approval.js' %}?v=rf1"></script>
 <div class="detail-page ga" id="release-desk">
   <div class="section-head flex-wrap mb-3">
     <h1 class="m-0">Group Approval</h1>
@@ -60,7 +60,7 @@
   {% if discs or slot %}
     <details class="detail-panel ga-map"{% if slot %} open{% endif %}>
       <summary>Position map · suggested tracks across pages</summary>
-      <p class="detail-help">Counts show distinct pending files within the filename or folder search. Choose a position to find its files across pages. A file may appear more than once across the map. This view cannot establish missing tracks or album completion.</p>
+      <p class="detail-help">Counts include all saved suggestions for each pending file, including older evidence. Each position counts a file once. Overlap warnings use active reviews with recorded links to the tracklist and exclude older versions when a current tracklist is available. Choose a position to find files across pages.</p>
       {% for disc, tracks in discs.items %}
         <h3 class="h6">Disc {{ disc }}</h3>
         <div class="dashboard-actions flex-wrap mb-2">
@@ -78,7 +78,7 @@
     <div class="ga-search my-3" data-tools hidden>
       <label>Filter this page<select class="form-select" id="ga-filter">
         <option value="all">All files</option><option value="strong">Strong matches</option><option value="single">One placement</option>
-        <option value="multiple">Multiple placements</option><option value="warning">Conflicting evidence</option>
+        <option value="multiple">Multiple placements</option><option value="warning">Evidence to check</option>
         <option value="shared">Overlapping suggestions</option>{% if token %}<option value="selected">Selected files</option>{% endif %}
       </select></label>
       <button class="dashboard-button" type="button" data-show>Show all files on page</button>
@@ -101,15 +101,17 @@
       <small class="detail-help">Strong matches require an unambiguous suggestion, matching title, artist, disc and track, duration within two seconds and no conflicting evidence. Select all suggested tracks fills visible, unassigned files, including suggestions with warnings or shared positions. Strong selection skips shared choices. Both preserve existing assignments. Choices stay on this page. Preview before changing the search, position or page. The page expires after 30 minutes.</small>
     {% endif %}
     {% for row in rows %}
-      <details class="ga-file" data-file data-tags="{% if row.strong %}strong {% endif %}{% if row.multiple %}multiple{% elif row.options %}single{% endif %}{% if row.warning %} warning{% endif %}{% if row.shared %} shared{% endif %}">
+      <details class="ga-file" id="ga-{{ row.pk }}"{% if row.expanded %} open{% endif %} data-file data-tags="{% if row.strong %}strong {% endif %}{% if row.multiple %}multiple{% elif row.placement_count %}single{% endif %}{% if row.warning %} warning{% endif %}{% if row.shared %} shared{% endif %}">
         <summary>
           <span><strong>{{ row.filename }}</strong><small>{{ row.folder|default:"Top level" }}</small></span>
-          <span>{% if row.suggestion %}<strong class="{% if row.strong %}text-success-emphasis{% endif %}">{% if row.strong %}Strong match{% else %}Suggested{% endif %} · {{ row.suggestion.coord }} · {{ row.suggestion.visible_text.title }}</strong><br>{% endif %}{{ row.placement_count }} placement{{ row.placement_count|pluralize }}{% if row.placement_count != row.options|length %} · {{ row.options|length }} records{% endif %}{% if row.warning %} · <b class="text-warning-emphasis">Check evidence</b>{% if row.concerns %}<small>{{ row.concerns|join:", " }}</small>{% endif %}{% endif %}{% if row.shared %} · Overlapping suggestions{% endif %}{% if row.block %} · {{ row.block }}{% endif %}</span>
+          <span>{% if row.suggestion %}<strong class="{% if row.strong %}text-success-emphasis{% endif %}">{% if row.strong %}Strong match{% else %}Suggested{% endif %} · {{ row.suggestion.coord }} · {{ row.suggestion.visible_text.title }}</strong><br>{% endif %}{{ row.placement_count }} eligible placement{{ row.placement_count|pluralize }} · {{ row.record_count }} record{{ row.record_count|pluralize }}{% if row.warning %} · <b class="text-warning-emphasis">Check evidence</b>{% if row.concerns %}<small>{{ row.concerns|join:", " }}</small>{% endif %}{% endif %}{% if row.shared %} · Overlapping suggestions{% endif %}{% if row.block %} · {{ row.block }}{% endif %}</span>
           <strong data-choice>Pending</strong>
         </summary>
         <div class="ga-body">
           <p>{{ row.reason }}</p>
-          {% if user.is_staff and not blocked and not row.block %}<p class="detail-help">Missing a track option? <a target="_blank" rel="noopener" href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}&amp;suggest_release={{ release_id }}#rd-release">Search the full release for this file ↗</a></p>{% endif %}
+          {% if user.is_staff and not blocked and row.can_search %}<p class="detail-help"><a target="_blank" rel="noopener" href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}&amp;suggest_release={{ release_id }}#rd-release">Search the full release for this file ↗</a> · Reload this page after adding new evidence.</p>{% endif %}
+          {% if row.conflicting_evidence %}<p class="text-warning-emphasis">Saved comparisons disagree. Inspect the individual records before choosing.</p>{% endif %}
+          {% if row.acoustic_unknown %}<p class="detail-help">The saved AcoustID policy is unavailable. Scores are shown for reference only.</p>{% elif row.acoustic_summary.enabled %}<p class="detail-help">Saved AcoustID minimum {{ row.acoustic_summary.minimum|floatformat:3 }}</p>{% else %}<p class="detail-help">AcoustID was disabled for this comparison.</p>{% endif %}
           {% if row.suggestion %}<p>Best-supported placement · {{ row.suggestion.coord }} · {{ row.suggestion.visible_text.artist }} — {{ row.suggestion.visible_text.title }}{% if row.suggestion.delta != None %} · Duration difference {{ row.suggestion.delta|floatformat:0 }} ms{% endif %}{% if row.suggestion.acoustic_score != None %} · AcoustID {{ row.suggestion.acoustic_score|floatformat:3 }}{% endif %}</p>{% endif %}
           <p>Source tags · {{ row.source.artist|default:"Unknown artist" }} — {{ row.source.title|default:"Untitled" }} · Disc {{ row.source.discnumber|default:"—" }} · Track {{ row.source.tracknumber|default:"—" }}
             {% if row.technical.format_family %} · {{ row.technical.format_family|upper }}{% endif %}{% if row.technical.duration %} · {{ row.technical.duration|floatformat:1 }} s{% endif %}</p>
@@ -118,36 +120,7 @@
             {% if not blocked and not row.block %}<audio controls preload="none" aria-label="Listen to {{ row.filename }}" src="{% url 'review-audio' row.pk %}"></audio>{% endif %}
             <a class="dashboard-button" href="{% url 'review' row.pk %}?inbox={{ inbox|urlencode }}" target="_blank" rel="noopener">Review Audio ↗</a>
           </div>
-          {% if token and row.tracks %}
-            <label class="d-block mb-2" data-assign hidden>Assign a track for {{ row.filename }}
-              <select class="form-select" data-track>
-                <option value="">Leave pending</option>
-                {% for c in row.tracks %}<option value="{{ c.pk }}">{{ c.coord }} · {{ c.visible_text.title }} · {{ c.visible_text.artist }}{% if c.warning %} · Check evidence{% endif %}{% if row.placement_count != row.options|length %} · #{{ c.pk }}{% endif %}</option>{% endfor %}
-              </select>
-            </label>
-          {% endif %}
-          <fieldset>
-            <legend class="visually-hidden">Placement for {{ row.filename }}</legend>
-            {% if token and not row.block %}<label class="ga-option"><input type="radio" name="candidate_{{ row.pk }}" value="" checked> Leave pending</label>{% endif %}
-            {% for candidate in row.options %}
-              <div class="ga-option" data-coord="{{ candidate.coord }}">
-                <label>
-                  {% if token and candidate.allowed %}<input type="radio" name="candidate_{{ row.pk }}" value="{{ candidate.pk }}" data-slot="{{ candidate.coord }}"{% if candidate == row.suggestion %} data-suggested{% if row.strong %} data-strong{% endif %}{% endif %}{% if candidate.roster_conflict %} data-unlisted{% endif %} data-conflict="{{ candidate.warning|yesno:'1,0' }}">{% endif %}
-                  <strong>Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</strong>
-                  · {{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}
-                </label>
-                {% if not candidate.allowed and not row.block %}<p>Incomplete or local placement. Inspect individually in Review Audio.</p>{% endif %}
-                {% if row.placement_count != row.options|length %}<small>Evidence record #{{ candidate.pk }}</small>{% endif %}
-                {% if candidate.shared %}<p class="text-warning-emphasis">Another file also has this option. Check your selected positions for duplicates.</p>{% endif %}
-                {% if candidate.acoustic_conflict %}<p class="text-warning-emphasis">AcoustID also points to a different recording. Check the audio.</p>{% endif %}
-        {% if candidate.roster_conflict %}<p class="text-warning-emphasis">This recording or release track differs from the current cached tracklist. Check the release before approving.</p>{% endif %}
-        {% include 'native/candidate_evidence.html' with candidate=candidate only %}
-                {% if candidate.evidence.filename_conflicts %}<p class="text-warning-emphasis">Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
-                {% for label,values,proposed,status in candidate.comparison %}{% if status == 'Different' %}<p><strong>{{ label }}</strong> · {{ values|join:" / " }} → {{ proposed }}</p>{% endif %}{% endfor %}
-                <a href="{% url 'review' row.pk %}?pick={{ candidate.pk }}&amp;inspect={{ candidate.pk }}&amp;inbox={{ inbox|urlencode }}#placements" target="_blank" rel="noopener">Compare this placement ↗</a>
-              </div>
-            {% empty %}<p>Suggestions changed. Refresh the page.</p>{% endfor %}
-          </fieldset>
+          {% include 'native/group_options.html' %}
         </div>
       </details>
     {% empty %}

@@ -7,8 +7,8 @@ from django.contrib.auth.decorators import login_required
 from django.http import HttpResponse, HttpResponseNotModified
 from django.views.decorators.http import require_safe
 from .configuration import effective
-from .models import Artwork, Location
-from . import artwork, retention
+from .models import Edition
+from . import artwork
 
 PLACEHOLDER = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="6" fill="#777"/><circle cx="48" cy="48" r="31" fill="#333"/><circle cx="48" cy="48" r="12" fill="#aaa"/><circle cx="48" cy="48" r="4" fill="#333"/></svg>'
 
@@ -23,18 +23,14 @@ def placeholder():
 @login_required
 @require_safe
 def cover(request,pk):
-    record=Artwork.objects.filter(edition_id=pk).order_by('-pk').first()
-    if not record:return placeholder()
+    edition=Edition.objects.only('provenance').filter(pk=pk).first()
+    if not edition:return placeholder()
     size=640 if request.GET.get('size')=='large' else 160
     try:
-        root=retention.role_root(effective(),'jellyfin')
-        path=retention.safe_path(root,record.relative_path)
-        if path.name!='cover.jpg' or path.parent==root:return placeholder()
-        prefix=str(path.parent.relative_to(root))+'/'
-        locations=Location.objects.filter(role='jellyfin',root=str(root),present=True,
-                    relative_path__startswith=prefix,track__isnull=False)
-        if not locations.filter(track__edition_id=pk).exists() or locations.exclude(track__edition_id=pk).exists():
-            return placeholder()
+        config=effective()
+        path=artwork.cover_path(edition,config)
+        if path is None:return placeholder()
+        record=artwork.master_record(edition,config,path)
         # Render only recorded previously validated bytes, never arbitrary files.
         with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as source:
             st=os.fstat(source.fileno())

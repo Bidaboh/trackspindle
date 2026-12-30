@@ -10,7 +10,7 @@ services:
     volumes:
       - postgres:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 5s
       timeout: 5s
       retries: 12
@@ -55,6 +55,9 @@ services:
     security_opt: [no-new-privileges:true]
     healthcheck:
       test: ["CMD", "python", "-m", "music_manager.native.healthcheck"]
+      # Startup includes migrations, recovery and static files. A successful
+      # probe still marks the app ready immediately. Keep steady checks strict.
+      start_period: 600s
       interval: 10s
       timeout: 5s
       retries: 12

@@ -1,12 +1,17 @@
 """Bounded rotating application log files, separate from permanent DB history."""
+import errno
 import logging
+import os
 import re
+import stat
 import sys
 import time
-from logging.handlers import RotatingFileHandler
+from contextlib import contextmanager
 from pathlib import Path
 
 DIRECTORY=Path('/config/logs')
+ACTIVE='application.log'
+NAMES=(ACTIVE,)+tuple(f'{ACTIVE}.{i}' for i in range(1,11))
 handler=None
 
 # stderr is untrusted: use an exact grammar for recognized decoder messages.
@@ -115,24 +120,46 @@ def known_failure(text):
     return None
 
 
+# Header, form, saved-setting and environment names used by this application.
+# Match only assigned values. Do not withhold a path for containing a key name.
+_CREDENTIAL_NAME = r"""(?:
+    (?:[a-z0-9]+[_-])*(?:token|api[_-]?key|password[12]?|passwd|secret|secret[_-]key) |
+    acoustid[_-](?:app|client|user)[_-]key | user[_-]key | credential |
+    credential\.v1\.(?:acoustid(?:_user)?|discogs|creditsfm) |
+    database_url | pgpassword | backup_signing_key | mm_restore |
+    (?:proxy-)?authorization | (?:set-)?cookie | sessionid | csrfmiddlewaretoken | (?:x-)?csrftoken
+)"""
+_CREDENTIAL = re.compile(
+    r"""(\b""" + _CREDENTIAL_NAME + r"""["']?[ \t]*[:=][ \t]*)
+        (?:"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=\r|\n|\Z)) |
+           '(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=\r|\n|\Z)) |
+           [^\s&,;]+)""", re.I | re.X)
+
+
 def diagnostic(value):
-    """Display projection only. Original stored evidence remains unchanged."""
-    from .metadata_fields import safe_display
-    if not value:return ''
-    text=str(value)
-    summary=known_failure(text)
-    if summary:return summary
-    if (len(text)>2000 or not text.isprintable() or
-            re.search(r'(?i)(?:\b(?:basic|bearer)\s+\S+|\b(?:password|secret|token|api[_ -]?key)\b|'
-                      r'\w+://|[?&]\w+=|-----BEGIN |(?:^|\s)--?\w+\s+)',text)):
-        return 'Details withheld by display safety filter'
-    return safe_display(text) or 'Details withheld by display safety filter'
+    """Operational text for escaped UI output. Keep metadata policy separate."""
+    if not value:
+        return ''
+    # Credentials can occur inside provider, transport or database failures.
+    # Redact the value locally so nearby paths and error messages survive.
+    text = re.sub(r'(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@', r'\1[redacted]@', str(value))
+    text = re.sub(r'(?im)^([ \t]*(?:authorization|proxy-authorization|cookie|set-cookie):)[^\r\n]*',
+                  r'\1 [redacted]', text)
+    text = re.sub(r'-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)',
+                  '[redacted private key]', text, flags=re.S)
+    text = re.sub(r'(?i)(\b(?:basic|bearer)[ \t]+)[^\s"\',;]+', r'\1[redacted]', text)
+    return _CREDENTIAL.sub(r'\1[redacted]', text)
 
 
 # Persist reviewed event descriptions only. Never format arbitrary arguments,
 # traceback text, exception messages, URLs or third-party log payloads.
 EVENTS={
     'Discovery scan interrupted','Backup or statistics iteration failed',
+    'Review source sweep interrupted','Full permanent inventory interrupted',
+    'Online permanent inventory interrupted','Publication scheduling interrupted',
+    'Raw discovery interrupted','Provider cache expiry interrupted',
+    'Discovery control iteration interrupted','Could not confirm the exact attempt outcome',
+    'Worker pool checkout delayed','Bulk retry maintenance interrupted',
     'Album metadata queue expansion failed','Metadata enrichment queue expansion failed',
     'Metadata request dispatch interrupted','Maintenance iteration failed',
     'Worker could not continue safely','Database restore failed',
@@ -140,6 +167,11 @@ EVENTS={
 }
 DYNAMIC={
     'Job %s failed':'Job failed',
+    'Bulk retry dispatch failed for %s':'Bulk retry dispatch failed',
+    'Post-commit cleanup deferred for %s':'Post commit cleanup deferred',
+    'Attempt completed before worker cleanup failed for %s':'Worker cleanup deferred',
+    'Could not record deferred cleanup for job %s':'Deferred cleanup recording failed',
+    'Deferred %s stage cleanup after successful job %s':'Stage cleanup deferred',
     'Verified historical publication ownership from completed operation %s and matching final stage journal':'Historical publication ownership verified',
     'Cover unavailable for %s (%s)':'Cover unavailable',
     'Temporary upgraded archive remains: %s':'Temporary upgraded archive remains',
@@ -178,27 +210,182 @@ def preview(data):
     return '\n'.join(rows)
 
 
-class PrivateRotatingHandler(RotatingFileHandler):
+@contextmanager
+def _directory(*, create=False):
+    # Pin /config before creating or opening its private logs child.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(DIRECTORY.parent, flags)
+    try:
+        if create:
+            try:
+                os.mkdir(DIRECTORY.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+        folder = os.open(DIRECTORY.name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        info = os.fstat(folder)
+        if (info.st_uid != os.geteuid() or info.st_mode & 0o077
+                or DIRECTORY.resolve(strict=True) != DIRECTORY
+                or not os.path.samestat(info, DIRECTORY.lstat())):
+            raise OSError('Unsafe application log directory')
+        yield folder
+    finally:
+        os.close(folder)
+
+
+def _inspect(folder, name, expected=None, *, legacy=False):
+    info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    # Older handlers created ordinary 0666 & ~UMASK files inside 0700 logs.
+    allowed = (0o600, 0o640, 0o644, 0o660, 0o664) if legacy else (0o600,)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) not in allowed
+            or (expected is not None and not os.path.samestat(info, expected))):
+        raise OSError('Unsafe application log entry')
+    return info
+
+
+@contextmanager
+def _open_log(folder, name, *, append=False, legacy_info=None, exclusive=False):
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= (os.O_WRONLY | os.O_APPEND) if append else os.O_RDONLY
+    migrate = legacy_info is not None
+    before = None
+    if not exclusive:
+        try:
+            before = _inspect(folder, name, legacy_info, legacy=migrate)
+        except FileNotFoundError:
+            if not append:
+                raise
+    if before is None:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(name, flags, 0o600, dir_fd=folder)
+    try:
+        opened = os.fstat(fd)
+        if before is not None and not os.path.samestat(before, opened):
+            raise OSError('Application log changed while opening')
+        current = _inspect(folder, name, opened, legacy=migrate)
+        if migrate and stat.S_IMODE(current.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+            _inspect(folder, name, opened)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def private_log_reader():
+    with _directory() as folder, _open_log(folder, ACTIVE) as fd:
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            yield stream
+
+
+def _inventory(folder):
+    # Preflight the entire rotation before changing any filenames.
+    files = {}
+    for name in NAMES:
+        try:
+            info = _inspect(folder, name, legacy=True)
+        except FileNotFoundError:
+            continue
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            with _open_log(folder, name, legacy_info=info) as fd:
+                info = os.fstat(fd)
+        files[name] = info
+    return files
+
+
+def _rotate(folder, active):
+    from .publication import _rename_exclusive
+    files = _inventory(folder)
+    _inspect(folder, ACTIVE, active)
+    if NAMES[-1] in files:
+        _inspect(folder, NAMES[-1], files[NAMES[-1]])
+        os.unlink(NAMES[-1], dir_fd=folder)
+    for index in range(len(NAMES)-2, -1, -1):
+        source, target = NAMES[index:index+2]
+        if source not in files:
+            continue
+        original = _inspect(folder, source, files[source])
+        code = _rename_exclusive(folder, source, folder, target)
+        if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            # Never overwrite a new occupant. An interrupted fallback leaves
+            # two links, which further writes and expiry will refuse.
+            os.link(source, target, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+            for name in (source, target):
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                if info.st_nlink != 2 or not os.path.samestat(info, original):
+                    raise OSError('Application log changed during rotation')
+            os.unlink(source, dir_fd=folder)
+        elif code:
+            raise OSError(code, 'Application log rotation failed')
+        _inspect(folder, target, original)
+
+
+class PrivateRotatingHandler(logging.Handler):
+    warning_at = 0
+
     def handleError(self, record):
-        # Logging's default failure path dumps raw messages and arguments.
-        if sys.stderr:
-            sys.stderr.write('Application log write failed. Check log directory permissions and space.\n')
+        # Never dump the raw record or exception. Retry on the next event
+        # or configuration pass without flooding the supervisor console.
+        now = time.monotonic()
+        if sys.stderr and now >= self.warning_at:
+            self.warning_at = now + 60
+            try:
+                sys.stderr.write('Application log operation skipped. Check private directory and file ownership, links, permissions and space.\n')
+            except (OSError, ValueError):
+                pass
+
+    def emit(self, record):
+        try:
+            data = (self.format(record) + '\n').encode('utf-8')
+            with _directory() as folder:
+                with _open_log(folder, ACTIVE, append=True) as fd:
+                    current = os.fstat(fd)
+                    if not current.st_size or current.st_size + len(data) < self.maxBytes:
+                        self._append(folder, fd, data)
+                        return
+                    _rotate(folder, current)
+                with _open_log(folder, ACTIVE, append=True, exclusive=True) as fd:
+                    self._append(folder, fd, data)
+        except Exception:
+            self.handleError(record)
+
+    @staticmethod
+    def _append(folder, fd, data):
+        _inspect(folder, ACTIVE, os.fstat(fd))
+        if os.write(fd, data) != len(data):
+            raise OSError('Incomplete application log write')
+
+    def maintain(self, config):
+        # logging.Handler.handle() holds this same lock throughout emit().
+        self.acquire()
+        try:
+            self.maxBytes = config['LOG_MAX_BYTES']
+            from .configuration import interval_maxima
+            days = config['LOG_RETENTION_DAYS']
+            if (config.get('invalid_log_retention') or type(days) is not int
+                    or not 1 <= days <= interval_maxima()['LOG_RETENTION_DAYS']):
+                return
+            cutoff = time.time() - days * 86400
+            with _directory(create=True) as folder:
+                for name, info in _inventory(folder).items():
+                    if name != ACTIVE and info.st_mtime < cutoff:
+                        if _inspect(folder, name, info).st_mtime < cutoff:
+                            os.unlink(name, dir_fd=folder)
+        except (OSError, ValueError, RuntimeError, OverflowError):
+            self.handleError(None)
+        finally:
+            self.release()
 
 
 def configure(config):
     global handler
-    DIRECTORY.mkdir(mode=0o700,parents=True,exist_ok=True)
-    if DIRECTORY.resolve()!=DIRECTORY or not DIRECTORY.is_dir():
-        raise ValueError('Unsafe log directory')
     if handler is None:
-        handler=PrivateRotatingHandler(DIRECTORY/'application.log',maxBytes=config['LOG_MAX_BYTES'],backupCount=10,encoding='utf-8',delay=True)
+        handler=PrivateRotatingHandler()
         handler.setFormatter(EventFormatter())
+        handler.maintain(config)
         logging.getLogger().addHandler(handler)
     else:
-        handler.acquire()
-        try:handler.maxBytes=config['LOG_MAX_BYTES']
-        finally:handler.release()
-    cutoff=time.time()-config['LOG_RETENTION_DAYS']*86400
-    for path in DIRECTORY.glob('application.log.*'):
-        if path.name.removeprefix('application.log.').isdigit() and not path.is_symlink() and path.is_file() and path.stat().st_mtime<cutoff:
-            path.unlink()
+        handler.maintain(config)

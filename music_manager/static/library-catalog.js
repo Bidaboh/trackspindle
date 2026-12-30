@@ -13,22 +13,25 @@
   // Keep the ordinary results link usable without JS or after a failed request.
   async function loadOutcomes(link) {
     const target = link.parentElement;
-    if (target.hasAttribute('aria-busy') || !window.fetch) return;
+    const session = window.TrackSession;
+    if (target.hasAttribute('aria-busy') || !window.fetch || !session?.read || session.ended) return;
+    const current = () => !session.ended && target.isConnected && link.parentElement === target;
     target.setAttribute('aria-busy', 'true');
     link.textContent = 'Loading recorded outcomes…';
     try {
-      const response = await fetch(link.href, {credentials:'same-origin'});
+      const response = await session.read(link.href);
       if (!response.ok || response.redirected) throw Error();
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (!current()) return;
       const results = page.getElementById(target.id)?.querySelector('[data-profile-results]');
       if (!results) throw Error();
       const focused=target.contains(document.activeElement);
       target.replaceChildren(document.importNode(results,true));
       if (focused) window.TrackAccess?.focus(target);
     } catch {
-      link.textContent = 'Could not load outcomes. Open results page';
+      if (current()) link.textContent = 'Could not load outcomes. Open results page';
     } finally {
-      target.removeAttribute('aria-busy');
+      if (target.isConnected && !session.ended) target.removeAttribute('aria-busy');
     }
   }
   function toggle(key) {

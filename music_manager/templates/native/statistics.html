@@ -9,7 +9,7 @@
   <section aria-label="Collection status" class="detail-panel se-status">
     <div class="section-head flex-wrap">
       <div class="se-line">
-        <strong class="se-chip{% if collector.busy %} bg-info-subtle text-info-emphasis{% elif collector.failed or collector.future %} bg-warning-subtle text-warning-emphasis{% elif snapshot %} bg-success-subtle text-success-emphasis{% endif %}">{{ collector.status }}</strong>
+        <strong class="se-chip{% if collector.busy %} bg-info-subtle text-info-emphasis{% elif collector.failed or collector.future or pending_folders %} bg-warning-subtle text-warning-emphasis{% elif snapshot %} bg-success-subtle text-success-emphasis{% endif %}">{{ collector.status }}</strong>
         {% if snapshot %}
           <span>Last complete · {% if collector.future %}{{ snapshot.refreshed_at|date:'M j, Y H:i:s T' }}{% else %}{{ snapshot.refreshed_at|timesince }} ago{% endif %}</span>
         {% else %}<span>Waiting for all groups to finish</span>{% endif %}
@@ -21,6 +21,19 @@
         {% elif collector.due and not collector.future %}Next collection due {{ collector.due|date:'M j, H:i:s T' }}{% endif %}
       </span>
     </div>
+    {% if pending_folders %}
+      <p class="alert alert-info mt-2 mb-0" role="status">
+        Folder settings changed. The next complete collection will refresh
+        {% if 'audio' in pending_folders %}audio and storage by folder{% if 'coverage' in pending_folders %}, along with {% endif %}{% endif %}{% if 'coverage' in pending_folders %}retention and complete-edition rankings{% endif %}.
+        Other readings and dated history remain available.
+      </p>
+    {% endif %}
+    {% if invalid_statistics_interval %}
+      <div class="alert alert-warning mt-2 mb-0" role="status">
+        The configured refresh interval is invalid. Statistics uses the default of {{ collector.interval }}.
+        {% if staff %}<a href="{% url 'settings' %}#setting-STATISTICS_REFRESH_SECONDS">Correct the refresh interval</a>{% endif %}
+      </div>
+    {% endif %}
     {% if collector.failed %}
       <div class="alert alert-warning mt-2 mb-0" role="status">
         Collection failed{% if collector.error.data.phase %} during {{ collector.error.data.phase }}{% endif %} at {{ collector.error.refreshed_at|date:'M j, Y H:i:s T' }}.
@@ -31,7 +44,7 @@
     <details>
       <summary>Collection details</summary>
       <p id="reload-help">Reload reads the latest saved figures. It does not start a collection.</p>
-      <p>Counts are gathered at different times. Unchanged groups can be reused. Collection becomes due {{ collector.interval }} after completion and may take longer while workers are busy. A dash means the value is unavailable.</p>
+      <p>Counts are gathered at different times. Unchanged groups can be reused. Collection becomes due {{ collector.interval }} after completion or sooner if music folders change. It may take longer while workers are busy. A dash means the value is unavailable.</p>
       {% if snapshot %}<p>Completed {{ snapshot.refreshed_at|date:'M j, Y H:i:s T' }}{% if stats.collection_seconds != None %} · {{ stats.collection_seconds }} seconds elapsed{% endif %}.</p>{% endif %}
       {% if collector.health %}<p>Collector at {{ collector.health.refreshed_at|date:'M j, H:i:s T' }} · {{ collector.health.data.state }} · {{ collector.health.data.completed }} / {{ collector.health.data.total }} groups.</p>{% endif %}
       {% if collector.error and not collector.failed %}<p>Earlier error · {{ collector.error.refreshed_at|date:'M j, Y H:i:s T' }} · A later collection succeeded.</p>{% endif %}
@@ -116,15 +129,18 @@
     </details>{% endif %}
     {% with life=stats.identification.lifecycle %}{% if life %}
     <details class="detail-panel" open><summary>Latest identification outcomes · {{ life.total }} tracked jobs</summary>
+    {% if life.total %}
     <p>{{ life.automatic_rate }}% automatic including recovery · {{ life.manual_rate }}% manually placed · {{ life.per_thousand }} pending identity outcomes per 1,000 tracked jobs. Recovered means an automatic placement after review. Earlier jobs appear when processed again. Quality and publication outcomes are separate.</p>
+    {% else %}<p>No identification history yet. Rates will appear after the first tracked job.</p>{% endif %}
     <div class="se-grid">{% for key,counts in life.breakdown.items %}{% if counts %}
     <section><h3>{% if key == 'job__kind' %}Source{% else %}{{ key|capfirst }}{% endif %}</h3>
     <dl class="rd-facts">{% for label,count in counts.items %}<dt>{{ label }}</dt><dd>{{ count }}</dd>{% endfor %}</dl></section>
     {% endif %}{% endfor %}</div></details>{% endif %}{% endwith %}
     <details class="detail-panel"><summary>Compare profiles on recent proposals</summary>
     <p>Uses saved proposals from up to 500 recent first decisions with current settings. Searches, assignments and tracklists stay fixed. Other safeguards still apply. These estimates cannot predict actual approvals.</p>
-    <div class="table-responsive"><table class="table se-table"><thead><tr><th>Profile</th><th>Proposals compared</th><th>Reviews that pass profile checks</th><th>Automatic placements that need review</th></tr></thead>
-    <tbody>{% for label,counts in profile_estimates.items %}<tr><th scope="row">{{ label }}</th><td>{{ counts.0 }}</td><td>{{ counts.1 }}</td><td>{{ counts.2 }}</td></tr>{% endfor %}</tbody></table></div></details>
+    <p>Unavailable decisions had no proposal or lack complete historical inputs. They are excluded from the comparison.</p>
+    <div class="table-responsive"><table class="table se-table"><thead><tr><th>Profile</th><th>Proposals compared</th><th>Reviews that pass profile checks</th><th>Automatic placements that need review</th><th>Unavailable</th></tr></thead>
+    <tbody>{% for label,counts in profile_estimates.items %}<tr><th scope="row">{{ label }}</th><td>{{ counts.0 }}</td><td>{{ counts.1 }}</td><td>{{ counts.2 }}</td><td>{{ counts.3 }}</td></tr>{% endfor %}</tbody></table></div></details>
     {% if stats.identification.tracked %}<p>{{ stats.identification.revised }} of {{ stats.identification.tracked }} tracked automatic placements later received a different staff-approved track on the same job. Catalog edits and separate jobs are excluded. This does not measure overall accuracy.</p>{% endif %}
     {% if stats.single_identity_groups != None %}<p><strong>{{ stats.single_identity_groups }}</strong> album groups have one pending identity case. Groups use the same library role, root, album title and album artist. Multiple editions can share a group.</p>{% endif %}
     {% if id_metrics %}

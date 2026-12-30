@@ -1,6 +1,17 @@
 """Display projections only. Never authorize a claim or mutation from a label."""
 from . import queue
+from .configuration import JOB_TYPES
 from .models import Job
+
+
+def job_policy(config):
+    """Show the effective type policy independently of the global pause."""
+    paused = set(config['PAUSED_JOB_TYPES'].split(','))
+    return {
+        'allowed': [label for kind, label in JOB_TYPES.items() if kind not in paused],
+        'paused': [label for kind, label in JOB_TYPES.items() if kind in paused],
+        'adoption_paused': 'adopt' in paused,
+    }
 
 
 def initial_adoption_pending(control):
@@ -30,6 +41,8 @@ def processing_status(control, target=None, *, running=None, adoption_pending=No
             adoption_pending = initial_adoption_pending(control)
         if adoption_pending:
             label, tone = 'Initial adoption pending', 'warning'
+        elif target is None:
+            label, tone = 'Enabled · worker target unknown', 'neutral'
         elif target == 0:
             label, tone = 'No worker slots', 'warning'
         else:

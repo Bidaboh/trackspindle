@@ -1,11 +1,71 @@
 {% extends 'base.html' %}{% load static music_privacy %}
 {% block page_title %}Album Details · {% endblock %}
 {% block content %}
+{% if album_change %}
+<div class="album-detail edition-workspace">
+  <section class="album-panel">
+    <h1>Review album artist change</h1>
+    <p>{{ proposal.title }} · {{ proposal.date|default:"Unknown release date" }}</p>
+    <p>Album artist · <strong>{{ proposal.album_artist }}</strong>. {% if plan.target %}Reuse <a href="{% url 'artist' plan.target %}">{{ plan.target }}</a>{% if plan.provider %} · MusicBrainz {{ plan.provider }}{% endif %}.{% else %}Create a separate artist.{% endif %}</p>
+    <p>Only this edition will change. Existing files will stay in place.</p>
+    <form method="post" data-cf-final data-cf-status="{% url 'album' edition.pk %}?tab=identity" action="{% url 'edit-album' edition.pk %}">{% csrf_token %}
+      <input type="hidden" name="snapshot" value="{{ snapshot }}">
+      <input type="hidden" name="artist_approval" value="{{ artist_approval }}">
+      <input type="hidden" name="title" value="{{ proposal.title }}">
+      <input type="hidden" name="album_artist" value="{{ proposal.album_artist }}">
+      <input type="hidden" name="credit_identity" value="{{ choice }}">
+      <input type="hidden" name="date" value="{{ proposal.date }}">
+      <button class="dashboard-button dashboard-button-primary">Confirm album artist change</button>
+      <a class="dashboard-button" href="{% url 'album' edition.pk %}?tab=identity">Cancel</a>
+    </form>
+  </section>
+</div>
+{% elif track_change %}
+<div class="album-detail edition-workspace">
+  <section class="album-panel">
+    {% if issue %}
+      <h1>Correction not saved</h1>
+      <p role="alert">{{ issue }}</p>
+      <p>Keep this draft open while comparing the current placement. Private or unsafe text is hidden.</p>
+      <label>Proposed title <input class="form-control" readonly value="{{ title|default:'' }}"></label>
+      <label>Proposed credit <input class="form-control" readonly value="{{ credit|default:'' }}"></label>
+      <a class="dashboard-button" target="_blank" rel="noopener" href="{% url 'album' track.edition_id %}?track={{ track.pk }}">Open current placement in a new tab</a>
+    {% else %}
+      <h1>Review recording artist change</h1>
+      <p>Change the recording artist from <strong>{{ track.edit_credit|default:"Unavailable" }}</strong> to <strong>{{ credit }}</strong>. {% if scope.target %}Use the existing artist <a href="{% url 'artist' scope.target %}">{{ scope.target }}</a>.{% else %}Create a new artist.{% endif %}</p>
+      {% if scope.artist.provider %}<p>MusicBrainz artist · {{ scope.artist.provider }}</p>{% endif %}
+      <p>This affects all {{ scope.total }} placement{{ scope.total|pluralize }} using recording <code>{{ track.recording_id }}</code>. Independent manual track credits stay protected. The new recording artist takes precedence over provider credits. Ordered artist tags may be omitted. Existing files will stay in place.</p>
+      {% if title != track.edit_title %}<p>Change the title only on the selected placement from <strong>{{ track.edit_title|default:"Unavailable" }}</strong> to <strong>{{ title }}</strong>.</p>{% endif %}
+      <div class="table-responsive">
+        <table class="table align-middle">
+          <thead><tr><th>Edition</th><th>Disc / track</th><th>Track title</th><th>Placement credit</th></tr></thead>
+          <tbody>{% for row in scope.rows %}
+            <tr><td><a href="{% url 'album' row.edition %}?track={{ row.pk }}">{{ row.album|default:"Title unavailable" }}</a> {{ row.date|default:"" }}</td><td>{{ row.disc }} / {{ row.position }}</td><td>{{ row.title|default:"Title unavailable" }}{% if row.pk == track.pk %} · selected{% endif %}</td><td>{{ row.placement_credit|default:"Unavailable" }}{% if row.protected %} · protected{% endif %}</td></tr>
+          {% endfor %}</tbody>
+        </table>
+      </div>
+      <form method="post" action="{% url 'edit-track' track.pk %}">{% csrf_token %}
+        <input type="hidden" name="snapshot" value="{{ snapshot }}">
+        <input type="hidden" name="approval" value="{{ approval }}">
+        <input type="hidden" name="title" value="{{ title }}">
+        <input type="hidden" name="recording_artist" value="{{ credit }}">
+        <input type="hidden" name="performer_identity" value="{{ choice }}">
+        {% if scope.pages > 1 %}<p>Page {{ scope.page }} of {{ scope.pages }}
+          {% if scope.page > 1 %}<button name="page" value="{{ scope.page|add:'-1' }}">Previous</button>{% endif %}
+          {% if scope.page < scope.pages %}<button name="page" value="{{ scope.page|add:'1' }}">Next</button>{% endif %}
+        </p>{% endif %}
+        <button data-cf-approve data-cf-status="{% url 'album' track.edition_id %}?track={{ track.pk }}" class="dashboard-button dashboard-button-primary" name="confirm_artist" value="1">Confirm recording artist change</button>
+        <a class="dashboard-button" href="{% url 'album' track.edition_id %}?track={{ track.pk }}">Cancel</a>
+      </form>
+    {% endif %}
+  </section>
+</div>
+{% else %}
 <div class="album-detail edition-workspace">
   <div class="album-breadcrumb">{% if request.GET.back or navigation.from_group %}<a data-way-native href="{{ back_url }}">← Back to {% if navigation.from_group %}album group{% else %}Albums{% endif %}</a> {% endif %}<a data-way-related="Album group" href="{{ group_url }}">Album group</a></div>
   <div class="album-heading edition-heading">
-    {% if cover_record %}<img src="{% url 'album-cover' edition.pk %}?size=large" alt="Cover for {{ edition.title }}" width="112" height="112" class="album-cover rounded">{% else %}<span class="edition-thumb edition-hero-placeholder" aria-label="No cover recorded">♫</span>{% endif %}
-    <div class="flex-grow-1"><h1>{{ edition.title|default:"Untitled edition" }}</h1><p class="album-credit">{{ edition.album_artist_credit|default:"Credit not recorded" }}</p><p class="text-body-secondary mb-0">{{ edition.date|default:"Release date unknown" }}{% if edition.country %} · {{ edition.country }}{% endif %} · {% if edition.local_state %}Local {{ edition.local_state }}{% else %}Provider edition{% endif %}</p></div>
+    {% if cover_record %}<img src="{% url 'album-cover' edition.pk %}?size=large" alt="Cover for {{ edition.edit_title }}" width="112" height="112" class="album-cover rounded">{% else %}<span class="edition-thumb edition-hero-placeholder" aria-label="No cover recorded">♫</span>{% endif %}
+    <div class="flex-grow-1"><h1>{{ edition.edit_title|default:"Untitled edition" }}</h1><p class="album-credit">{{ edition.edit_credit|default:"Credit not recorded" }}</p><p class="text-body-secondary mb-0">{{ edition.edit_date|default:"Release date unknown" }}{% if edition.country %} · {{ edition.country }}{% endif %} · {% if edition.local_state %}Local {{ edition.local_state }}{% else %}Provider edition{% endif %}</p></div>
     <div class="edition-actions">{% if user.is_staff %}<a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request-scope' 'edition' edition.pk %}">Enrich or apply album metadata</a>{% endif %}<a class="dashboard-button" href="{{ request.get_full_path }}">Refresh status</a></div>
   </div>
   {% if edition.local_state == 'draft' %}<section class="album-panel"><div class="album-notice"><strong>Draft tracklist · expected total unknown; publication unavailable.</strong><p>List every expected position before confirmation. Attach audio using Review's local placement search.</p>{% if user.is_staff %}<div class="edition-actions"><a class="dashboard-button dashboard-button-primary" data-way-related="Manage tracklist" href="{% url 'local-tracklist' edition.pk %}">Manage / confirm tracklist</a><a class="dashboard-button" href="{% url 'reviews' %}">Open Reviews to attach audio</a></div>{% endif %}</div></section>{% endif %}
@@ -42,7 +102,7 @@
         {% for track in page %}
           <tr data-library-row="track-{{ track.pk }}" class="{% if not track.retained %}album-row-missing{% elif track.pending_review or track.blocked_job or track.failed_job %}album-row-attention{% endif %}">
             <td class="album-position">{{ track.disc }} / {{ track.position }}</td>
-            <td class="album-track-name"><strong>{{ track.title }}</strong><span class="text-body-secondary small">{% if edition.local_state %}{{ track.provenance.track_artist_credit|default:"Unknown track artist" }}{% elif 'artist' in track.recording.manual_fields %}{{ track.recording.artist.name }}{% else %}{{ track.provenance.track_artist_credit|default:track.recording.artist.name }}{% endif %}</span></td>
+            <td class="album-track-name"><strong>{{ track.edit_title|default:"Title unavailable" }}</strong><span class="text-body-secondary small">{{ track.display_credit|default:"Credit unavailable" }}</span></td>
             <td>
               {% if track.retained %}<span class="album-status album-status-good">Retained lossless</span>{% elif track.jellyfin_copy %}<span class="album-status album-status-neutral">Jellyfin copy · no retained lossless source</span>{% else %}<span class="album-status album-status-danger">No retained lossless source</span>{% endif %}
               {% if track.verified_source %}<small class="album-subtext text-body-secondary">Verified genuine source</small>{% endif %}
@@ -61,9 +121,9 @@
               {% endif %}
             </td>
             <td><div class="edition-actions">
-              {% if track.playback %}{% include 'native/playback_button.html' with source=track.playback title=track.title quick_play=True %}{% elif track.jellyfin_copy or track.retained %}<a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}?track={{ track.pk }}">Choose audio version</a>{% endif %}
+              {% if track.playback %}{% include 'native/playback_button.html' with source=track.playback title=track.edit_title quick_play=True %}{% elif track.jellyfin_copy or track.retained %}<a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}?track={{ track.pk }}">Choose audio version</a>{% endif %}
               <a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}?track={{ track.pk }}">Locations</a>
-              <button class="dashboard-button dashboard-button-small" type="button" data-at-subject="{{ track.title }}" data-library-toggle="track-{{ track.pk }}" aria-expanded="true" aria-controls="track-context-{{ track.pk }}" hidden>Details ▾</button>
+              <button class="dashboard-button dashboard-button-small" type="button" data-at-subject="{{ track.edit_title }}" data-library-toggle="track-{{ track.pk }}" aria-expanded="true" aria-controls="track-context-{{ track.pk }}" hidden>Details ▾</button>
             </div></td>
           </tr><tr id="track-context-{{ track.pk }}" data-library-context><td colspan="5"><div class="edition-context"><div><strong>Recorded source details</strong><p class="edition-subline">Placement UUID: <code>{{ track.pk }}</code></p>
                             {% if track.source_example %}
@@ -89,8 +149,16 @@
               <a class="dashboard-button dashboard-button-small" href="{% url 'metadata-request-scope' 'track' track.pk %}">Metadata request</a>
               <a class="dashboard-button dashboard-button-small" href="{% url 'metadata-facts' 'track' track.pk %}">Metadata evidence</a>
               <details><summary>Correct metadata</summary>
-                <p>Pause and drain processing first. {% if edition.local_state %}Only this placement changes; the recording stays independent.{% else %}Recording artist affects all placements of this recording.{% endif %} Existing media is not renamed.</p>
-                <form method="post" class="album-edit-form" action="{% url 'edit-track' track.pk %}">{% csrf_token %}<label>Track title <input class="form-control" name="title" value="{{ track.title }}" required></label>{% if edition.local_state %}<label>Track credit <input class="form-control" name="track_credit" value="{{ track.provenance.track_artist_credit }}"></label>{% else %}<label>Recording artist <input class="form-control" name="recording_artist" value="{{ track.recording.artist.name }}" required></label>{% endif %}<button>Save</button></form>
+                <p>Pause and drain processing first. {% if edition.local_state %}Changes apply only to this placement.{% else %}Changing the recording artist opens a review of all placements. Title changes apply only to this position.{% endif %} Existing media stays in place.</p>
+                {% if not track.edit_title or track.hidden_credit %}<p class="detail-help">A stored value is unavailable for display. Supply a safe replacement where required. Leaving a hidden optional credit blank preserves it.</p>{% endif %}
+                <form method="post" class="album-edit-form" action="{% url 'edit-track' track.pk %}">{% csrf_token %}
+                  <input type="hidden" name="snapshot" value="{{ track.edit_snapshot }}">
+                  <label>Track title <input class="form-control" name="title" value="{{ track.edit_title }}" required></label>
+                  {% if edition.local_state %}<label>Track credit <input class="form-control" name="track_credit" value="{{ track.edit_credit }}"></label>
+                  {% else %}<label>Recording artist <input class="form-control" name="recording_artist" value="{{ track.edit_credit }}" required></label>
+                  <label>Recording artist identity <input class="form-control" name="performer_identity" maxlength="36">Leave blank to preview a changed name, or enter an artist UUID or “new” for a separate artist.</label>{% endif %}
+                  <button>Save or review shared change</button>
+                </form>
               </details>
               {% endif %}
             
@@ -148,20 +216,21 @@
   </section>
 {% elif tab == 'artwork' %}
   <section class="album-panel" aria-labelledby="album-artwork">
-    <h2 id="album-artwork">Artwork</h2>{% if cover_record %}<p><img src="{% url 'album-cover' edition.pk %}?size=large" alt="Recorded cover for {{ edition.title }}" class="edition-artwork-cover rounded"></p>{% endif %}
+    <h2 id="album-artwork">Artwork</h2>{% if cover_record %}<p><img src="{% url 'album-cover' edition.pk %}?size=large" alt="Recorded cover for {{ edition.edit_title }}" class="edition-artwork-cover rounded"></p>{% endif %}
     {% if user.is_staff %}<p><a class="dashboard-button dashboard-button-primary" data-way-related="Artwork review" href="{% url 'artwork-review' edition.pk %}">Review artwork, choose or upload a front cover</a></p>{% endif %}
-    {% if cover_record %}<p>Recorded Jellyfin cover: <span class="text-break">{{ cover_record.relative_path }}</span> ({{ cover_record.source.kind|default:"Recorded cover" }}).</p>{% else %}<p>No cover recorded for this edition. Missing artwork does not block audio publication.</p>{% endif %}
+    {% if cover_warning %}<p class="alert alert-warning">{{ cover_warning }}</p>{% elif cover_record %}<p>Verified Jellyfin cover at <span class="text-break">{{ cover_record.relative_path }}</span> ({{ cover_record.source.kind|default:"Recorded cover" }}).</p>{% else %}<p>No cover recorded for this edition. Missing artwork does not block audio publication.</p>{% endif %}
     {% if edition.artwork_retry_at %}<p>Next scheduled artwork retry: {{ edition.artwork_retry_at }} (when automatic publication and processing are enabled).</p>{% endif %}
   </section>
 
 {% elif tab == 'identity' %}
-<section class="album-panel" aria-labelledby="album-identity"><h2 id="album-identity">Identity &amp; catalog history</h2><dl class="edition-kv"><dt>Edition title</dt><dd>{{ edition.title }}</dd><dt>Album artist credit</dt><dd>{{ edition.album_artist_credit }}</dd><dt>Canonical album artist</dt><dd>{% if edition.album_artist %}<a data-way-related="Album artist" href="{% url 'artist' edition.album_artist_id %}">{{ edition.album_artist.name|default:"Unnamed artist" }}</a>{% else %}Unassigned{% endif %}</dd><dt>Edition UUID</dt><dd><code>{{ edition.pk }}</code></dd><dt>Album group UUID</dt><dd><a href="{{ group_url }}"><code>{{ edition.album_id }}</code></a></dd><dt>Edition origin</dt><dd>{% if edition.local_state %}Local {{ edition.local_state }}{% else %}Provider edition{% endif %}</dd><dt>Recorded MusicBrainz release</dt><dd>{% for value in release_ids %}<div><code>{{ value }}</code></div>{% empty %}No recorded release ID{% endfor %}{% if more_release_ids %}<p class="detail-help">Additional mappings recorded; review catalog metadata evidence.</p>{% endif %}</dd></dl>
+<section class="album-panel" aria-labelledby="album-identity"><h2 id="album-identity">Identity &amp; catalog history</h2><dl class="edition-kv"><dt>Edition title</dt><dd>{{ edition.edit_title }}</dd><dt>Album artist credit</dt><dd>{{ edition.edit_credit }}</dd><dt>Canonical album artist</dt><dd>{% if edition.album_artist %}<a data-way-related="Album artist" href="{% url 'artist' edition.album_artist_id %}">{{ edition.display_artist|default:"Unnamed artist" }}</a>{% else %}Unassigned{% endif %}</dd><dt>Edition UUID</dt><dd><code>{{ edition.pk }}</code></dd><dt>Album group UUID</dt><dd><a href="{{ group_url }}"><code>{{ edition.album_id }}</code></a></dd><dt>Edition origin</dt><dd>{% if edition.local_state %}Local {{ edition.local_state }}{% else %}Provider edition{% endif %}</dd><dt>Recorded MusicBrainz release</dt><dd>{% for value in release_ids %}<div><code>{{ value }}</code></div>{% empty %}No recorded release ID{% endfor %}{% if more_release_ids %}<p class="detail-help">Additional mappings recorded; review catalog metadata evidence.</p>{% endif %}</dd></dl>
 {% if user.is_staff %}<div class="edition-actions"><a class="dashboard-button" href="{% url 'metadata-facts' 'edition' edition.pk %}">Catalog Metadata Evidence</a><a class="dashboard-button" href="{% url 'metadata-requests' %}">Request history</a><a class="dashboard-button" href="{% url 'local-copy' edition.pk %}">Start separate edition from tracklist</a>{% if edition.local_state == 'draft' %}<a class="dashboard-button" href="{% url 'local-tracklist' edition.pk %}">Manage / confirm draft</a><a class="dashboard-button" href="{% url 'reviews' %}">Attach audio in Reviews</a>{% endif %}</div>      <details class="album-action-details" id="correct-release-date"{% if date_only %} open{% endif %}><summary>{% if date_only %}Correct release date{% else %}Correct album title, album artist or release date{% endif %}</summary>
         <p>Only changed fields receive manual protection. Use Audio Locations to apply metadata to existing managed files. Existing directories are not moved. Changed publication paths require reconciliation.</p>
         <form method="post" class="album-edit-form" action="{% url 'edit-album' edition.pk %}">{% csrf_token %}
           <input type="hidden" name="snapshot" value="{{ edit_snapshot }}">
-          {% if date_only %}<input type="hidden" name="date_only" value="1">{% else %}<label>Album title <input class="form-control" name="title" value="{{ edition.title }}" required></label><label>Album artist <input class="form-control" name="album_artist" value="{{ edition.album_artist_credit }}" required></label>{% endif %}
-          <label>Release date <input class="form-control" name="date" value="{{ edition.date }}" placeholder="YYYY, YYYY-MM or YYYY-MM-DD" aria-describedby="date-help"></label>
+          {% if date_only %}<input type="hidden" name="date_only" value="1">{% else %}<label>Album title <input class="form-control" name="title" value="{{ edition.edit_title }}" required></label><label>Album artist <input class="form-control" name="album_artist" value="{{ edition.edit_credit }}" required></label>
+          <label>Album artist identity <input class="form-control" name="credit_identity" maxlength="36">Leave blank to preview a changed name, or enter an artist UUID or “new” for a separate artist.</label>{% endif %}
+          <label>Release date <input class="form-control" name="date" value="{{ edition.edit_date }}" placeholder="YYYY, YYYY-MM or YYYY-MM-DD" aria-describedby="date-help"></label>
           <p id="date-help">Enter only the precision you know. Leave blank for an unknown date. Clearing a saved date removes it from future output tags for this edition.</p><button>Save correction</button></form>
       </details>{% endif %}
 <p class="detail-help">Stored edition display credits stay separate from the canonical artist. Copying a tracklist creates distinct placements; audio is not copied.</p></section>  <section class="album-panel" aria-labelledby="album-history">
@@ -175,5 +244,6 @@
     {% for r in metadata_requests %}<p>Previous metadata expansion {{ r.pk }} · {{ r.state }} · {{ r.details.queued }} groups queued or already running · {{ r.details.skipped }} skipped or already blocked/failed. {{ r.details.error|safe_diagnostic }} Expansion complete is not processing complete.</p>{% endfor %}
   </section>
 {% endif %}
-</div><script defer src="{% static 'library-catalog.js' %}?v=at3"></script>
+</div><script defer src="{% static 'library-catalog.js' %}?v=rf1"></script>
+{% endif %}
 {% endblock %}

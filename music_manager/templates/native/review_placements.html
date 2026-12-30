@@ -10,10 +10,14 @@
     <details><summary class="dashboard-button dashboard-button-primary">Approve playback only…</summary>
       <p>Continue with this track for playback? This keeps the recorded scanner verdict.</p>
       <form method="post" action="{{ decision_url }}?inbox={{ inbox|urlencode }}">{% csrf_token %}
+        <input type="hidden" name="playback_ticket" value="{{ playback_ticket }}">
         <button class="dashboard-button dashboard-button-primary" name="action" value="playback_only">Confirm playback only</button>
       </form>
     </details>
   {% elif playback_block %}<p>{{ playback_block }}</p>{% endif %}
+  {% if can_decide and review.job.kind == 'raw' and review.job.step == 'quality_review' %}
+    <p>Wrong placement? <a data-go="decision" href="#retry-analysis">Retry analysis</a> to run identification again. You can search for placements if the file returns for identification review.</p>
+  {% endif %}
   <p class="detail-help mt-2">Lossless eligibility · {% if analysis.scanner_error %}Scan failed{% elif lossless.album_eligible == True %}Eligible analysis{% elif lossless.album_eligible == False %}Ineligible analysis{% else %}Unknown{% endif %}. Approving an identity cannot change a scan result.</p>
 </section>
 {% endif %}
@@ -57,9 +61,10 @@
   {% if group.edition_conflicts %}<p>Conflicting release evidence · {{ group.edition_conflicts|join:", " }}</p>{% endif %}
   {% if group.fallback %}<p>Recording fallback considered up to {{ group.fallback.shown }} of {{ group.fallback.available }} additional releases for comparison only.</p>{% endif %}
   {% if group.incomplete %}<p>Discovery or comparison was incomplete. Missing results cannot establish a unique edition.</p>{% endif %}
-  {% if group.profile_preview %}
+  {% if group.profile_preview and group.gate_input.version == 2 and group.gate_input.option.structured_version_exception != None %}
     <p>Profile checks for the same proposal, without repeating discovery</p>
     {% for label,reason in group.profile_preview.items %}<p>{{ label }} · {{ reason|default:"Passes profile checks only" }}</p>{% endfor %}
+  {% elif group.profile_preview or group.gate_input %}<p>Profile comparison unavailable. The original decision is preserved, but its saved profile inputs are incomplete.</p>
   {% else %}<p>No single placement reached the profile checks. Switching profiles alone cannot establish which edition is correct.</p>{% endif %}
 {% endif %}</details>{% endwith %}
 {% if analysis.album_context.recording_support > 1 %}<p>Up to {{ analysis.album_context.recording_support }} distinct local audio sources support one recording. Verify its edition separately.</p>{% endif %}
@@ -68,7 +73,7 @@
 <section class="detail-panel" aria-label="Acoustic competition">
   <details{% if competition.rows|length <= 5 %} open{% endif %}>
     <summary>Acoustic evidence · {{ competition.kind }} · {{ competition.rows|length }} recordings</summary>
-    <p class="detail-help">Best score per recording at or above {{ competition.minimum|floatformat:2 }}{% if not competition.threshold_known %} (display default, original threshold unavailable){% endif %}. The score describes the audio match. It cannot select an edition.</p>
+    <p class="detail-help">Best score per recording at or above the saved threshold of {{ competition.minimum|floatformat:2 }}. The score describes the audio match. It cannot select an edition.</p>
     <div class="table-responsive">
       <table class="table table-sm align-middle small">
         <thead><tr><th scope="col">Recording</th><th scope="col">AcoustID</th><th scope="col">Duration difference</th><th scope="col">Tagged ID</th><th scope="col">ISRC set</th><th scope="col">Tagged edition</th><th scope="col">Recording evidence</th></tr></thead>
@@ -86,15 +91,18 @@
             <td>{{ hit.isrc|default:"Unknown" }}</td>
             <td>{% for disc,track in hit.slots %}Disc {{ disc }} · Track {{ track }}<br>{% empty %}{% if hit.compared %}Absent{% else %}Unknown{% endif %}{% endfor %}</td>
             <td>{% if hit.state %}<strong class="d-block">{{ hit.state }}</strong>{% endif %}{{ hit.assessment }}{% if hit.excluded %}<small class="d-block">Excluded for this placement</small>{% endif %}
-              {% if hit.advantage_ms != None %}<small class="d-block">Tagged recording advantage · {{ hit.advantage_ms|floatformat:0 }} ms</small>{% endif %}</td>
+              {% if hit.advantage_ms != None and hit.isrc != 'Missing' %}<small class="d-block">Tagged recording advantage · {{ hit.advantage_ms|floatformat:0 }} ms</small>{% endif %}</td>
           </tr>
         {% endfor %}</tbody>
       </table>
     </div>
     {% if analysis.album_context.acoustic_comparison.peer_count != None %}<p>Independently supported tracks on this disc · {{ analysis.album_context.acoustic_comparison.peer_count }}</p>{% endif %}
-    {% if analysis.album_context.acoustic_comparison.basis == 'album' %}<p>{% if analysis.album_context.acoustic_comparison.album_basis == 'exact_recording' %}Exact recording duration and at least 500 ms advantage over every rival without ISRCs.{% else %}Release track within 250 ms, recording within 1,000 ms and at least 1,000 ms recording advantage over rivals without ISRCs.{% endif %} Album assignment and catalog checks still apply.</p>
+    {% if analysis.album_context.acoustic_comparison.basis == 'album' %}<p>{% if analysis.album_context.acoustic_comparison.album_basis == 'exact_recording' %}Exact recording duration and at least 500 ms advantage over every rival without ISRCs.{% elif analysis.album_context.acoustic_comparison.album_basis == 'release_duration' %}Release track within 250 ms, recording within 1,000 ms and at least 1,000 ms recording advantage over rivals without ISRCs.{% else %}Independent tracks on this disc supported the recording. The exact timing rule was not recorded.{% endif %} Album assignment and catalog checks still apply.</p>
     {% elif analysis.album_context.acoustic_comparison.basis == 'timing' %}<p>The tagged recording meets the 250 ms limit and is at least 1,000 ms closer than each competitor without ISRCs. Album assignment and catalog checks still apply.</p>
-    {% elif analysis.album_context.acoustic_comparison.resolved %}<p>Independent identifiers distinguish the tagged slot. The fingerprint is still shared.</p>
+    {% elif analysis.album_context.acoustic_comparison.basis == 'slot_mixed' %}<p>Rivals with disjoint ISRCs occupy separate positions or are absent from the edition. Rivals without ISRCs were compared by recording duration.</p>
+    {% elif analysis.album_context.acoustic_comparison.basis == 'slot_disjoint' %}<p>Distinct positions and disjoint ISRCs support the tagged position.</p>
+    {% elif analysis.album_context.acoustic_comparison.basis == 'disjoint' %}<p>The tagged position and disjoint ISRCs support the selected recording.</p>
+    {% elif analysis.album_context.acoustic_comparison.resolved %}<p>The shared recording was resolved. The comparison basis is unavailable.</p>
     {% elif analysis.album_context.acoustic_comparison.delayed %}<p>The provider requested a delay. Comparison is incomplete.</p>
     {% elif analysis.album_context.acoustic_comparison.issues %}{% for issue in analysis.album_context.acoustic_comparison.issues %}<p class="mb-1">{{ issue }}</p>{% endfor %}
     {% else %}<p>Unknown values cannot exclude a competing recording.</p>{% endif %}
@@ -137,7 +145,7 @@
             <strong>{% cycle 'A' 'B' %} · {{ pick.visible_text.album|default:"Unknown album" }}</strong>
             <small class="d-block">{{ pick.visible_text.artist|default:"Unknown artist" }} — {{ pick.visible_text.title|default:"Untitled" }}</small>
             <small class="d-block">Disc {{ pick.evidence.disc|default:"—" }} · Track {{ pick.evidence.position|default:"—" }} · #{{ pick.pk }}</small>
-            {% if pick.other_conflicts %}<small class="d-block text-warning-emphasis">Other suggestions for this placement report conflicts.</small>{% endif %}
+            {% if pick.other_conflicts %}<small class="d-block text-warning-emphasis">Check the other evidence for this placement.</small>{% endif %}
             <div class="dashboard-actions mt-2">
               <a class="dashboard-button dashboard-button-small" href="{% querystring browse inspect=pick.pk %}#placements">Inspect {% if forloop.first %}A{% else %}B{% endif %}</a>
               <a class="dashboard-button dashboard-button-small" href="{% if forloop.first %}{% querystring browse pick=None %}{% else %}{% querystring browse versus=None %}{% endif %}#placements">Remove {% if forloop.first %}A{% else %}B{% endif %}</a>
@@ -154,7 +162,7 @@
             <thead><tr><th scope="col">Field</th><th scope="col">A</th><th scope="col">B</th></tr></thead>
             <tbody>
               {% for label,a,b,different in pair_fields %}
-                <tr{% if different %} class="table-warning"{% elif a == b and a != 'Withheld' %} data-match{% endif %}>
+                <tr{% if different %} class="table-warning"{% elif a == b and a != 'Withheld' and label != 'Missing evidence' and label != 'Unverified evidence' %} data-match{% endif %}>
                   <th scope="row">{{ label }}{% if different %}<span class="visually-hidden"> (different)</span>{% endif %}</th>
                   {% if label == 'MusicBrainz release' or label == 'MusicBrainz track' or label == 'MusicBrainz recording' or label == 'Local edition' or label == 'Local track' or label == 'Local recording' %}
                     <td><code data-copy-id="{{ label }} for A">{{ a|default_if_none:"—" }}</code></td>
@@ -221,7 +229,7 @@
               {% if candidate.evidence.album_rank %}<small>Album rank {{ candidate.evidence.album_rank }}{% if candidate.evidence.joint_assignment %} · assigned{% endif %}</small>{% endif %}
               <details><summary>All evidence</summary>
               {% if candidate.evidence.association %}<small>Prior approval #{{ candidate.evidence.association.decision }} · {% if candidate.evidence.association.scope == 'bytes' %}identical file{% elif candidate.evidence.association.scope == 'album' %}decoded audio and album tags{% elif candidate.evidence.association.scope == 'edition_alias' %}album alias and position{% elif candidate.evidence.association.scope == 'continuous' %}continuous album numbering{% else %}{{ candidate.evidence.association.scope }} rule{% endif %} at analysis time</small>{% endif %}
-              {% for name,value in candidate.evidence.assessment.items %}<small>{{ name|capfirst }} · {{ value }}</small>{% endfor %}
+              {% for name,value in candidate.assessment.items %}<small>{{ name|capfirst }} · {{ value }}</small>{% endfor %}
               {% if candidate.credit_status %}<small>Artist credit · {{ candidate.credit_status }}</small>{% endif %}
               {% if candidate.evidence.file_rank %}<strong>File rank {{ candidate.evidence.file_rank }} · original comparison</strong>{% endif %}
               {% if candidate.evidence.excluded_by %}<small class="text-warning-emphasis">Excluded by {{ candidate.evidence.excluded_by|join:", " }}</small>{% endif %}
@@ -231,7 +239,7 @@
               </details>
             </div>
             <div>
-              <strong>{{ candidate.differences }} difference{{ candidate.differences|pluralize }} · {{ candidate.gaps }} gap{{ candidate.gaps|pluralize }}</strong>
+              <strong>{{ candidate.differences }} difference{{ candidate.differences|pluralize }} · {{ candidate.gaps }} missing · {{ candidate.unverified }} unverified</strong>
               <small>#{{ candidate.pk }} · {{ candidate.origin }}{% if candidate.evidence.manual_lookup %} search{% endif %}{% if candidate.score != None %} · {{ candidate.score|floatformat:1 }}{% endif %}</small>
               {% if candidate.catalog_edition_id %}<small>In catalog</small>{% endif %}
               {% if candidate.delta != None %}<small>Duration difference {{ candidate.delta|floatformat:0 }} ms</small>{% endif %}
@@ -240,10 +248,10 @@
                   {% for blocker in candidate.blockers %}<small>{{ blocker }}</small>{% endfor %}
                 </details>
               {% elif candidate.evidence.shared_resolution %}<small class="text-success-emphasis">✓ Shared match resolved</small>{% endif %}
-              {% if candidate.conflicts %}<small class="{% if candidate.evidence.id_conflict or candidate.evidence.recording_conflict %}text-danger-emphasis{% else %}text-warning-emphasis{% endif %}">{{ candidate.conflicts|join:", " }}</small>{% endif %}
+              {% if candidate.conflicts %}<small class="{% if candidate.id_disagreement or candidate.evidence.recording_conflict %}text-danger-emphasis{% else %}text-warning-emphasis{% endif %}">{{ candidate.conflicts|join:", " }}</small>{% endif %}
               {% if candidate.evidence.excluded_by %}<small class="text-warning-emphasis">Excluded from automatic placement</small>{% endif %}
               {% if candidate.evidence.filename_conflicts %}<small class="text-warning-emphasis">Check filename or folder</small>{% endif %}
-              {% if candidate.other_conflicts %}<small class="d-block text-warning-emphasis">Other suggestions for this placement report conflicts.</small>{% endif %}
+              {% if candidate.other_conflicts %}<small class="d-block text-warning-emphasis">Check the other evidence for this placement.</small>{% endif %}
             </div>
             <div class="rd-choose">
               {% if candidate.pk == picks.0.pk %}<strong>Selected A</strong>
@@ -281,8 +289,9 @@
 {% if can_decide %}
 <section class="detail-panel">
   <h2>Other decisions</h2>
-  <details><summary>Retry analysis…</summary>
+  <details id="retry-analysis"><summary>Retry analysis…</summary>
     <p>Return this file to the queue under current settings. Normal processing may retain eligible audio and publish complete albums.</p>
+    {% if quality_case %}<p>The raw placement will show as unresolved during reanalysis. A different placement from the one approved by staff requires a new decision.</p>{% endif %}
     <form method="post" action="{{ decision_url }}?inbox={{ inbox|urlencode }}">{% csrf_token %}
       <button class="dashboard-button" name="action" value="retry">Confirm retry</button>
     </form>

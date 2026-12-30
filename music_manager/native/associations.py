@@ -1,17 +1,20 @@
 """Human approvals may annotate future review alternatives. Never select a winner."""
+from dataclasses import dataclass
+
 from django.contrib.auth.decorators import login_required
 from django.core import signing
 from django.core.paginator import Paginator
 from django.db import transaction
+from django.db.models import Count, Max, Min, Q
 from django.http import HttpResponse, HttpResponseForbidden
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
 from . import identification_policy, matching, pcm
-from .album_context import digest
+from .album_context import digest, mbid
 from .metadata_fields import safe_display
-from .models import ApprovedAssociation, Control, Event, Evidence, MaintenanceEvent, ReviewDecision
+from .models import ApprovedAssociation, Control, Event, Evidence, ReviewDecision, Track
 
 
 def target(candidate):
@@ -47,93 +50,199 @@ def scopes(data):
     return keys
 
 
-def related_placement(binding,data):
+def continuous_slot(tracks,number):
+    """All discs and positions must be contiguous, including after the requested slot."""
+    # Track has a unique (edition, disc, position) constraint. Count and the
+    # two endpoints therefore suffice, without loading the entire edition.
+    discs=tracks.values('disc').annotate(first=Min('position'),last=Max('position'),
+                                         size=Count('pk')).order_by('disc')
+    slot=None
+    for expected,disc in enumerate(discs.iterator(),1):
+        if disc['disc']!=expected or disc['first']!=1 or disc['last']!=disc['size']:
+            return None
+        if 0<number<=disc['size']:
+            slot=expected,number
+        number-=disc['size']
+    return slot
+
+
+def related_placement(binding,data,*,lock=False):
     # A confirmed album alias scopes discovery to one edition. The approved
     # song itself is never copied onto other files in that album.
-    from .models import Track
     from .catalog_agreement import mapped
     from .catalog_search import single
     release,_,track=binding.target.partition('/')
-    pk=track if release=='local' else mapped('track',track)
+    pk=mbid(track) if release=='local' else mapped('track',track)
     if not pk:
         return None
-    anchor=Track.objects.filter(pk=pk,edition__album__merged_into__isnull=True).first()
-    if not anchor:
+    anchors=Track.objects.select_related('edition').filter(pk=pk,edition__album__merged_into__isnull=True)
+    if lock:
+        anchors=anchors.select_for_update(of=('self','edition'))
+    anchor=anchors.first()
+    if not anchor or (release!='local' and mapped('edition',release)!=str(anchor.edition_id)):
         return None
     tags=data['tags']
     position=matching.number_key(single(tags,'tracknumber'))
     disc=matching.number_key(single(tags,'discnumber'))
     if not position.isdecimal() or len(position)>5 or not int(position):
         return None
-    tracks=Track.objects.filter(edition_id=anchor.edition_id).select_related('edition','recording__artist')
+    tracks=Track.objects.filter(edition_id=anchor.edition_id)
     if binding.scope=='continuous':
-        return tracks.order_by('disc','position')[int(position)-1:int(position)].first()
-    if disc and (not disc.isdecimal() or len(disc)>4):
-        return None
-    if not disc and tracks.exclude(disc=1).exists():
-        return None
-    return tracks.filter(disc=int(disc or 1),position=int(position)).first()
+        # Even a gap-free draft can still grow or have a disc added.
+        if anchor.edition.local_state not in ('','confirmed'):
+            return None
+        slot=continuous_slot(tracks,int(position))
+        if not slot:
+            return None
+        disc,position=slot
+    else:
+        if len(tags.get('discnumber') or [])>1 or (disc and (not disc.isdecimal() or len(disc)>4 or not int(disc))):
+            return None
+        if not disc and tracks.exclude(disc=1).exists():
+            return None
+    return placements(tracks,lock).filter(disc=int(disc or 1),position=int(position)).first()
 
 
-def annotate(options, data, config=None):
-    # Look up only after deciding to send this case to review.
-    keys = scopes(data)
-    if config and not config.get('IDENTIFY_FILENAME_HINTS',True):
+def placements(tracks,lock):
+    tracks=tracks.select_related('edition','recording__artist')
+    return tracks.select_for_update(of=('self','edition','recording')) if lock else tracks
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    proof: dict
+    placement: str
+    extra: dict | None
+    certificates: dict
+
+
+def proof(rule):
+    return dict(decision=rule.pk,revision=rule.revision,scope=rule.scope,
+                lookup=rule.lookup,target=rule.target)
+
+
+def matching_scopes(data,config):
+    keys=scopes(data)
+    if not config['IDENTIFY_FILENAME_HINTS']:
         keys.pop('folder',None)
         keys.pop('continuous',None)
-    hits = {}
-    applicable = ApprovedAssociation.objects.filter(lookup__in=list(keys.values()))
-    scoped=applicable.filter(scope__in=['edition_alias','continuous'])
-    direct=applicable.exclude(scope__in=['edition_alias','continuous'])
-    derived={}
-    if config and config.get('IDENTIFY_CATALOG',True):
-        from . import local_identity
-        rules=list(scoped.order_by('-pk')[:9])
+    return keys
+
+
+def select_rule(existing,data,config,*,discover=True,lock=False):
+    """Resolve the same target for discovery, the write fence and automatic retries."""
+    keys=matching_scopes(data,config)
+    if not keys:
+        return None,''
+    query=Q()
+    for scope,lookup in keys.items():
+        query |= Q(scope=scope,lookup=lookup)
+    applicable=ApprovedAssociation.objects.filter(query)
+    album_scopes=('edition_alias','continuous')
+    hits={}
+    if discover and config['IDENTIFY_CATALOG']:
+        rules=list(applicable.filter(scope__in=album_scopes).order_by('-pk')[:9])
         if len(rules)>8:
-            return 'Several album rules apply. Compare the original decisions.'
-        for binding in rules:
-            row=related_placement(binding,data)
+            return None,'Several album rules apply. Compare the original decisions.'
+        for rule in rules:
+            row=related_placement(rule,data,lock=lock)
             if row:
-                name='local/'+str(row.pk)
-                hits[name]=(binding.pk,binding.scope)
-                derived[name]=local_identity.candidate(row,data,'approved_association')
-    for key in direct.values_list('target',flat=True).distinct()[:2]:
-        match=direct.filter(target=key).order_by('-pk').values_list('pk','scope').first()
-        if match:
-            hits[key]=match
+                hits.setdefault('local/'+str(row.pk),(rule,row))
+    direct=applicable.exclude(scope__in=album_scopes)
+    # An existing candidate needs no discovery method. Disabled methods may
+    # never introduce a new candidate or consume the automatic retry.
+    permitted=Q(target__in=existing)
+    if discover and config['IDENTIFY_CATALOG']:
+        permitted |= Q(target__startswith='local/')
+    if discover and config['IDENTIFY_MUSICBRAINZ'] in ('standard','suggest'):
+        permitted |= ~Q(target__startswith='local/')
+    direct=direct.filter(permitted)
+    direct_targets=list(direct.values_list('target',flat=True).distinct()[:2])
+    if len(direct_targets)>1:
+        return None,'Different approved associations apply. No suggestion was preferred.'
+    for key in direct_targets:
+        rule=direct.filter(target=key).order_by('-pk').first()
+        if not rule:
+            continue
+        row=None
+        if key not in existing and key.startswith('local/'):
+            tracks=Track.objects.filter(edition__album__merged_into__isnull=True)
+            row=placements(tracks,lock).filter(pk=mbid(key.partition('/')[2]) or None).first()
+            if not row:
+                continue
+        hits[key]=(rule,row)
     if len(hits)>1:
-        return 'Different approved associations apply. No suggestion was preferred.'
-    if derived:
-        key,extra=next(iter(derived.items()))
-        if not any(target(option)==key for option in options) and scoped.filter(pk=hits[key][0]).exists():
-            identification_policy.assess_local([extra], data, config)
-            options.append(extra)
-    if config and hits and not derived and not any(target(option) in hits for option in options):
-        from . import identity, local_identity
-        from .models import Track
-        key = next(iter(hits))
-        release, _, track = key.partition('/')
-        extra = None
-        if release=='local':
-            row = Track.objects.select_related('edition','recording__artist').filter(pk=track).first()
-            if row:
-                extra = local_identity.candidate(row,data,'approved_association')
-        elif config.get('IDENTIFY_MUSICBRAINZ','standard') in ('standard','suggest'):
+        return None,'Different approved associations apply. No suggestion was preferred.'
+    if not hits:
+        return None,''
+    name,(rule,row)=next(iter(hits.items()))
+    return (name,rule,row),''
+
+
+def prepare(options,data,config,*,discover=True):
+    """Resolve any extra evidence outside the transaction. Never alter the original options."""
+    from . import identity, local_identity
+    existing={target(option) for option in options}
+    match,notice=select_rule(existing,data,config,discover=discover)
+    if not match:
+        return None,notice
+    name,rule,row=match
+    extra=None
+    certificates={}
+    if name not in existing:
+        if row:
+            extra=local_identity.candidate(row,data,'approved_association')
+            identification_policy.assess_local([extra],data,config)
+        else:
+            release=name.partition('/')[0]
             try:
-                detail = identity.release_detail(config,release,cache_only=True)
+                detail=identity.release_detail(config,release,cache_only=True)
                 if detail:
-                    choices,_,_ = identity.candidates(config,data,extra_release=release,validated_release=detail)
-                    extra = next((c for c in choices if target(c)==key),None)
+                    choices,_,_=identity.candidates(config,data,extra_release=release,validated_release=detail)
+                    extra=next((c for c in choices if target(c)==name),None)
+                    if extra:
+                        certificates=identity.release_certificates(config,{release:extra['manifest_key']})
+                        if not certificates:
+                            return None,''
             except (ValueError,OSError,identity.release_pages.DiscoveryError):
-                pass
-        if extra and applicable.filter(pk=hits[key][0],target=key).exists():
-            if extra.get('local_track_id'):
-                identification_policy.assess_local([extra], data, config)
-            options.append(extra)
-    for option in options:
-        if hit := hits.get(target(option)):
-            option['association'] = {'decision':hit[0], 'scope':hit[1]}
-    return ''
+                return None,''
+        if not extra or target(extra)!=name:
+            return None,''
+    return Suggestion(proof(rule),name,extra,certificates),''
+
+
+def current(suggestion,data,config,*,existing=(),discover=True):
+    """Under Control, keep the matched decision locked until the write commits."""
+    from . import identity, local_identity
+    if not suggestion:
+        return False
+    stamp=suggestion.proof
+    rule=ApprovedAssociation.objects.select_for_update().filter(pk=stamp['decision']).first()
+    if not rule or proof(rule)!=stamp:
+        return False
+    if discover and config['IDENTIFY_CATALOG']:
+        # Serialize mapping and tracklist comparisons with catalog registration.
+        identity.lock_key('native-catalog-identity')
+    match,_=select_rule(existing,data,config,discover=discover,lock=True)
+    if not match:
+        return False
+    name,selected,row=match
+    if name!=suggestion.placement or proof(selected)!=stamp:
+        return False
+    extra=suggestion.extra
+    if not extra:
+        return name in existing
+    if not discover or name in existing or target(extra)!=name:
+        return False
+    if row:
+        fresh=local_identity.candidate(row,data,'approved_association')
+        return local_identity.current_approval(extra,fresh,data)
+    try:
+        identity.require_current_releases(config,{extra['release_id']:extra['manifest_key']},
+                                          suggestion.certificates)
+        return True
+    except identity.SelectedPlacementError:
+        return False
 
 
 def eligible(decision):
@@ -184,6 +293,9 @@ def manage(request, pk=None):
     if not request.user.is_staff:
         return HttpResponseForbidden()
     if request.method=='POST':
+        from .reviews import staff_current
+        from .configuration import effective
+        config=effective()
         try:
             state = signing.loads(request.POST.get('ticket',''),salt=salt(request),max_age=900)
         except signing.BadSignature:
@@ -192,20 +304,25 @@ def manage(request, pk=None):
             return HttpResponse('Confirm the selected change.',status=400)
         with transaction.atomic():
             Control.objects.select_for_update().get(pk=1)
-            if MaintenanceEvent.objects.filter(kind='restore',state__in=('queued','running')).exists():
-                return HttpResponse('Restore in progress.',status=409)
+            if not staff_current(request.user,config):
+                return HttpResponse('Staff access, settings or restore status changed. Reopen this approval.',status=409)
             decision = get_object_or_404(ReviewDecision.objects.select_for_update(),pk=pk)
             binding = ApprovedAssociation.objects.select_for_update().filter(pk=pk).first()
             fresh = describe(request,decision,binding)
             scope = request.POST.get('scope')
             if fresh['state']!=state or scope not in dict(fresh['choices']):
                 return HttpResponse('Decision changed. Reopen this approval.',status=409)
-            ApprovedAssociation.objects.update_or_create(decision=decision, defaults=dict(
+            try:
+                signing.loads(request.POST.get('ticket',''),salt=salt(request),max_age=900)
+            except signing.BadSignature:
+                return HttpResponse('Confirmation expired. Open this decision again.',status=409)
+            saved,_=ApprovedAssociation.objects.update_or_create(decision=decision, defaults=dict(
                 scope=scope, lookup=state['keys'].get(scope,''), target=state['target'],
                 revision=state['revision']+1))
             if scope!='revoked':
                 from .identity_progress import signal
-                signal([state['keys'][scope]],'Approved suggestion')
+                key=state['keys'][scope]
+                signal([key],'Approved suggestion',scoped=[key],fact=proof(saved))
             Event.objects.create(job=decision.review.job,kind='approved_association',
                 message='Approved suggestion scope changed',data=dict(actor=request.user.pk,
                 decision=pk, previous=fresh['current'], scope=scope, revision=state['revision']+1))

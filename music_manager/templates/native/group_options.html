@@ -1,0 +1,45 @@
+<div data-options="{{ row.pk }}" data-revision="{{ row.option_stamp }}" data-selectable="{% if token and not row.block %}yes{% else %}no{% endif %}" tabindex="-1">
+{% if row.more_options or row.expanded %}
+  <nav class="dashboard-actions flex-wrap mb-2" aria-label="Evidence for {{ row.filename }}">
+    {% if row.more_options %}
+      <a class="dashboard-button" data-option-page href="{{ row.more_options }}#ga-{{ row.pk }}">Browse all {{ row.record_count }} records</a>
+      <small>Showing a shortlist. The recommendation considers all records.</small>
+    {% else %}
+      {% if row.option_page.previous_url %}<a class="dashboard-button" data-option-page href="{{ row.option_page.previous_url }}#ga-{{ row.pk }}">Newer evidence</a>{% endif %}
+      {% if row.option_page.next_url %}<a class="dashboard-button" data-option-page href="{{ row.option_page.next_url }}#ga-{{ row.pk }}">Older evidence</a>{% endif %}
+      <small>Newest first · Up to 12 records per page. A suggestion or your current selection stays visible.</small>
+    {% endif %}
+    <noscript>Preview any selected files before leaving this page. Changing evidence pages clears unsaved choices.</noscript>
+  </nav>
+{% endif %}
+{% if token and row.tracks %}
+  <label class="d-block mb-2" data-assign hidden>Assign a track for {{ row.filename }}
+    <select class="form-select" data-track>
+      <option value="">Leave pending</option>
+      {% for c in row.tracks %}<option value="{{ c.pk }}">{{ c.coord }} · {{ c.visible_text.title }} · {{ c.visible_text.artist }}{% if c.warning %} · Check evidence{% endif %}{% if row.placement_count != row.record_count %} · #{{ c.pk }}{% endif %}</option>{% endfor %}
+    </select>
+  </label>
+{% endif %}
+<fieldset>
+  <legend class="visually-hidden">Placement for {{ row.filename }}</legend>
+  {% if token and not row.block %}<label class="ga-option"><input type="radio" name="candidate_{{ row.pk }}" value="" checked> Leave pending</label>{% endif %}
+  {% for candidate in row.options %}
+    <div class="ga-option" data-coord="{{ candidate.coord }}">
+      <label>
+        {% if token and candidate.allowed %}<input type="radio" name="candidate_{{ row.pk }}" value="{{ candidate.pk }}" data-slot="{{ candidate.coord }}"{% if candidate == row.suggestion %} data-suggested{% if row.strong %} data-strong{% endif %}{% endif %}{% if candidate.roster_conflict %} data-unlisted{% endif %} data-conflict="{{ candidate.warning|yesno:'1,0' }}">{% endif %}
+        <strong>Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</strong>
+        · {{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}
+      </label>
+      {% if not candidate.allowed and not row.block %}<p>Unavailable for approval. Compare this evidence with the current release in Review Audio.</p>{% endif %}
+      {% if row.placement_count != row.record_count %}<small>Evidence record #{{ candidate.pk }}</small>{% endif %}
+      {% if candidate.shared %}<p class="text-warning-emphasis">Another file also has this option. Check your selected positions for duplicates.</p>{% endif %}
+      {% if candidate.acoustic_conflict %}<p class="text-warning-emphasis">AcoustID also points to a different recording. Check the audio.</p>{% endif %}
+        {% if candidate.roster_conflict %}<p class="text-warning-emphasis">This recording or release track differs from the current cached tracklist. Check the release before approving.</p>{% endif %}
+      {% include 'native/candidate_evidence.html' with candidate=candidate only %}
+      {% if candidate.evidence.filename_conflicts %}<p class="text-warning-emphasis">Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
+      {% for label,values,proposed,status in candidate.comparison %}{% if status == 'Different' %}<p><strong>{{ label }}</strong> · {{ values|join:" / " }} → {{ proposed }}</p>{% endif %}{% endfor %}
+      <a href="{% url 'review' row.pk %}?pick={{ candidate.pk }}&amp;inspect={{ candidate.pk }}&amp;inbox={{ inbox|urlencode }}#placements" target="_blank" rel="noopener">Compare this placement ↗</a>
+    </div>
+  {% empty %}<p>Suggestions changed. Refresh the page.</p>{% endfor %}
+</fieldset>
+</div>

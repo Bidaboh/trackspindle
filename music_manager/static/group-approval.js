@@ -1,13 +1,14 @@
 (() => {
   const desk = document.getElementById('release-desk');
   if (!desk) return;
+  const session = window.TrackSession;
   const form = desk.querySelector('#ga-choices');
   const files = [...form.querySelectorAll('[data-file]')];
   const folder = desk.querySelector('#ga-folder');
   const checks = [...desk.querySelectorAll('input[form="ga-folder"][name="files"]')];
   const pendingFolder = () => checks.some(box => box.checked);
   const guardFolder = event => {
-    if (pendingFolder()) {
+    if (!session?.ended && pendingFolder()) {
       event.preventDefault();
       event.returnValue = true;
     }
@@ -40,6 +41,7 @@
   const buttons = [...desk.querySelectorAll('[data-position]')];
   const submit = form.querySelector('[type=submit]');
   const leave = event => {
+    if (session?.ended) return;
     event.preventDefault();
     event.returnValue = true;
   };
@@ -49,15 +51,68 @@
   const note = form.querySelector('[data-choice-note]');
   const slots = [...desk.querySelectorAll('[data-expected]')];
   const coverage = desk.querySelector('[data-coverage-count]');
-  for (const file of files) {
+  function activatePicker(file) {
     const picker = file.querySelector('[data-track]');
-    if (!picker) continue;
+    if (!picker) return;
     file.querySelector('[data-assign]').hidden = false;
     picker.addEventListener('change', () => {
       const input = [...file.querySelectorAll('input[type=radio]')].find(r => r.value === picker.value);
       if (input && !input.disabled) input.checked = true;
     });
   }
+  files.forEach(activatePicker);
+
+  // Replacing one bounded page must preserve this file's selection as well
+  // as every other row. The signed page token remains the original one.
+  form.addEventListener('click', async event => {
+    const link = event.target.closest('[data-option-page]');
+    if (!link || !session?.read || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const panel = link.closest('[data-options]');
+    if (panel.hasAttribute('aria-busy')) return;
+    const file = panel.closest('[data-file]');
+    const current = () => !session.ended && form.isConnected && form.contains(file) &&
+      file.contains(panel) && panel.contains(link);
+    panel.setAttribute('aria-busy', 'true');
+    try {
+      const response = await session.read(link.href, {
+        headers: {'X-Group-Options': '1'}
+      });
+      if (!response.ok) throw new Error();
+      const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (!current()) return;
+      const next = doc.querySelector('[data-options]');
+      if (!next || next.dataset.options !== panel.dataset.options ||
+          next.dataset.revision !== panel.dataset.revision ||
+          next.dataset.selectable !== panel.dataset.selectable) throw new Error();
+      const choice = panel.querySelector('[data-slot]:checked');
+      if (choice) {
+        const matching = [...next.querySelectorAll('[data-slot]')].find(r => r.value === choice.value);
+        if (matching) {
+          matching.checked = true;
+        } else {
+          const retained = choice.closest('.ga-option').cloneNode(true);
+          next.querySelector('fieldset').append(retained);
+          retained.querySelector('[data-slot]').checked = true;
+          const picker = next.querySelector('[data-track]');
+          const saved = panel.querySelector('[data-track] option:checked');
+          if (picker && saved) picker.append(saved.cloneNode(true));
+        }
+      }
+      panel.replaceWith(next);
+      activatePicker(file);
+      update();
+      next.focus();
+    } catch {
+      if (!current()) return;
+      const warning = document.createElement('p');
+      warning.setAttribute('role', 'alert');
+      warning.textContent = 'Unable to load current evidence. Reload Group Approval before choosing this file.';
+      panel.querySelector('nav')?.replaceWith(warning);
+    } finally {
+      if (panel.isConnected && !session.ended) panel.removeAttribute('aria-busy');
+    }
+  });
 
   function update() {
     const selected = [...form.querySelectorAll('[data-slot]:checked')];
@@ -117,7 +172,7 @@
     form.querySelector('[data-count]').textContent = selected.length + ' of 25 selected' +
       (hidden ? ' · ' + hidden + ' hidden by filters' : '');
     form.querySelector('[data-warnings]').textContent = [
-      warnings && warnings + ' with conflicts',
+      warnings && warnings + ' with evidence to check',
       shared && shared + ' shared position' + (shared === 1 ? '' : 's'),
       selected.length >= 25 && 'Clear a choice to select another file'
     ].filter(Boolean).join(' · ');
@@ -145,7 +200,9 @@
       const possible = files.filter(file => !file.querySelector('[data-slot]:checked'))
         .map(file => file.querySelector('[data-strong]')).filter(Boolean);
       const counts = new Map();
-      for (const input of possible) counts.set(input.dataset.slot, (counts.get(input.dataset.slot) || 0) + 1);
+      for (const input of form.querySelectorAll('[data-suggested]')) {
+        counts.set(input.dataset.slot, (counts.get(input.dataset.slot) || 0) + 1);
+      }
       let added = 0;
       for (const input of possible) {
         const key = input.dataset.slot;

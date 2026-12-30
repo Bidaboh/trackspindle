@@ -3,7 +3,7 @@ from django.conf import settings
 from django.db import models
 from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.db.models.functions import Upper
-from django.db.models.fields.json import KeyTransform
+from django.db.models.fields.json import KeyTransform, KeyTextTransform
 from django.utils import timezone
 
 class Setting(models.Model):
@@ -19,6 +19,7 @@ class Control(models.Model):
     setup_phase = models.CharField(max_length=16, default='ready')
     setup_access = models.JSONField(default=dict, blank=True)
     paused = models.BooleanField(default=True)
+    pause_revision = models.PositiveBigIntegerField(default=0)
     adoption_scanned = models.BooleanField(default=False)
     adoption_error = models.TextField(default='', blank=True)
     review_sweeping = models.BooleanField(default=False)
@@ -53,7 +54,9 @@ class Recording(models.Model):
     manual_fields = models.JSONField(default=list, blank=True)
 
     class Meta:
-        indexes = [GinIndex(OpClass(Upper('title'),name='gin_trgm_ops'),name='native_record_title_trgm')]
+        indexes = [GinIndex(OpClass(Upper('title'),name='gin_trgm_ops'),name='native_record_title_trgm'),
+                   models.Index(KeyTextTransform('recording', KeyTransform('local_link', 'provenance')),
+                                name='native_record_local_mbid')]
 
 
 
@@ -71,6 +74,8 @@ class Album(models.Model):
 
 
 class Edition(models.Model):
+    # Database-maintained invalidation for the draft and copy workspaces.
+    roster_revision = models.PositiveBigIntegerField(default=0, editable=False)
     # Empty for provider editions. Local tracklists start sparse and become immutable on confirmation.
     local_state = models.CharField(max_length=12, blank=True, default='')
     # Existing editions without creation evidence remain unknown.
@@ -231,6 +236,8 @@ class Job(models.Model):
             models.UniqueConstraint(fields=['enrichment_artist'],condition=models.Q(kind='enrich_artist',state__in=['queued','running']),name='native_active_artist_enrich'),
             models.CheckConstraint(condition=models.Q(kind='publish',edition__isnull=False,location__isnull=True,enrichment_track__isnull=True,enrichment_artist__isnull=True)|models.Q(kind='enrich',edition__isnull=False,location__isnull=True,enrichment_track__isnull=False,enrichment_artist__isnull=True)|models.Q(kind='enrich_artist',edition__isnull=True,location__isnull=True,enrichment_track__isnull=True,enrichment_artist__isnull=False)|(~models.Q(kind__in=['publish','enrich','enrich_artist']) & models.Q(location__isnull=False,enrichment_track__isnull=True,enrichment_artist__isnull=True)),name='native_job_source_or_edition')]
         indexes = [
+            models.Index(fields=['kind','-finished_at','id'], name='native_job_timing_sample',
+                         condition=models.Q(finished_at__isnull=False, state__in=['succeeded','review','blocked','failed'])),
             models.Index(fields=['identification_scope','state'],
                          condition=models.Q(state__in=['queued','running'],identification_scope__isnull=False),
                          name='native_id_wait_scope'),
@@ -266,7 +273,10 @@ class Event(models.Model):
         indexes = [models.Index(fields=["job","created_at"], name='native_event_history'),
             models.Index(KeyTransform('subject', 'data'), KeyTransform('scope', 'data'),
                          KeyTransform('field', 'data'), models.F('id').desc(),
-                         condition=models.Q(kind='manual_metadata_fact'), name='native_fact_decision_history')]
+                         condition=models.Q(kind='manual_metadata_fact'), name='native_fact_decision_history'),
+            models.Index(KeyTransform('target_subject', 'data'), KeyTransform('field', 'data'),
+                         models.F('id').desc(), condition=models.Q(kind='manual_metadata_merge'),
+                         name='native_fact_merge_history')]
 
 
 class Worker(models.Model):
@@ -305,7 +315,8 @@ class ReviewCandidate(models.Model):
     score = models.FloatField(null=True, blank=True)
 
     class Meta:
-        indexes = [models.Index(KeyTransform('release_id','evidence'),name='native_candidate_release')]
+        indexes = [models.Index(KeyTransform('release_id','evidence'),name='native_candidate_release'),
+                   models.Index(fields=['review','id'],name='native_review_candidate_id')]
 
 
 
@@ -314,6 +325,19 @@ class ReviewDecision(models.Model):
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True)
     decision = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(KeyTextTransform('edition_uuid', KeyTransform('candidate', 'decision')),
+                                condition=models.Q(decision__action='approve'),
+                                name='native_approved_edition'),
+                   models.Index(fields=['-created_at','id'], name='native_decision_recent')]
+        constraints = [
+            models.UniqueConstraint(
+                KeyTextTransform('retry_event', 'decision'),
+                condition=models.Q(actor__isnull=True, decision__action='retry_outcome', decision__version=2),
+                name='native_retry_outcome_once',
+            ),
+        ]
 
 
 class Profile(models.Model):
@@ -692,6 +716,11 @@ class ReconsiderItem(models.Model):
 class IdentityProgress(models.Model):
     job = models.OneToOneField('native.job',primary_key=True,on_delete=models.CASCADE)
     review = models.ForeignKey('native.review',null=True,on_delete=models.PROTECT)
+    # Only an explicitly linked event can own a retry outcome. Older
+    # projections have no implied relationship to the most recent decision.
+    retry_event = models.ForeignKey('native.reviewdecision',null=True,blank=True,
+        db_index=False,related_name='+',on_delete=models.PROTECT)
+    pending_trigger = models.JSONField(null=True,blank=True)
     keys = models.JSONField(default=list)
     status = models.CharField(max_length=48,default='')
     reason = models.CharField(max_length=64,default='')
@@ -712,6 +741,7 @@ class IdentityProgress(models.Model):
 class IdentityNotice(models.Model):
     id = models.BigAutoField(primary_key=True)
     keys = models.JSONField(default=list)
+    evidence = models.JSONField(null=True,blank=True)
     reason = models.CharField(max_length=64)
     cursor = models.UUIDField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)

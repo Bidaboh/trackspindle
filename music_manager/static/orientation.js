@@ -9,21 +9,36 @@
   const native = main.querySelector('a[data-way-native]');
   const here = new URL(location.href);
   if (native) bar.classList.add('has-return');
-  const links = new Map();
-  // Reuse links that have already passed the page's role and record checks.
-  for (const link of main.querySelectorAll('a[data-way-related]')) {
-    if (link.origin === location.origin && !links.has(link.href))
-      links.set(link.href, link.dataset.wayRelated);
-  }
-  if (related) {
-    for (const link of related.querySelectorAll('a')) links.delete(link.href);
-    for (const [href, text] of [...links].reverse()) {
-      const a = document.createElement('a');
-      a.href = href;
-      a.textContent = text;
-      related.prepend(a);
+  function syncRelated() {
+    if (!related) return;
+    // Preserve static links and their native disclosure. Reuse the exact
+    // focused link if still authorized, otherwise return focus to Related.
+    const fixed=new Set([...related.querySelectorAll('a:not([data-way-copy])')].map(a=>a.href));
+    const pending=new Map();
+    for (const source of main.querySelectorAll('a[data-way-related]')) {
+      if (source.origin===location.origin && !fixed.has(source.href) && !pending.has(source.href))
+        pending.set(source.href,source.dataset.wayRelated);
+    }
+    for (const copy of related.querySelectorAll('a[data-way-copy]')) {
+      if (!pending.has(copy.href)) {
+        if (document.activeElement===copy)
+          related.closest('details').querySelector('summary').focus({preventScroll:true});
+        copy.remove();
+      } else {
+        if (copy.textContent!==pending.get(copy.href)) copy.textContent=pending.get(copy.href);
+        pending.delete(copy.href);
+      }
+    }
+    for (const [href,text] of [...pending].reverse()) {
+      const link=document.createElement('a');
+      link.dataset.wayCopy='';
+      link.href=href;
+      link.textContent=text;
+      related.prepend(link);
     }
   }
+  syncRelated();
+  document.addEventListener('htmx:afterSwap',syncRelated);
   if (!scope) return;
 
   // Only page routes, never logout, downloads, live fragments or action URLs.

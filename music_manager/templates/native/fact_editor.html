@@ -2,6 +2,7 @@
 <p>Manual values take precedence over provider evidence and optional category settings, but never bypass identity, rights, safety or format support.</p>
 <form data-confirm data-editor method="post">{% csrf_token %}<input type="hidden" name="action" value="edit"><input type="hidden" name="field" value="{{ field }}"><input type="hidden" name="expected" value="{{ selected.pk|default_if_none:'' }}">
 {% if field == 'movementnumber' or field == 'movementtotal' %}<p>Enter one positive whole number. A total is written only with a movement number at or below that total.</p>
+{% elif field == 'isrc' %}<p>Enter one ISRC per box. Use two letters, three letters or digits, then seven digits. Spaces and hyphens are removed and letters are capitalized.</p>
 {% elif field == 'showmovement' %}<p>Enter Yes or No. Yes may cause compatible players to display work and movement rather than the ordinary track title; no track title is changed. No flag is inferred from a relationship or an inherited tag.</p>
 {% elif spec.kind == 'performer_credit' %}
 <label>Input format <select name="credit_mode"><option value="people">People and roles</option><option value="json">Advanced JSON</option></select></label>
@@ -34,6 +35,7 @@
 {% if spec.category == 'lyrics_notes' %}<p class="small">Only enter text you are authorized to use. Share copies require an approved catalog source. Embedded lyrics alone do not grant permission to share.</p>{% endif %}
 {% if spec.kind == 'boolean' %}
 <label>Value <select name="values" required><option value="">Choose…</option><option {% if raw == 'True' %}selected{% endif %}>Yes</option><option {% if raw == 'False' %}selected{% endif %}>No</option></select></label>
+{% elif field == 'originalyear' %}<label>Original release year <input name="values" type="number" min="1" max="9999" step="1" required value="{{ raw }}"></label>
 {% elif spec.kind == 'integer' %}<label>{{ spec.label }} <input name="values" type="number" min="{% if field == 'movementtotal' or field == 'movementnumber' %}1{% else %}0{% endif %}" step="1" required value="{{ raw }}"></label>
 {% elif spec.kind == 'date' %}<label>Date · YYYY, YYYY-MM or YYYY-MM-DD <input name="values" required value="{{ raw }}"></label>
 {% elif multitext %}

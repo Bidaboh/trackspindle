@@ -1,11 +1,11 @@
 {% extends 'base.html' %}{% load static %}{% block page_title %}File Details · {% endblock %}
 {% block content %}
-<script defer src="{% static 'audio-inspection.js' %}?v=2"></script>
+<script defer src="{% static 'audio-inspection.js' %}?v=rf1"></script>
 <script defer src="{% static 'file-inspection.js' %}"></script>
 <div class="detail-page file-inspection-center" data-file-inspection>
   <header class="file-inspection-heading">
     <div><h1>{% if location.track_id and location.track.title %}{{ location.track.title }}{% else %}{{ file_name }}{% endif %}</h1>
-      {% if location.track_id %}<p><a data-way-related="Album Details" href="{% url 'album' location.track.edition_id %}">{{ location.track.edition.album_artist_credit }} — {{ location.track.edition.title }}</a> · Disc {{ location.track.disc }} · Track {{ location.track.position }}</p>{% else %}<p>No confirmed catalog placement</p>{% endif %}
+      {% if location.track_id %}<p><a data-way-related="Album Details" href="{% url 'album' location.track.edition_id %}">{{ location.track.edition.album_artist_credit }} — {{ location.track.edition.title }}</a> · Disc {{ location.track.disc }} · Track {{ location.track.position }}</p>{% elif location.placement_pending %}<p>Identity under review. The previous placement remains in the decision history.</p>{% else %}<p>No confirmed catalog placement</p>{% endif %}
       <p class="detail-help file-path">{% if location.role == 'hold' %}Review hold{% else %}{{ location.role }}{% endif %} · {{ location.root }}/{{ location.relative_path }}</p>
     </div>
     <div class="dashboard-actions file-heading-actions">

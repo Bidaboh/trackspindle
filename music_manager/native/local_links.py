@@ -91,10 +91,9 @@ def fetch(terms, config):
 
 
 def related(mid, recording):
-    previous = MB.filter(kind=KIND, external_id=mid).values('entity_id')
     owners = MB.filter(kind='recording', external_id=mid).values('entity_id')
-    return Recording.objects.filter(Q(pk__in=owners) | Q(pk__in=previous,
-        provenance__local_link__recording=mid)).exclude(pk=recording.pk).order_by('pk')
+    return (Recording.objects.alias(linked_mbid=KT('provenance__local_link__recording'))
+            .filter(Q(pk__in=owners) | Q(linked_mbid=mid)).exclude(pk=recording.pk).order_by('pk'))
 
 
 
@@ -166,13 +165,22 @@ def snapshot(track, candidate, actor, active_item):
     others = related(candidate.external_id, record)
     duplicates, competing = digest(others.values_list(
         'pk', 'title', 'artist_id', 'artist__name', 'duration_ms', 'provenance__local_link',
-        'provenance__link_revision'))
+        'provenance__link_revision', 'provenance__link_decision_revision'))
     placements = Track.objects.filter(recording=record)
     columns = ('pk', 'recording_id', 'edition_id', 'edition__local_state', 'edition__title',
-               'edition__album_artist_credit', 'edition__date', 'disc', 'position', 'title')
-    count, impact = digest(placements.values_list(*columns))
+               'edition__album_artist_id', 'edition__album_artist_credit', 'edition__date',
+               'disc', 'position', 'title', 'manual_fields', 'credit_present',
+               'provenance__track_artist_credit', 'provenance__track_credit_members',
+               'recording__manual_fields', 'recording__artist_id', 'recording__artist__name',
+               'recording__provenance__recording_credit_members')
+    def placement_digest(rows):
+        # All inputs to track_artist, including an explicitly blank protected
+        # placement credit. A namesake change must also invalidate the view.
+        return digest(rows.annotate(credit_present=Q(provenance__has_key='track_artist_credit'))
+                      .values_list(*columns))
+    count, impact = placement_digest(placements)
     other_tracks = Track.objects.filter(recording_id__in=others.values('pk'))
-    other_count, other_impact = digest(other_tracks.values_list(*columns))
+    other_count, other_impact = placement_digest(other_tracks)
     canonical = sorted(set(MB.filter(kind='recording', entity_id=record.pk).values_list('external_id', flat=True)))
     mappings = MB.filter(kind='recording', external_id=candidate.external_id).values_list('pk', 'entity_id')
     return dict(actor=actor, track=str(track.pk), recording=str(record.pk), candidate=candidate.pk,
@@ -182,6 +190,7 @@ def snapshot(track, candidate, actor, active_item):
                 placement=local_identity.text_for(track), current=record.provenance.get('local_link'),
                 current_evidence=active_item.evidence if active_item else None,
                 revision=record.provenance.get('link_revision'), canonical=canonical,
+                decision_revision=record.provenance.get('link_decision_revision'),
                 duplicates=duplicates, competing=competing, mappings=digest(mappings)[1],
                 other_count=other_count, other_impact=other_impact, count=count, impact=impact,
                 shared=placements.filter(edition__local_state='').exists())
@@ -255,8 +264,7 @@ def decision(request, track):
         view.update(section='albums', track=track, record=track.recording, current_item=current,
                     action=action, label=ACTIONS[action], ticket=ticket, back=request.get_full_path())
         return render(request, 'native/recording_link_review.html', view)
-    with maintenance():
-        check_staff(request.user)
+    with maintenance(request.user.pk):
         fresh = Track.objects.select_for_update(of=('self',)).select_related('edition').filter(
             pk=track.pk, edition__local_state__in=['draft', 'confirmed']).first()
         if not fresh:
@@ -288,17 +296,25 @@ def decision(request, track):
         # the complete, streamed fingerprints of all recordings and placements.
         sample = [str(pk) for pk in related(item.external_id, row).values_list('pk', flat=True)[:26]]
         from .identity_progress import signal, digest
-        if action in ('link','replace'):
-            signal([digest('recording',item.external_id)],'Recording link')
         event = Event.objects.create(kind='local_recording_link', message=stored,
             data={**state, 'duplicate_count':state['duplicates'], 'duplicates':sample,
                   'action':stored, 'next':current, 'provider_id':item.external_id})
         MB.create(provider='musicbrainz', kind=KIND, entity_id=row.pk, external_id=item.external_id,
                   evidence={'action':stored, 'actor':request.user.pk, 'candidate':item.pk,
                             'event':event.pk, 'previous':state['current'], 'next':current})
-        row.provenance = {**row.provenance, 'local_link':current, 'link_revision':event.pk}
-        row.manual_fields = sorted(set(row.manual_fields) | {'local_link'})
-        row.save(update_fields=['provenance', 'manual_fields'])
+        row.provenance = {**row.provenance, 'link_decision_revision':event.pk}
+        if action == 'dismiss':
+            # Revoke old confirmation tickets without revising the active
+            # association, its notification or any placement approvals.
+            row.save(update_fields=['provenance'])
+        else:
+            row.provenance.update(local_link=current, link_revision=event.pk)
+            row.manual_fields = sorted(set(row.manual_fields) | {'local_link'})
+            row.save(update_fields=['provenance', 'manual_fields'])
+        if action in ('link','replace') and (state.get('current') or {}).get('recording')!=item.external_id:
+            key=digest('recording',item.external_id)
+            signal([key],'Recording link',scoped=[key],
+                   fact=dict(recording=str(row.pk),revision=event.pk))
         if action != 'dismiss':
             Edition.objects.filter(track__recording=row).update(publication_dirty=True)
     request.session['link_notice'] = [str(track.pk), LABELS[action] + ' · ' + item.external_id]
@@ -375,7 +391,7 @@ def directory(request, track, item):
             raise Problem('This other recording has changed. Refresh the comparison.')
         filters['owner'] = str(owner.pk)
         ctx['owner'] = owner
-    rows = Track.objects.filter(recording=owner).select_related('edition')
+    rows = Track.objects.filter(recording=owner).select_related('edition', 'recording__artist')
     if q:
         rows = rows.filter(Q(title__icontains=q) | Q(edition__title__icontains=q) |
                            Q(edition__album_artist_credit__icontains=q) | Q(pk=ident) | Q(edition_id=ident))
@@ -390,6 +406,10 @@ def directory(request, track, item):
     audio = Location.objects.filter(roots, track_id=OuterRef('pk'), present=True, asset__isnull=False)
     rows = rows.annotate(has_audio=Exists(audio))
     ctx.update(library_page(request, rows, ('edition_id', 'disc', 'position'), filters))
+    for placement in ctx['page']:
+        placement.display_artist = metadata_fields.safe_display(local_identity.track_artist(placement))
+        placement.credit_protected = ('artist' in placement.manual_fields and
+                                      'track_artist_credit' in placement.provenance)
     return ctx
 
 

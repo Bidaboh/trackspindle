@@ -3,29 +3,26 @@ import hashlib
 import json
 
 from django.db import connection
+from django.db.models import Case, Value, When
+
+
+# A previous daily observation remains valid for the criteria in effect when
+# recorded. Include the criteria in the scope without persisting root paths.
+SOURCE_CRITERIA = 'publication-sources-v2'
 
 
 def scope(config):
     # Identify the configured roots without copying paths into statistics.
     roots = [config['PRE_SHARE_DIRECTORY_PATH'], config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']]
-    return hashlib.sha256(json.dumps(roots).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([SOURCE_CRITERIA, *roots]).encode()).hexdigest()
 
 
 # Match the stored album eligibility projection used by Albums. Collapse
 # versions before joining tracks, then group by edition within the same
 # statement snapshot. Rank is only a reporting category, never a source pick.
 COVERAGE = """
-WITH copies AS (
-    SELECT l.track_id, CASE
-        WHEN a.quality @> '{"lossless":{"verdict":"GENUINE","verified_genuine":true}}' THEN 3
-        WHEN a.quality @> '{"lossless":{"verdict":"INCONCLUSIVE","scan_validated":true,
-                           "verified_genuine":false,"screen_passed":true}}' THEN 2
-        ELSE 0 END AS category
-    FROM native_location l
-    JOIN native_audioasset a ON a.id = l.asset_id
-    WHERE l.present AND l.track_id IS NOT NULL AND l.role = 'pre-share' AND l.root = %s
-      AND a.quality @> '{"lossless":{"album_eligible":true}}'
-      AND NOT (a.quality @> '{"publication_derivative":true}')
+WITH copies(track_id, category) AS (
+    {eligible}
     UNION ALL
     SELECT track_id, 1 FROM native_location
     WHERE present AND track_id IS NOT NULL AND asset_id IS NOT NULL
@@ -65,9 +62,17 @@ FROM totals
 
 
 def collect(config):
+    from .publication import eligible_sources
+
+    # Compile the same ORM predicate as Albums. Only the compiled SQL enters
+    # the CTE text. Keep roots, JSON operands and other values parameterized.
+    sources = eligible_sources(config).filter(track_id__isnull=False).order_by().annotate(
+        category=Case(When(asset__quality__lossless__verified_genuine=True, then=Value(3)),
+                      default=Value(2))
+    ).values_list('track_id', 'category')
+    eligible, params = sources.query.sql_with_params()
     with connection.cursor() as cursor:
-        cursor.execute(COVERAGE, [config['PRE_SHARE_DIRECTORY_PATH'],
-                                  config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']])
+        cursor.execute(COVERAGE.format(eligible=eligible), [*params, config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']])
         values = cursor.fetchone()
         counts = {column[0]: int(value) for column, value in zip(cursor.description, values[:-1])}
         counts['leaders'] = json.loads(values[-1])

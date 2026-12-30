@@ -7,6 +7,14 @@ import time
 INTERVAL = 5
 WINDOW = 30
 DEMAND_SAMPLE = 8
+PROVIDER_WAITS = ('Waiting for MusicBrainz', 'Waiting for identical MusicBrainz',
+                  'Waiting for AcoustID', 'Waiting for identical AcoustID', 'Waiting for Cover Art Archive')
+PROVIDER_IO = ('Contacting MusicBrainz', 'Contacting AcoustID')
+AUDIO_WORK = ('FFmpeg', 'FLACCheck', 'Fingerprint audio sections', 'Calculate AcoustID fingerprint',
+              'Exact lossless PCM fingerprint', 'Measure audio characteristics',
+              'Sample spectral audio windows', 'Estimate tempo and key')
+SPACE_WAITS = ('Waiting for free space', 'Waiting for other workers to release scratch')
+CAPACITY_WAITS = PROVIDER_WAITS + SPACE_WAITS + ('Waiting for a publication conversion slot',)
 # Max additions, minimum delay between additions, CPU utilization ceiling.
 PROFILES = {'conservative': (1, 10, 75), 'balanced': (4, 5, 88), 'aggressive': (8, 5, 95)}
 
@@ -46,16 +54,22 @@ class Resources:
         return result
 
 
-def workload(storage):
-    labels = [item.get('label','') for item in storage.get('activity',{}).values()]
-    providers = sum(s.startswith(('Waiting for MusicBrainz','Waiting for identical MusicBrainz',
-                                 'Waiting for AcoustID','Waiting for Cover Art Archive')) for s in labels)
-    scratch = (any(s.startswith(('Waiting for free space','Waiting for other workers to release scratch'))
-                   for s in labels) or bool(storage.get('scratch_limit') and
+def workload(storage, tasks):
+    activity = storage.get('activity', {})
+    labels = [item.get('label','') for item in activity.values()]
+    providers = sum(s.startswith(PROVIDER_WAITS) for s in labels)
+    requests = sum(s.startswith(PROVIDER_IO) for s in labels)
+    # Activity overlays the current stage. Do not count an active wait as a
+    # decoder or compare the labels of different attempts of the same job.
+    audio = sum(task.get('label','').startswith(AUDIO_WORK)
+                for pk, task in tasks.items()
+                if activity.get(pk, {}).get('attempt') != task.get('attempt'))
+    scratch = (any(s.startswith(SPACE_WAITS) for s in labels) or bool(storage.get('scratch_limit') and
                    storage['scratch'] >= storage['scratch_limit']))
     conversions = bool(storage.get('build_queue') and storage.get('build_limit')
                        and storage['builds'] >= storage['build_limit'])
-    return dict(provider_waits=providers, scratch_blocked=scratch, conversions_full=conversions)
+    return dict(provider_waits=providers, provider_requests=requests, audio_workers=audio,
+                scratch_blocked=scratch, conversions_full=conversions)
 
 
 class Adaptive:
@@ -68,13 +82,18 @@ class Adaptive:
         self.rate = self.learned = self.best_rate = None
         self.learned_until = self.cool_until = self.changed = 0
         self.idle_since = self.loaded_since = None
+        self.changed_count = self.loaded_count = 0
+        self.loaded_kinds = self.learned_kinds = None
+        self.probe = self.wait_counts = None
+        self.provider_probe = False
+        self.last_provider_wait = None
         self.pressured = 0
         self.reason = ''
         self.constraint = ''
         self.action = ''
 
     def choose(self, config, busy, ready, signal, completed, pool_wait=0, *, now=None,
-               relief=False, workload_kinds=(), draining=False):
+               relief=False, workload_kinds=(), draining=False, wait_counts=None, fresh_audio=False):
         now = time.monotonic() if now is None else now
         maximum = config['NUMBER_OF_WORKERS']
         automatic = config['ADAPTIVE_WORKERS']
@@ -90,9 +109,23 @@ class Adaptive:
             self.rate = self.best_rate = self.learned = None
             self.idle_since = self.loaded_since = None
             self.cool_until = self.pressured = 0
-            self.changed = now
-        if now >= self.learned_until or (self.learned or 0) > maximum:
+            self.changed, self.changed_count = now, completed
+            self.probe = None
+        waits = signal.get('provider_waits',0) + signal.get('provider_requests',0)
+        if reset or self.last_provider_wait is None or now - self.last_provider_wait >= WINDOW:
+            self.provider_probe = False
+        if waits:
+            self.last_provider_wait = now
+        if self.learned and (now >= self.learned_until or self.learned > maximum):
             self.learned = self.best_rate = None
+            self.probe = None
+        # A wait can start and finish between supervisor samples. Do not bridge
+        # those intervals or a gap in observations when measuring throughput.
+        interrupted = (self.wait_counts != wait_counts or bool(self.samples and (
+            now - self.samples[-1][0] > 2 * INTERVAL or completed < self.samples[-1][1])))
+        self.wait_counts = wait_counts
+        if interrupted:
+            self.loaded_since = None
         self.samples.append((now,completed))
         while len(self.samples)>1 and self.samples[1][0] <= now-WINDOW:
             self.samples.popleft()
@@ -104,7 +137,7 @@ class Adaptive:
             old = self.target
             target = min(maximum, max(0,target))
             if old != target:
-                self.changed = now
+                self.changed, self.changed_count = now, completed
                 self.loaded_since = None
             action = ('Starting' if old is None else 'Increasing' if target>old else
                       'Reducing' if target<old else 'Holding')
@@ -134,12 +167,12 @@ class Adaptive:
             if self.idle_since is None:
                 self.idle_since = now
             if now-self.idle_since >= WINDOW and target>1 and now-self.changed >= INTERVAL:
+                self.probe = None
                 return decide(max(1,busy,target-max(1,target//4)), 'Retiring unused slots', 'Low demand')
             return decide(target, 'No additional work ready', 'Low demand')
         self.idle_since = None
         cpu, io = signal.get('cpu'), signal.get('io')
         memory = signal.get('memory_use')
-        waits = signal.get('provider_waits',0)
         issue = ''
         if pool_wait:
             issue = 'PostgreSQL connection wait'
@@ -158,6 +191,7 @@ class Adaptive:
             if self.pressured >= 2 and target>1:
                 self.pressured = 0
                 self.learned = self.best_rate = None
+                self.probe = None
                 return decide(target-max(1,target//4), 'Reducing after sustained contention', issue)
             return decide(target, 'Waiting for resource pressure to ease', issue)
         self.pressured = 0
@@ -178,7 +212,17 @@ class Adaptive:
         if waits:
             self.loaded_since = None
             if waits*2 >= busy and not set(workload_kinds).intersection({'publish','metadata_update'}) and not relief:
-                return decide(target, 'Provider pacing is occupying at least half the workers', 'Provider waits')
+                # Give newly queued local work one extra slot during a prolonged
+                # provider backlog. Do not keep ramping on each heartbeat.
+                if (fresh_audio and not self.provider_probe and target < maximum
+                        and now-self.changed >= spacing and not signal.get('conversions_full')
+                        and cpu is not None and cpu < 20 and io is not None and io < 10
+                        and signal.get('cpu_use') is not None and signal['cpu_use'] < cpu_cap
+                        and (memory is None or memory < 80)):
+                    self.provider_probe = True
+                    return decide(target+1, 'Adding one worker for local analysis during provider waits',
+                                  'Provider waits')
+                return decide(target, 'Provider work is occupying at least half the workers', 'Provider waits')
             step = 1
         if cpu is None or io is None:
             self.loaded_since = None
@@ -186,19 +230,38 @@ class Adaptive:
                 return decide(2, 'Adding a second worker during a long job')
             return decide(target, 'CPU or I/O pressure unavailable', 'Missing pressure data')
 
-        # Only learn from a full, stable, saturated interval. Short bursts
-        # and provider waits cannot establish a new throughput baseline.
-        if not waits and not signal.get('conversions_full'):
-            if self.loaded_since is None:
-                self.loaded_since = now
-            if now-self.loaded_since >= WINDOW and elapsed >= WINDOW and count >= 3:
-                self.loaded_since = now
-                if self.learned and target>self.learned and self.rate < self.best_rate*.9:
+        # The rolling UI rate can span several targets. Learn from a separate
+        # counter delta at one target under steady, comparable demand.
+        headroom_limited = (memory is not None and memory >= 80) or cpu >= 20 or io >= 10
+        kinds = frozenset(workload_kinds)
+        if self.learned and self.learned_kinds != kinds:
+            self.learned = self.best_rate = self.probe = None
+        clean = not (interrupted or waits or signal.get('conversions_full') or headroom_limited)
+        if not clean:
+            self.loaded_since = None
+        else:
+            if self.loaded_since is None or self.loaded_kinds != kinds:
+                self.loaded_since, self.loaded_count, self.loaded_kinds = now, completed, kinds
+            duration = now - self.loaded_since
+            finished = completed - self.loaded_count
+            if duration >= WINDOW:
+                self.loaded_since, self.loaded_count = now, completed
+            if duration >= WINDOW and finished >= 3:
+                rate = finished * 60 / duration
+                if self.learned and target > self.learned and rate < self.best_rate * .9:
                     self.cool_until = now + 60
                     return decide(self.learned, 'Returning to a faster observed worker count', 'Throughput fell')
-                if not self.learned or self.rate >= self.best_rate:
-                    self.learned, self.best_rate = target, self.rate
+                if not self.learned or rate >= self.best_rate:
+                    self.learned, self.best_rate, self.learned_kinds = target, rate, kinds
                     self.learned_until = now + 900
+            # Allow the first growth step and completion-free ramps. Once
+            # jobs are finishing, take at most one bounded intermediate sample.
+            # A disrupted window never extends the hold.
+            if not self.learned and 1 < target < maximum and (target > 2 or maximum == 3):
+                if self.probe is None and completed > self.changed_count and duration < WINDOW:
+                    self.probe = (target, self.loaded_since + WINDOW)
+                if self.probe and self.probe[0] == target and now < self.probe[1]:
+                    return decide(target, 'Measuring sustained throughput before adding workers')
         if target >= maximum:
             return decide(target, 'At the configured maximum', 'Worker limit')
         if now-self.changed < spacing:
@@ -210,9 +273,13 @@ class Adaptive:
         elif profile != 'aggressive':
             growth = min(growth, target)
         limit = 'Provider waits' if waits else 'Conversion limit' if signal.get('conversions_full') else ''
-        if (memory is not None and memory>=80) or cpu>=20 or io>=10:
+        if headroom_limited:
             growth = min(growth,1)
             limit = 'Limited resource headroom'
+        if (clean and not self.learned and self.probe is None and target == 2
+                and completed > self.changed_count and growth > 1 and target + growth == maximum):
+            # A short ramp can otherwise jump directly from warm-up to the cap.
+            growth -= 1
         return decide(target+growth, 'Reusing recent capacity' if learned else
                       'Adding capacity for ready jobs', limit)
 

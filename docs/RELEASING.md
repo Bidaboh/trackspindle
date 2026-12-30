@@ -163,6 +163,13 @@ known limitations, and separate ordinary-use approval. Do not publish raw
 build logs or reports that contain machine-specific or private information;
 review/redact appropriately without omitting required attribution or source.
 
+## Application-only release checks after alpha.4
+
+Compare the reviewed builder at the published alpha.4 revision and all
+dependency inputs at the published alpha.2 revision. Check the base manifests,
+selected Linux amd64 image IDs, candidate tree and inventory against the
+reviewed evidence. Changes to these inputs require a separate build review.
+
 ## Registry publication (separate owner approval)
 
 The approved registry is GitHub Container Registry
@@ -180,6 +187,8 @@ archive/download links for recipients of that binary; retain immutable
 digests and use the image-only Compose configuration with the approved
 digest. Do not move a stable tag onto an unreviewed image, publish an
 unsigned/unreviewed source offer, or publish a registry-only binary while
-its corresponding source remains unavailable. The registry upload workflow
-will be chosen once these materials are complete. No automatic publish
-workflow or credential is provided by this preparation.
+its corresponding source remains unavailable. After approval, check the public
+source revision, release identity, tag, asset identities and digests again.
+Confirm anonymous downloads remain available, the staged image is unchanged
+and the registry version is still free. Use one publisher at a time. GitHub
+and the registry cannot commit these operations together.

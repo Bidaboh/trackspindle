@@ -4,7 +4,13 @@
     {% if candidate.agreements %}<button hidden type="button" class="dashboard-button dashboard-button-small" data-fields="file" aria-expanded="false">Show all fields</button>{% endif %}
   </div>
   <p>{{ candidate.visible_text.albumartist|default:"Unknown album artist" }} · {{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
-  {% include 'native/candidate_evidence.html' with candidate=candidate only %}
+  {% include 'native/candidate_evidence.html' with candidate=candidate detailed=True only %}
+  {% if candidate.evidence.tagged_slot_suggestion %}
+    <p class="text-warning">This release track occupies the position in the file tags. Compare the recording, version and identifiers before choosing it. Position alone cannot establish identity.</p>
+  {% endif %}
+  {% if candidate.evidence.album_member %}
+    <p>The album artist matches the first member of a joint release credit. Check the full credit and recording evidence.</p>
+  {% endif %}
   {% if candidate.evidence.medley_agreement %}
     <p class="detail-help">The filename and release use the same medley sections in the same order, including version descriptions.</p>
   {% endif %}
@@ -98,17 +104,17 @@
   {% elif candidate.description_field %}<p>Possible {{ candidate.description_field }} subtitle difference. A subtitle alone cannot confirm the recording, edition or position.</p>{% endif %}
   {% if candidate.position_warning %}<p>Check disc and track order against the full tracklist. A recording ID alone cannot settle numbering.</p>{% endif %}
   {% with run=candidate.evidence.numbering_run %}{% if run %}<p>Disc {{ run.disc }} · {{ run.count }} consecutive files numbered {{ run.first }}–{{ run.last }} align with positions {{ run.start }}–{{ run.end }}. Check the edition before accepting this shift.</p>{% endif %}{% endwith %}
-  {% if candidate.identifier_rows %}
+  {% if candidate.identifier_rows or candidate.identifier_notes %}
     <section class="border rounded p-2 mb-2 text-break" aria-label="Identifier evidence">
       <strong>Identifier evidence</strong>
       {% for note in candidate.identifier_notes %}<p class="mb-1">{{ note }}</p>{% endfor %}
       <dl class="small mb-1">
-        {% for label,source,other,result in candidate.identifier_rows %}
+        {% for label,source,other,result,origin in candidate.identifier_rows %}
           <div class="border-top py-1">
             <dt>{{ label }} · {{ result }}</dt>
             <dd class="row gx-2 gy-1 mb-0">
               <div class="col-12 col-md-6"><strong>File tags</strong><br>{{ source|join:" · "|default:"Unavailable" }}</div>
-              <div class="col-12 col-md-6"><strong>{{ candidate.identifier_source }}</strong><br>{{ other|join:" · "|default:"Unavailable" }}</div>
+              <div class="col-12 col-md-6"><strong>{{ origin }}</strong><br>{{ other|join:" · "|default:"Unavailable" }}</div>
             </dd>
           </div>
         {% endfor %}
@@ -134,14 +140,15 @@
       <thead><tr><th>Field</th><th>File tags</th><th>Placement</th><th>Result</th></tr></thead>
       <tbody>
         {% for label,values,proposed,status in candidate.comparison %}
-          <tr{% if status == 'Matches' or status == 'Equivalent credit' %} data-match{% endif %}>
+          <tr{% if status == 'Matches' or status == 'Equivalent credit' or status == 'Matches release type' %} data-match{% endif %}>
             <th scope="row">{{ label }}</th><td>{{ values|join:" · "|default:"—" }}</td><td>{{ proposed|default:"—" }}</td>
             <td class="{% if status == 'Different' %}text-warning-emphasis fw-bold{% elif status == 'Matches' %}text-success-emphasis{% else %}text-body-secondary{% endif %}">{{ status }}</td>
           </tr>
         {% endfor %}
         {% for label in candidate.extra_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">{% if label == 'Version descriptions' or label == 'Embedded version' %}See version evidence above{% elif candidate.identifier_rows and label in candidate.identifier_checks %}See identifier evidence above{% else %}Check the recorded evidence below{% endif %}</td><td class="text-warning-emphasis">Conflict</td></tr>{% endfor %}
         {% for label in candidate.missing_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">No comparable evidence</td><td>Missing evidence</td></tr>{% endfor %}
-        {% if not candidate.differences and not candidate.gaps %}
+        {% for label in candidate.unverified_checks %}<tr><th scope="row">{{ label }}</th><td colspan="2">The available evidence cannot confirm this field.</td><td>Unverified</td></tr>{% endfor %}
+        {% if not candidate.differences and not candidate.gaps and not candidate.unverified %}
           <tr hidden data-complete><td colspan="4">{% if candidate.other_conflicts %}These fields match for this suggestion. Check the warnings from other records above.{% else %}All compared fields match. Check the edition and identifiers separately.{% endif %}</td></tr>
         {% endif %}
       </tbody>
@@ -179,8 +186,8 @@
       {% if candidate.conflicts %}<p class="alert alert-warning">Check before approval · {{ candidate.conflicts|join:", " }}</p>{% endif %}
       {% if candidate.other_conflicts %}<p class="alert alert-warning">Check other evidence for this placement before approving · {{ candidate.other_conflicts|join:", " }}</p>{% endif %}
       {% if candidate.evidence.filename_conflicts %}<p>Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
-      <p>{{ candidate.gaps }} field{{ candidate.gaps|pluralize }} with missing evidence. Approval returns this job to processing.</p>
-      <form method="post" action="{{ decision_url }}?inbox={{ inbox|urlencode }}">{% csrf_token %}
+      <p>{{ candidate.gaps }} field{{ candidate.gaps|pluralize }} with missing evidence · {{ candidate.unverified }} unverified. Approval returns this job to processing.</p>
+      <form method="post" data-cf-final data-cf-status="{% url 'review' review.pk %}" action="{{ decision_url }}?inbox={{ inbox|urlencode }}">{% csrf_token %}
         <input type="hidden" name="candidate" value="{{ candidate.pk }}">
         <label class="d-block mb-2"><input type="checkbox" required name="confirmed" value="{{ candidate.pk }}"> I checked this edition and track position.</label>
         <div class="dashboard-actions flex-wrap">

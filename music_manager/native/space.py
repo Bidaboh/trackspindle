@@ -9,6 +9,8 @@ import math
 import shutil
 import tempfile
 from pathlib import Path
+from .worker_scaling import CAPACITY_WAITS, PROVIDER_WAITS, PROVIDER_IO
+from .worker_runtime import timing
 
 class InsufficientSpace(RuntimeError):
     pass
@@ -39,6 +41,8 @@ class ScratchLimitExceeded(InsufficientSpace):
 
 _context = threading.local()
 _activity = {}
+_current_attempt = {}
+_capacity_waits = 0
 _build_queue = deque()
 _builds = 0
 _limits = None
@@ -70,34 +74,53 @@ def configure(config):
 
 @contextmanager
 def worker(job):
-    _context.claim = (str(job.pk), job.attempts)
+    claim = (str(job.pk), job.attempts)
+    _context.claim = claim
+    with _lock:
+        _current_attempt[claim[0]] = claim[1]
     try:
         yield
     finally:
         with _lock:
-            _activity.pop(str(job.pk), None)
+            _activity.pop(claim, None)
+            if _current_attempt.get(claim[0]) == claim[1]:
+                del _current_attempt[claim[0]]
         del _context.claim
 
 
 @contextmanager
 def activity(label):
     """Only public labels and attempt numbers cross the process boundary."""
+    global _capacity_waits
     claim = getattr(_context, 'claim', None)
     if not claim:
         yield
         return
-    key, attempt = claim
     with _lock:
-        previous = _activity.get(key)
-        _activity[key] = {'attempt': attempt, 'label': label}
+        previous = _activity.get(claim)
+        _activity[claim] = {'attempt': claim[1], 'label': label}
+        if _current_attempt.get(claim[0]) == claim[1] and label.startswith(CAPACITY_WAITS):
+            _capacity_waits += 1
     try:
-        yield
+        if label.startswith('Waiting for identical'):
+            stage = 'Shared lookup wait'
+        elif label.startswith(PROVIDER_IO):
+            stage = 'Provider response'
+        elif label.startswith(PROVIDER_WAITS):
+            stage = 'Provider pacing'
+        elif label.startswith(('Waiting for another ', 'Waiting for a library lock',
+                               'Waiting for current audio screening', 'Waiting for a file destination')):
+            stage = 'Library lock wait'
+        else:
+            stage = None
+        with timing(stage):
+            yield
     finally:
         with _lock:
             if previous:
-                _activity[key] = previous
+                _activity[claim] = previous
             else:
-                _activity.pop(key, None)
+                _activity.pop(claim, None)
 
 
 def release_worker_connection():
@@ -142,9 +165,13 @@ def snapshot():
         _flush_release()
     with _lock:
         limit, scratch = _limits or (0, 0)
+        # Even if the newest attempt is idle, never resurrect a retiring
+        # attempt's nested wait when publishing per-job activity.
+        labels = {pk: item for (pk, attempt), item in _activity.items()
+                  if _current_attempt.get(pk) == attempt}
         return {**_reserved, 'builds': _builds, 'build_limit': limit,
                 'build_queue': len(_build_queue), 'scratch_limit': scratch,
-                'activity': dict(_activity), 'mirror_pending': _mirror_pending}
+                'activity': labels, 'capacity_waits': _capacity_waits, 'mirror_pending': _mirror_pending}
 
 
 def _wait_for_capacity(ticket, scratch):
@@ -289,8 +316,8 @@ def conversion(path, asset, config, artwork_bytes):
 
 def pool_status():
     """Process-local Psycopg counters. Never expose DSNs, SQL or connection objects."""
-    from django.db import connection
-    pool = getattr(connection, 'pool', None)
+    from .supervisor_db import process_pool
+    pool = process_pool()
     if pool is None or not hasattr(pool, 'get_stats'):
         return {}
     stats = pool.get_stats()

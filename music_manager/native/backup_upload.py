@@ -1,5 +1,4 @@
 """Authenticate and admit backup uploads before Django writes multipart files."""
-import tempfile
 from time import monotonic
 
 from django.contrib.auth.views import redirect_to_login
@@ -41,7 +40,7 @@ class BackupUpload(FileUploadHandler):
         self.size = content_length
         self.event.details={**self.event.details,'upload_body_bytes':content_length,
                             'upload_received_bytes':0}
-        folder = backups.root(self.config)
+        folder = backups.root(self.config, create=True)
         self.reservation = storage_budget.BrowserReservation(self.event.pk, folder, self.config, content_length)
         self.event.save(update_fields=['details','updated_at'])
         storage_budget.release_connection()
@@ -54,10 +53,8 @@ class BackupUpload(FileUploadHandler):
             raise ValueError('Choose exactly one archive and one signed manifest')
         self.fields.add(field_name)
         super().new_file(field_name,file_name,content_type,content_length,charset,content_type_extra)
-        # TemporaryFile uses an unnamed or immediately unlinked file on Linux.
-        # No client filename is used to construct a path, and a killed child
-        # cannot leave a named multipart spool for a later request to mistake.
-        self.file = tempfile.TemporaryFile(mode='w+b',dir=self.reservation.folder,buffering=0)
+        # Anonymous before the first write. Never use the client's filename.
+        self.file = archive_io.private_spool(self.reservation.folder)
         self.streams.append(self.file)
 
     def receive_data_chunk(self, raw_data, start):

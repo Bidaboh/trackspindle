@@ -5,7 +5,10 @@ TrackSpindle uses Semantic Versioning 2.0.0
 series 0.1.0 and first private candidate version 0.1.0-alpha.1. The root
 VERSION file is the authoritative product version for the committed source;
 it is copied into the application image and displayed in About. Source
-version assignment does not create a Git tag or published image. Alpha.1, alpha.2 and alpha.3 are published prereleases.
+version assignment does not create a Git tag or published image. The previous published prerelease was alpha.4. About matches the source
+version and exact recorded revision to a release. Development commits can
+still have the alpha.5 label. The applied schema is read separately from
+the database. Assign a fresh version before requesting another release.
 
 ## Numbering
 
@@ -26,9 +29,9 @@ version assignment does not create a Git tag or published image. Alpha.1, alpha.
 
 ## Git, GHCR and installation
 
-For a future authorized public release of version 0.1.0-alpha.4:
+The published 0.1.0-alpha.4 release uses these identifiers.
 
-| Artifact | Example (not an existing release) |
+| Artifact | Published release |
 | --- | --- |
 | Git tag and GitHub release | 0.1.0-alpha.4, marked pre-release |
 | GHCR exact image version | ghcr.io/bidaboh/trackspindle:0.1.0-alpha.4 |

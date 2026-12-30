@@ -60,6 +60,12 @@ def validate(value):
 def policy(config,role):
     return config[KEYS[role]]
 
+def require_discoverable(relative,config):
+    """Check the complete role-relative audio path, including profile and extension."""
+    from .discovery import excluded_path, exclusion_patterns
+    if excluded_path(relative,exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])):
+        raise ValueError('Discovery would skip this audio path. Check the layout, extension and discovery exclusions.')
+
 def folder_year(edition):
     """Only a folder label. Never store this fallback in the catalog or tags."""
     if not edition.date:
@@ -68,27 +74,39 @@ def folder_year(edition):
         raise ValueError('Invalid release year')
     return edition.date[:4]
 
-def edition_values(edition):
-    if not edition.album_artist_credit.strip():raise ValueError('Album artist is missing')
-    if not edition.title.strip():raise ValueError('Album title is missing')
-    return {'album_artist':token_value(edition.album_artist_credit),'album':token_value(edition.title),
-            'year':edition.date[:4] if re.match(r'^\d{4}(?:-|$)',edition.date or '') else 'Unknown year',
-            'edition_id':str(edition.pk)}
+def edition_values(edition,used):
+    values={}
+    if 'album_artist' in used:
+        if not edition.album_artist_credit.strip():raise ValueError('Album artist is missing')
+        values['album_artist']=token_value(edition.album_artist_credit)
+    if 'album' in used:
+        if not edition.title.strip():raise ValueError('Album title is missing')
+        values['album']=token_value(edition.title)
+    if 'year' in used:
+        values['year']=edition.date[:4] if re.match(r'^\d{4}(?:-|$)',edition.date or '') else 'Unknown year'
+    if 'edition_id' in used:values['edition_id']=str(edition.pk)
+    return values
 
 def folder(edition, rule):
-    values=edition_values(edition)
-    parts=[piece.format_map(values) for piece in rule['folder'].split('/')]
+    pieces=rule['folder'].split('/')
+    used=set().union(*(fields(piece,EDITION_TOKENS) for piece in pieces))
+    values=edition_values(edition,used)
+    parts=[piece.format_map(values) for piece in pieces]
     if edition.local_state:
         # Never remove the stable edition separation even when custom tokens omit UUID.
         parts[-1]+=' [Local '+str(edition.pk)+']'
     return Path(*(part(piece) for piece in parts))
 
 def filename(track,ext,rule):
-    from .local_identity import track_artist
     if not re.fullmatch(r'\.[a-zA-Z0-9]{1,8}',ext):
         raise ValueError('Unsupported output extension')
-    values={**edition_values(track.edition),'disc':str(track.disc),'track':f'{track.position:02d}',
-            'title':token_value(track.title,'Unknown title'),'track_artist':token_value(track_artist(track),'Unknown artist')}
+    used=fields(rule['filename'],TRACK_TOKENS)
+    values={'disc':str(track.disc),'track':f'{track.position:02d}'}
+    if used & EDITION_TOKENS:values.update(edition_values(track.edition,used))
+    if 'title' in used:values['title']=token_value(track.title,'Unknown title')
+    if 'track_artist' in used:
+        from .local_identity import track_artist
+        values['track_artist']=token_value(track_artist(track),'Unknown artist')
     return part(rule['filename'].format_map(values)+ext.lower())
 
 def relative(track,ext,rule):

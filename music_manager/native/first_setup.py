@@ -46,6 +46,9 @@ def ticket_matches(token, state):
 
 
 def screen(request, step, **context):
+    if step in ('review', 'start'):
+        from .processing_display import job_policy
+        context['job_policy'] = job_policy(context['config'])
     return render(request, 'registration/setup.html', {'step': step, **context})
 
 
@@ -130,6 +133,8 @@ def basics(request, row):
                     changes = {key: value for key, value in values.items() if value != fresh[key]}
                     for key, value in changes.items():
                         Setting.objects.update_or_create(name=key, defaults={'value': value})
+                    from .statistics import record_root_change
+                    record_root_change(changes)
                     locked.setup_phase = 'hold'
                     locked.paused = True
                     locked.save(update_fields=['setup_phase','paused','updated_at'])

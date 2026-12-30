@@ -1,15 +1,51 @@
 """Bounded local Chromaprint comparisons. No provider payload or placement authority."""
-import array
 import json
 import struct
 import subprocess
-import sys
-from django.db.models import Count, Q
-from .acoustic import LOCAL_INPUT
+import numpy as np
+from django.db.models import Q
+from .acoustic import LOCAL_INPUT, shortlist
 from .models import Fingerprint, FingerprintBand
 
 ALGORITHM = 'chromaprint-sections-v1'
 PCM = ['-ar','11025','-ac','1','-f','s16le']
+LIMITED = ('Too short for section matching','Silent section','Insufficient distinct audio')
+
+
+def measurements(data,duration):
+    """Return a clean measurement or a deterministic limitation, never old comparisons."""
+    if (not isinstance(data,dict) or type(duration) is not int or duration<=0
+            or type(data.get('duration_ms')) is not int or data['duration_ms']!=duration
+            or data.get('algorithm',ALGORITHM)!=ALGORITHM):
+        return None
+    status=data.get('status')
+    clean=dict(status=status,duration_ms=duration,algorithm=ALGORITHM)
+    if status in LIMITED:
+        if (duration<6000)==(status=='Too short for section matching'):
+            return clean
+        return None
+    parts=data.get('parts')
+    active,padding=data.get('active_ms'),data.get('padding_ms')
+    adaptive=status=='Alternate interior windows'
+    expected=({'early','center','late'} if adaptive else
+              {'short'} if duration<30000 else {'start','middle','end'})
+    if (status not in ('Compared locally','Alternate interior windows') or duration<6000
+            or adaptive and duration<72000 or type(active) is not int or type(padding) is not int
+            or active<=0 or padding<0 or active+padding!=duration
+            or not isinstance(parts,dict) or set(parts)!=expected):
+        return None
+    for values in parts.values():
+        if (not isinstance(values,list) or not 24<=len(values)<=256
+                or any(type(word) is not int or not 0<=word<2**32 for word in values)
+                or len(set(values))<16):
+            return None
+    if adaptive:
+        clean['adaptive']=True
+    return dict(clean,parts=parts,active_ms=active,padding_ms=padding)
+
+
+def retryable(data,duration):
+    return measurements(data,duration) is None
 
 
 def run(args, payload=None):
@@ -18,15 +54,38 @@ def run(args, payload=None):
 
 
 def analyze(path,duration):
+    if type(duration) is not int or duration<=0:
+        return {'status':'Section duration unavailable','transient':True}
     first=sample(path,duration)
+    first.update(duration_ms=duration,algorithm=ALGORITHM)
     if duration<72000 or first['status'] not in ('Silent section','Insufficient distinct audio'):
         return first
     alternate=sample(path,duration,True)
+    alternate.update(duration_ms=duration,algorithm=ALGORITHM)
+    if alternate.get('transient'):
+        return alternate
     if alternate.get('parts'):
         alternate['adaptive']=True
         alternate['status']='Alternate interior windows'
         return alternate
     return first
+
+
+def activity_bounds(samples):
+    """Find the first and last active 220-sample windows, including a short tail."""
+    first = last = None
+    chunk_size = 220 * 128
+    for start in range(0, len(samples), chunk_size):
+        # Widen before abs so -32768 remains a full-scale peak.
+        chunk = samples[start:start+chunk_size].astype(np.int32)
+        np.abs(chunk, out=chunk)
+        peaks = np.maximum.reduceat(chunk, np.arange(0, len(chunk), 220))
+        active = np.flatnonzero(peaks > 100)
+        if active.size:
+            if first is None:
+                first = start + int(active[0]) * 220
+            last = start + int(active[-1]) * 220
+    return first, last
 
 
 def sample(path, duration, alternate=False):
@@ -44,17 +103,14 @@ def sample(path, duration, alternate=False):
         for name, start in windows:
             raw = run([*LOCAL_INPUT,'-ss',str(start/1000),'-i',str(path),'-map','0:a:0',
                        '-t',str(width/1000),*PCM,'pipe:1'])
-            samples = array.array('h',raw)
-            if sys.byteorder != 'little':
-                samples.byteswap()
+            samples = np.frombuffer(raw, dtype='<i2')
             if abs(len(samples)/11.025-width)>500:
-                return {'status':'Incomplete section'}
-            active = [i for i in range(0,len(samples),220)
-                      if max(map(abs,samples[i:i+220])) > 100]
-            if not active:
+                return {'status':'Incomplete section','transient':True}
+            first, last = activity_bounds(samples)
+            if first is None:
                 return {'status':'Silent section'}
-            left = active[0] if name in ('start','short') else 0
-            right = min(len(samples),active[-1]+220) if name in ('end','short') else len(samples)
+            left = first if name in ('start','short') else 0
+            right = min(len(samples),last+220) if name in ('end','short') else len(samples)
             padding += round((left+len(samples)-right)/11.025)
             fp = run([*PCM,'-i','pipe:0','-f','chromaprint','-algorithm','1',
                       '-fp_format','raw','pipe:1'],raw[left*2:right*2])
@@ -63,18 +119,20 @@ def sample(path, duration, alternate=False):
                 return {'status':'Insufficient distinct audio'}
             parts[name] = words
     except (OSError,subprocess.SubprocessError,ValueError,struct.error):
-        return {'status':'Section analysis unavailable'}
+        return {'status':'Section analysis unavailable','transient':True}
     return dict(status='Compared locally', parts=parts, duration_ms=duration,
                 active_ms=duration-padding, padding_ms=padding)
 
 
-def bands(data):
+def bands(data, *, probe=False):
     for name, words in data['parts'].items():
         band = 10 + ('short','start','middle','end','early','center','late').index(name)
-        yield band, {format(word & 0xfffff,'05x') for word in words[::3]}
+        # Query all three offsets within the validated 256-word ceiling.
+        yield band, {format(word & 0xfffff,'05x') for word in words[::1 if probe else 3]}
 
 
 def store(asset, data):
+    data=measurements(data,data.get('duration_ms')) if isinstance(data,dict) else None
     if not data or not data.get('parts'):
         return
     row, created = Fingerprint.objects.get_or_create(asset=asset,algorithm=ALGORITHM,
@@ -96,30 +154,35 @@ def similarity(a,b):
     return best
 
 
-def combine(data, asset_id, prefix):
+def combine(data, asset_id, prefix, *, audit=None):
     if not data or not data.get('parts'):
         return prefix
     query = Q()
-    for i,values in bands(data):
+    for i,values in bands(data,probe=True):
         query |= Q(band=i,value__in=values)
     duration = data['active_ms']
     short = 'short' in data['parts']
     tolerance = 500 if short else 3000
     search_margin=tolerance if short else 15000
-    ids = (FingerprintBand.objects.filter(query,fingerprint__algorithm=ALGORITHM,
+    qs = (FingerprintBand.objects.filter(query,fingerprint__algorithm=ALGORITHM,
         fingerprint__duration_ms__range=(duration-search_margin,duration+search_margin))
-        .exclude(fingerprint__asset_id=asset_id).values('fingerprint_id')
-        .annotate(hits=Count('pk')).filter(hits__gte=2).order_by('-hits','fingerprint_id')
-        .values_list('fingerprint_id',flat=True)[:48])
+        .exclude(fingerprint__asset_id=asset_id))
+    ids=shortlist(qs,2,48,audit,'sections')
     matches = {hit['asset_id']:hit for hit in prefix}
     # Always inspect compatible section records for prefix hits, even
     # where their bucket votes did not reach the independent shortlist.
     for hit in matches.values():
         hit.update(prefix_similarity=hit['similarity'],agreement='Prefix only')
-    rows=Fingerprint.objects.filter(Q(pk__in=list(ids)) | Q(asset_id__in=list(matches)),algorithm=ALGORITHM)
+    rows=Fingerprint.objects.filter(Q(pk__in=ids) | Q(asset_id__in=list(matches)),algorithm=ALGORITHM)
     data['partial']=[]
     for row in rows:
-        other = json.loads(row.raw)
+        try:
+            other = json.loads(row.raw)
+        except (ValueError,RecursionError):
+            continue
+        other=measurements(other,other.get('duration_ms')) if isinstance(other,dict) else None
+        if not other or not other.get('parts') or other['active_ms']!=row.duration_ms:
+            continue
         scores = {k:similarity(v,other['parts'].get(k,[])) for k,v in data['parts'].items()}
         score = min(scores.values())
         key = str(row.asset_id)

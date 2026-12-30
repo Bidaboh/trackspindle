@@ -55,8 +55,8 @@
   </details>
   <details><summary>Quality and fingerprint evidence</summary>
     <p>{{ analysis.quality.status|default:"Status unavailable" }} · {{ analysis.quality.quality.label|default:"Unclassified" }}</p>
-    {% include 'native/flaccheck_evidence.html' with analysis=review.job.result.analysis only %}
-<p>Exact lossless PCM fingerprint {% if review.job.result.analysis.canonical_pcm %}recorded{% else %}unavailable{% endif %} · Acoustic fingerprint {% if review.job.result.analysis.fingerprint %}recorded{% else %}unavailable{% endif %}</p>{% if pcm_reason %}<p>Exact lossless PCM matching: {{ pcm_reason }}</p>{% endif %}
+    {% include 'native/flaccheck_evidence.html' with analysis=analysis only %}
+<p>Exact lossless PCM fingerprint {% if analysis.canonical_pcm %}recorded{% else %}unavailable{% endif %} · Acoustic fingerprint {% if analysis.fingerprint %}recorded{% else %}unavailable{% endif %}</p>{% if pcm_reason %}<p>Exact lossless PCM matching: {{ pcm_reason }}</p>{% endif %}
 {% if local %}<details><summary>Local matches and filename hints</summary><dl class="row">
 {% for label,value in local.items %}<dt class="col-sm-4">{{ label }}</dt><dd class="col-sm-8 text-break">{{ value }}</dd>{% endfor %}
 </dl></details>{% endif %}

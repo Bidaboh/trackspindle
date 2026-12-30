@@ -30,7 +30,7 @@ def fallback(role):
 
 def snapshot(role):
     config = configuration.effective()
-    keys = [*naming.KEYS.values(), *(configuration.ROLES[r] for r in LABELS)]
+    keys = [*naming.KEYS.values(), *(configuration.ROLES[r] for r in LABELS), 'DISCOVERY_EXCLUDE_GLOBS']
     records = Setting.objects.in_bulk(keys)
 
     def effective(key):
@@ -50,8 +50,9 @@ def snapshot(role):
         if name == role:
             active = card
             stamp = record.updated_at.isoformat() if record else None
-    revision = hashlib.sha256(json.dumps([active, stamp], sort_keys=True).encode()).hexdigest()
-    return active, revision, cards, config['MEDIA_WRITE_ENABLED']
+    config['DISCOVERY_EXCLUDE_GLOBS'] = effective('DISCOVERY_EXCLUDE_GLOBS')
+    revision = hashlib.sha256(json.dumps([active, stamp, config['DISCOVERY_EXCLUDE_GLOBS']], sort_keys=True).encode()).hexdigest()
+    return active, revision, cards, config
 
 
 def blockers():
@@ -71,12 +72,12 @@ def proposal(role, active, draft, clear):
 
 
 def commit(request, role, revision, draft, profile, salt):
-    reviewed = signing.loads(request.POST.get('ticket', ''), salt=salt, max_age=900)
     clear = request.POST.get('clear') == '1'
-    with maintenance():
+    with maintenance(request.user.pk):
         active, now, _, _ = snapshot(role)
+        reviewed = signing.loads(request.POST.get('ticket', ''), salt=salt, max_age=900)
         if now != revision:
-            raise ValueError('The naming policy or destination root changed. Review the current policy again.')
+            raise ValueError('The naming policy, destination root or discovery exclusions changed. Review the current policy again.')
         rule, origin = proposal(role, active, draft, clear)
         if reviewed != [role, now, draft, profile, clear, rule, origin]:
             raise ValueError('The draft, profile or fallback changed. Review again before saving.')
@@ -99,7 +100,7 @@ def settings(request, role):
     post = request.method == 'POST'
     if post and not request.user.is_staff:
         return HttpResponseForbidden()
-    active, revision, cards, writes = snapshot(role)
+    active, revision, cards, config = snapshot(role)
     current = active['rule']
     action = request.POST.get('action', '') if post else ''
     profile = (request.POST if post else request.GET).get('profile', DEFAULT_PROFILE)
@@ -112,7 +113,7 @@ def settings(request, role):
         draft = {key: request.POST.get(key, '') for key in draft}
     context = {'section': 'settings', 'active': active, 'role': role, 'label': LABELS[role],
                'current': current, 'cards': cards, 'expected': revision, 'draft': draft,
-               'profile': profile, 'profiles': PROFILES, 'writes': writes,
+               'profile': profile, 'profiles': PROFILES, 'writes': config['MEDIA_WRITE_ENABLED'],
                'samples': [row[0] for row in SAMPLES], 'folder_tokens': FOLDERS,
                'filename_tokens': FILENAMES, 'starters': STARTERS}
     salt = f'native.naming.workspace.v1.{request.user.pk}.{request.session.session_key}'
@@ -123,7 +124,7 @@ def settings(request, role):
             if invalid_profile:
                 raise ValueError('Choose a supported Share example profile.')
             if request.POST.get('expected') != revision:
-                raise ValueError('The policy or root changed. Reload and compare the current settings again.')
+                raise ValueError('The policy, root or discovery exclusions changed. Reload and compare the current settings again.')
             if action == 'save':
                 commit(request, role, revision, draft, profile, salt)
                 request.session['naming_saved'] = role
@@ -137,7 +138,7 @@ def settings(request, role):
                                       salt=salt, compress=True)
                 context.update(ticket=token, clearing=clear, proposed=proposed,
                                proposed_origin=origin, blockers=blockers(),
-                               rows=comparison(role, current, proposed, profile))
+                               rows=comparison(role, current, proposed, profile, config))
                 return render(request, 'native/naming_review.html', context)
         except signing.BadSignature:
             error = 'The confirmation expired or was invalid. Review again before saving.'
@@ -146,9 +147,9 @@ def settings(request, role):
     elif request.user.is_staff:
         proposed = current
 
-    context.update(error=error, rows=comparison(role, current, proposed, profile))
+    context.update(error=error, rows=comparison(role, current, proposed, profile, config))
     for card in cards:
-        card['examples'] = [example(card['role'], card['rule'], profile, sample) for sample in SAMPLES]
+        card['examples'] = [example(card['role'], card['rule'], profile, sample, config) for sample in SAMPLES]
     if action == 'illustrate':
         return render(request, 'native/naming_paths.html', context)
     if request.user.is_staff:

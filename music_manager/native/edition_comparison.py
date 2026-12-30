@@ -1,6 +1,7 @@
 """Compact full-manifest observations, not an alternative edition acceptance rule."""
 from .identification_evidence import digest
 from .edition_evidence import compatible_dates, unordered
+from .edition_date import valid_territory
 
 AXES=('release_group','edition_title','edition_credit','country','date','barcode','label',
       'packaging','release_status','medium_format','disc_identity','layout','recording_sequence',
@@ -30,7 +31,8 @@ def profile(release):
         track_duration=[t.get('length') or None for t in tracks],recording_duration=[r.get('length') or None for r in records])
     axes={k:field(data[k]) for k in AXES}
     axes['date']['known']=compatible_dates([release.get('date')])
-    return dict(axes=axes,date=release.get('date'),tracks=len(tracks))
+    axes['country']['known']=valid_territory(release.get('country'))
+    return dict(axes=axes,date=release.get('date') if axes['date']['known'] else '',tracks=len(tracks))
 
 
 def compare(left,right):

@@ -8,7 +8,7 @@
     <div><a href="{% url 'statistics' %}?tab=identification">← Identification statistics</a>
       <h1 class="page-heading mt-2">Identification diagnostics</h1></div>
     <a href="{% url 'identification-simulation' %}?preset=recommended" class="dashboard-button">Check all pending incoming reviews</a>
-    <a href="{% url 'identification-simulation' %}{% querystring page=None size=None cause=None %}" class="dashboard-button">Simulate decisions</a>
+    <a href="{% url 'identification-simulation' %}{% if applied %}?source={{ applied.source|urlencode }}&amp;start={{ applied.start|urlencode }}&amp;end={{ applied.end|urlencode }}&amp;engine={{ applied.engine|urlencode }}&amp;profile={{ applied.profile|urlencode }}{% endif %}" class="dashboard-button">Simulate decisions</a>
     <a href="#export" class="dashboard-button">Export diagnostics</a>
   </div>
   <p class="detail-help">Live database totals for this installation. Each source location and generation counts once per job type. A retry on the same job keeps its first decision.</p>
@@ -18,7 +18,7 @@
       {% for field in form %}<div class="col-12 col-sm-6 col-lg"><label class="w-100" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{{ field.errors }}</div>{% endfor %}
       <div class="col-auto"><button class="btn btn-primary btn-sm">Apply filters</button> <a href="{% url 'identification-diagnostics' %}">Reset</a></div>
     </div>
-    <p class="detail-help mb-0 mt-2">Dates use job creation time. Engine and profile apply to each recorded decision or review separately. Unknown versions drop out when you select an engine.</p>
+    <p class="detail-help mb-0 mt-2">Dates use job creation time{% if zone %} in {{ zone }}{% endif %}. Engine and profile apply to each recorded decision or review separately. Unknown versions drop out when you select an engine.</p>
   </form>
   {% if not form.errors %}
   <section class="detail-panel">
@@ -29,24 +29,24 @@
       <div class="col-6 col-lg-3"><strong class="fs-4 d-block text-warning-emphasis">{{ review_rate }}</strong>{{ total.held }} required review</div>
       <div class="col-6 col-lg-3"><strong class="fs-4 d-block">{{ pending }}</strong>Pending identity reviews</div>
     </div>
-    <p class="detail-help mt-2">Only tracked decisions enter the percentages. Current pending counts include older reviews. Quality reviews are separate · {{ quality }} pending.</p>
+    <p class="detail-help mt-2">Only tracked decisions enter the percentages. Other pending reviews include {{ purposes.quality }} for quality, {{ purposes.adopt }} for library adoption and {{ purposes.unknown }} with unknown purpose.</p>
     {% if coverage %}<p>Source jobs · {{ coverage.n }} total · {{ coverage.unknown }} without a tracked decision · {{ coverage.unfinished }} queued or running · {{ coverage.failed }} failed</p>
     <p class="detail-help">Job states can overlap with tracked decisions, including failures after identification.</p>{% endif %}
     <p>Automatic without an album second pass · {{ first_pass }} &nbsp; All eight source fields present · {{ total.complete }} &nbsp; AcoustID incomplete or disabled · {{ total.no_acoustic }} &nbsp; Provider issues · {{ total.provider }}</p>
     <p>Exact audio routes · {{ total.duplicates }} &nbsp; Second pass · {{ total.repeated }} &nbsp; Later track corrections · {{ total.revised }} &nbsp; Unknown engine · {{ total.old }}</p>
     <h3 class="h6">Latest status of those jobs</h3>
-    <div class="d-flex flex-wrap gap-3">{% for item in outcomes %}<span>{{ item.identityprogress__outcome|default:"Untracked" }} · {{ item.n }}</span>{% empty %}No tracked decisions for these filters.{% endfor %}</div>
-    <p class="detail-help mb-0">Recovered means an automatic placement after a review. Manual placements count separately.</p>
+    <div class="d-flex flex-wrap gap-3">{% for item in outcomes %}<span>{{ item.latest }} · {{ item.n }}</span>{% empty %}No tracked decisions for these filters.{% endfor %}</div>
+    <p class="detail-help mb-0">Recovered means an automatic placement after a review. Manual placements count separately. Untracked means the first decision has no recorded lifecycle outcome. Unknown includes historical retries without a current linked attempt.</p>
   </section>
   <div class="row g-2">
     <div class="col-lg-7">
       <section class="detail-panel">
         <h2>Why reviews are pending</h2>
-        <p class="detail-help">Select a reason to see the matching reviews. Each review has one primary reason. Older reviews use their original wording when a structured reason is unavailable.</p>
+        <p class="detail-help">Select a purpose and reason to see the matching reviews. Percentages cover raw identification only. Older wording can suggest a reason when the purpose is known. Other includes unavailable reasons.</p>
         {% for row in groups %}
           <div class="mb-2">
-            <div class="d-flex justify-content-between gap-2"><a href="{% querystring cause=row.cause page=None %}#cases">{{ row.label }}</a><strong>{{ row.n }} · {{ row.share }}</strong></div>
-            {% if pending and row.cause != 'QUALITY_REVIEW' %}<progress class="w-100" value="{{ row.n }}" max="{{ pending }}" aria-label="{{ row.label }}">{{ row.share }}</progress>{% endif %}
+            <div class="d-flex justify-content-between gap-2"><a href="{% querystring cause=row.cause purpose=row.purpose page=None cursor=None %}#cases">{{ row.purpose_label }} · {{ row.label }}</a><strong>{{ row.n }} · {{ row.share }}</strong></div>
+            {% if pending and row.purpose == 'identity' %}<progress class="w-100" value="{{ row.n }}" max="{{ pending }}" aria-label="{{ row.label }}">{{ row.share }}</progress>{% endif %}
           </div>
         {% empty %}<p>No pending reviews in this selection.</p>{% endfor %}
       </section>
@@ -55,8 +55,8 @@
       <section class="detail-panel"><h2>Manual placement agreement</h2>
         <strong class="fs-4">{{ agreement }}</strong> top choice · {{ comparable }} ranked approvals
         <p>First · {{ ranks.top|default:0 }} &nbsp; Second · {{ ranks.second|default:0 }} &nbsp; Lower · {{ ranks.lower|default:0 }}</p>
-        <p>Manual search · {{ ranks.manual_search|default:0 }} &nbsp; Unknown rank · {{ unknown }}</p>
-        <p class="detail-help">Only recorded staff approvals with comparable ranks enter this percentage. It measures agreement with suggestions. It cannot establish the accuracy of automatic placements. Exports can estimate older ranks from saved candidates.</p>
+        <p>Manual search · {{ ranks.manual_search|default:0 }} &nbsp; Created manually · {{ ranks.manual_unranked|default:0 }} &nbsp; Unknown rank · {{ unknown }}</p>
+        <p class="detail-help">Only recorded staff approvals with comparable ranks enter this percentage. It measures agreement with original suggestions. Manually created tracks are unranked. Exports label estimates from retained candidates separately and exclude them from recorded agreement.</p>
       </section>
       <section class="detail-panel"><h2>Engine and profile</h2>
         <div class="table-responsive"><table class="table table-sm"><thead><tr><th>Engine</th><th>Profile</th><th>Decisions</th><th>Review rate</th></tr></thead>
@@ -74,53 +74,58 @@
     </div>
   </details>
   <section id="cases" class="detail-panel">
-    <div class="section-head flex-wrap"><h2>Pending reviews · {{ page.paginator.count }}</h2>
-      {% if cause %}<a href="{% querystring cause=None page=None %}#cases">Show all reasons</a>{% endif %}
-      <span>Rows per page · <a href="{% querystring size=25 page=None %}#cases">25</a> · <a href="{% querystring size=50 page=None %}#cases">50</a> · <a href="{% querystring size=100 page=None %}#cases">100</a></span>
+    <div class="section-head flex-wrap"><h2>Pending reviews · {{ matching }}</h2>
+      {% if cause or purpose %}<a href="{% querystring cause=None purpose=None page=None cursor=None %}#cases">Show all reasons</a>{% endif %}
+      <span>Rows per page · <a href="{% querystring size=25 page=None cursor=None %}#cases">25</a> · <a href="{% querystring size=50 page=None cursor=None %}#cases">50</a> · <a href="{% querystring size=100 page=None cursor=None %}#cases">100</a></span>
     </div>
     {% if page.object_list %}
-      <p class="detail-help">Of {{ opportunities.saved }} matching identity reviews with new snapshots, {{ opportunities.ids }} have three matching IDs, {{ opportunities.exact }} have exact ISRC sets, {{ opportunities.shared }} have shared acoustic evidence, {{ opportunities.waiting }} await acoustic resolution and {{ opportunities.additional }} have additional issues. Counts overlap. These are leads for investigation.</p>
+      {% if not purpose or purpose == 'identity' %}<p class="detail-help">Of {{ opportunities.saved }} matching identity reviews with new snapshots, {{ opportunities.ids }} have three matching IDs, {{ opportunities.exact }} have exact ISRC sets, {{ opportunities.shared }} have shared acoustic evidence, {{ opportunities.waiting }} await acoustic resolution and {{ opportunities.additional }} have additional issues. Counts overlap. These are leads for investigation.</p>{% endif %}
+      <p class="detail-help">Both redacted downloads include candidate, album and decision details. Selections apply to this page only. If a selected review or its suggestions change, reload and select again. Exporting all matches uses live data.</p>
       <form method="post" action="{% url 'identification-export' %}">{% csrf_token %}
-        {% for field in form %}{{ field.as_hidden }}{% endfor %}
+        {% for name,value in applied.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+        <input type="hidden" name="timezone" value="{{ zone }}"><input type="hidden" name="kind" value="{{ purpose|default:'both' }}">
+        <input type="hidden" name="detail" value="1"><input type="hidden" name="albums" value="1"><input type="hidden" name="history" value="1">
         <input type="hidden" name="cause" value="{{ cause }}">
-        <button class="dashboard-button dashboard-button-small" name="scope" value="filtered">Export all {{ page.paginator.count }} matching reviews (redacted)</button>
+        <button class="dashboard-button dashboard-button-small" name="scope" value="filtered">Export all {{ matching }} matching reviews (redacted)</button>
       </form>
       <form id="diagnostic-selection" method="post" data-limit="{{ size }}" action="{% url 'identification-export' %}">{% csrf_token %}
         <input type="hidden" name="scope" value="selected">
+        {% for name,value in applied.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+        <input type="hidden" name="timezone" value="{{ zone }}"><input type="hidden" name="kind" value="{{ purpose|default:'both' }}">
+        <input type="hidden" name="detail" value="1"><input type="hidden" name="albums" value="1"><input type="hidden" name="history" value="1">
+        <input type="hidden" name="cause" value="{{ cause }}"><input type="hidden" name="size" value="{{ size }}">
+        <input type="hidden" name="diagnostic_selection" value="{{ selection }}">
         <span data-count aria-live="polite"></span>
-        <div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th><label hidden data-master><input class="form-check-input" type="checkbox"> Page</label></th><th>Review</th><th>Engine</th><th>Recorded reason</th></tr></thead>
+        <div class="table-responsive"><table class="table table-sm align-middle"><thead><tr><th><label hidden data-master><input class="form-check-input" type="checkbox"> Page</label></th><th>Review</th><th>Engine</th><th>Purpose</th><th>Recorded reason</th></tr></thead>
           <tbody>{% for case in page %}<tr>
             <td><input class="form-check-input" type="checkbox" name="review" value="{{ case.pk }}" aria-label="Select review {{ case.pk }}"></td>
             <td><a href="{% url 'review' case.pk %}">{{ case.created_at|date:"SHORT_DATETIME_FORMAT" }} · {{ case.pk|stringformat:"s"|slice:":8" }}</a></td>
-            <td>{{ case.diagnostic_engine|default:"Unknown" }}</td><td class="text-break">{{ case.reason|truncatechars:180 }}</td>
+            <td>{{ case.diagnostic_engine|default:"Unknown" }}</td><td>{{ case.purpose_label }}</td><td class="text-break">{{ case.reason|truncatechars:180 }}</td>
           </tr>{% endfor %}</tbody>
         </table></div>
         <div data-actions><button class="dashboard-button dashboard-button-small">Export selected diagnostics (redacted)</button>
         <button hidden type="button" class="dashboard-button dashboard-button-small" data-clear>Clear selection</button></div>
       </form>
       <nav class="d-flex gap-3 flex-wrap mt-2" aria-label="Pending reviews">
-        {% if page.has_previous %}<a class="text-nowrap" href="{% querystring page=page.previous_page_number %}#cases">Previous Page</a>{% endif %}
-        <form method="get">{% for field in form %}{{ field.as_hidden }}{% endfor %}
-          <input type="hidden" name="cause" value="{{ cause }}"><input type="hidden" name="size" value="{{ size }}">
-          <label>Page <input type="number" name="page" min="1" max="{{ page.paginator.num_pages }}" value="{{ page.number }}"> of {{ page.paginator.num_pages }}</label>
-          <button class="dashboard-button dashboard-button-small">Go</button>
-        </form>
-        {% if page.has_next %}<a class="text-nowrap" href="{% querystring page=page.next_page_number %}#cases">Next Page</a>{% endif %}
+        {% if page.previous_url %}<a href="{{ page.first_url }}#cases">First Page</a><a class="text-nowrap" href="{{ page.previous_url }}#cases">Previous Page</a>{% endif %}
+        <span>Page {{ page.number }} · {{ page|length }} shown</span>
+        {% if page.next_url %}<a class="text-nowrap" href="{{ page.next_url }}#cases">Next Page</a>{% endif %}
       </nav>
-    {% else %}<p>No matching reviews.</p>{% endif %}
+    {% else %}<p>No matching reviews on this page. {% if page.number > 1 %}<a href="{{ page.first_url }}#cases">Return to the first page</a>{% endif %}</p>{% endif %}
   </section>
   <section class="detail-panel" id="export">
     <h2>Export identification diagnostics</h2>
-    <p>Downloads a ZIP of saved evidence. No provider requests, decisions, retries or media reads. The applied source, date, engine and profile filters carry over. The reason drill-down above applies only to the list.</p>
+    <p>The ZIP reads saved evidence in batches. Live records can change during export. No provider requests, decisions, retries or media reads. The applied source, date, engine and profile filters carry over. The reason and purpose links above narrow only the list and its two redacted downloads.</p>
     <form method="post" action="{% url 'identification-export' %}">{% csrf_token %}
-      {% for field in form %}{{ field.as_hidden }}{% endfor %}
+      {% for name,value in applied.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+      <input type="hidden" name="timezone" value="{{ zone }}">
       <div class="row g-2">
         <label class="col-md-6">Population<select class="form-select" name="scope">
           <option value="pending">Pending reviews</option><option value="history">Review history including pending</option>
           <option value="all">All tracked first outcomes and review history</option><option value="successful">Automatic first placements only</option>
         </select></label>
         <label class="col-md-6">Review events<select class="form-select" name="kind">
-          <option value="identity">Identification</option><option value="quality">Quality</option><option value="both">Both types</option>
+          <option value="identity">Raw identification</option><option value="quality">Quality</option><option value="adopt">Library adoption</option><option value="unknown">Unknown purpose</option><option value="both">All purposes</option>
         </select></label>
       </div>
       <div class="d-flex flex-wrap gap-3 my-3">
@@ -129,6 +134,7 @@
         <label><input type="checkbox" name="history" checked> Decision history</label>
         <label><input type="checkbox" name="success" checked> Include successful jobs in all outcomes</label>
       </div>
+      <p class="detail-help">The summary always includes diagnostic counts, checks and anonymous references, including the first placement when known. Candidate details add leads, selections, candidate links, identifiers and recordings. Decision history adds recorded comparisons, separate estimates and retry outcomes. Historical placement routes require both options. Album assignments are separate. Music metadata adds source fields and labels in enabled sections.</p>
       <label><input type="checkbox" name="metadata"> Include filtered music titles, credits, dates, ISRCs and public MusicBrainz IDs</label>
       <p class="detail-help">Redacted by default. Each archive uses new anonymous references. Even redacted exports describe your collection. Inspect detailed metadata before sharing. Large exports use temporary disk space while preparing the download.</p>
       <button class="btn btn-primary btn-sm">Download diagnostics ZIP</button>

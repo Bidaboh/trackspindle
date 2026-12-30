@@ -4,7 +4,7 @@ from .album_memberships import complete as memberships
 
 
 def leads(config,title,album,artist,albumartist,artist_ids,budget,summary):
-    from .identity import valid_external_id
+    from .identity import valid_external_id, search_recordings
     from .edition_evidence import split_type
     metrics=summary.setdefault('sparse_discovery',dict(queries=0,recordings=0,releases=0,
                                                        capped=0,unexamined=0))
@@ -27,9 +27,7 @@ def leads(config,title,album,artist,albumartist,artist_ids,budget,summary):
         query=' AND '.join(k+':'+(v if k=='arid' else matching.lucene_quote(v)) for k,v in fields)
         metrics['queries']+=1
         try:
-            results=release_pages.complete(lambda offset,limit:providers.get(config,resource,
-                {'query':query,'limit':limit,'offset':offset}),item_key='recordings',count_key='count',
-                offset_key='offset',allow_missing_offset=True,page_budget=budget,max_results=200)
+            results=search_recordings(config,query,budget,summary,max_results=200,advisory=True)
         except (release_pages.DiscoveryError,providers.InvalidResponse):
             metrics['capped']+=1
             continue
@@ -53,7 +51,7 @@ def leads(config,title,album,artist,albumartist,artist_ids,budget,summary):
     results=set()
     for recording in sorted(found)[:8]:
         try:
-            rows=memberships(config,recording,summary,budget)
+            rows=memberships(config,recording,summary,budget,advisory=True)
         except (release_pages.DiscoveryError,providers.InvalidResponse):
             metrics['capped']+=1
             continue
@@ -63,7 +61,7 @@ def leads(config,title,album,artist,albumartist,artist_ids,budget,summary):
     return results,found
 
 
-def artist_editions(config, artist, album, budget, metrics):
+def artist_editions(config, artist, album, budget, metrics, summary):
     """Find exact albums independently of recording search and its release snippets.
 
     Exhaust every matching artist and every release page or return no primary
@@ -81,8 +79,8 @@ def artist_editions(config, artist, album, budget, metrics):
             raise release_pages.DiscoveryError('Artist discovery page limit')
         metrics['artist_pages'] += 1
         sources = []
-        body = providers.get(config, resource, dict(params, offset=offset, limit=limit),
-                             sources=sources)
+        from .provider_frontier import discovery_get
+        body = discovery_get(config,resource,dict(params,offset=offset,limit=limit),summary,sources=sources)
         metrics['artist_cache_hits'] += int(any(s.get('via') == 'cache' for s in sources))
         return body
 

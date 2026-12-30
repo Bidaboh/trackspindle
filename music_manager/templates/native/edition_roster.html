@@ -3,7 +3,8 @@
   <p>Audio counts use catalog records for present pre-share or Jellyfin sources under the current roots. Eligibility is checked separately.</p>
   <form class="le-tools" method="get">
     <label>Search<input type="search" name="q" maxlength="512" value="{{ filters.q }}" placeholder="Title, artist, number or UUID"></label>
-    <label>Disc<select name="disc"><option value="">All discs</option>{% for d in discs %}<option value="{{ d.disc }}"{% if filters.disc == d.disc %} selected{% endif %}>{{ d.disc }}</option>{% endfor %}</select></label>
+    {% if deferred_summary %}<label>Disc<input name="disc" type="number" min="1" max="65535" value="{{ filters.disc }}" placeholder="All discs"></label>
+    {% else %}<label>Disc<select name="disc"><option value="">All discs</option>{% for d in discs %}<option value="{{ d.disc }}"{% if filters.disc == d.disc %} selected{% endif %}>{{ d.disc }}</option>{% endfor %}</select></label>{% endif %}
     <label>Show<select name="show"><option value="">All positions</option><option value="with"{% if filters.show == 'with' %} selected{% endif %}>With audio</option><option value="without"{% if filters.show == 'without' %} selected{% endif %}>Without audio</option>{% if destination %}<option value="conflicts"{% if filters.show == 'conflicts' %} selected{% endif %}>Occupied in destination</option>{% endif %}</select></label>
     <label>Rows<select name="size">{% for n in sizes %}<option{% if size == n %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
     <button class="dashboard-button dashboard-button-primary">Apply</button><a class="dashboard-button" href="{{ reset }}#tracks">Reset</a>

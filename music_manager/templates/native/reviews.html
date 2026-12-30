@@ -14,8 +14,14 @@
   {% elif notice.action == 'dismiss' %}
     {% include 'native/status_notice.html' with level="success" title="Reviews dismissed" body="Reviews closed · "|add:notice.count detail="Their jobs were blocked. Files and history were kept." href="?state=dismissed" link="View dismissed reviews" dismiss=True only %}
   {% elif notice %}{% include 'native/status_notice.html' with level="info" title="Review update" body=notice dismiss=True only %}{% endif %}
-  {% if sweeping %}{% include 'native/status_notice.html' with level="progress" title="Checking pending review sources" body="Decisions and previews are temporarily unavailable. Unavailable cases leave Pending and remain in history." href=request.get_full_path link="Reload inbox after the check" only %}
+  {% if sweep_error %}{% include 'native/status_notice.html' with level="warning" title="Review checks will retry automatically" body=sweep_error detail="Unverified cases stay pending. Decisions and previews remain paused until the check finishes." href=request.get_full_path link="Reload inbox" only %}
+  {% elif sweeping %}{% include 'native/status_notice.html' with level="progress" title="Checking pending review sources" body="Decisions and previews are temporarily unavailable. Confirmed missing or changed sources leave Pending and remain in history." href=request.get_full_path link="Reload inbox after the check" only %}
   {% elif state == 'source_missing' %}{% include 'native/status_notice.html' with level="info" title="Source unavailable" body="These cases left Pending because their source could not be used. Inspect case history before assuming a file was deleted."  only %}{% endif %}
+  {% if sweep_error and request.user.is_staff %}
+    <p class="detail-help">If a raw folder changed, <a href="{% url 'settings' %}#setting-RAW_FILES_DIRECTORY_PATH">restore its original directory</a> and
+      <a href="{% url 'settings' %}#setting-DISCOVERY_EXCLUDE_GLOBS">include the affected files in discovery</a>.
+      Allow the next inventory and source check to finish before retiring a directory.</p>
+  {% endif %}
   {% if request.user.is_staff and not sweeping %}
   <form class="dashboard-actions flex-wrap" method="post" action="{% url 'reconsider' %}?inbox={{ inbox|urlencode }}">{% csrf_token %}
     <a class="dashboard-button dashboard-button-small" href="{% url 'reconsider' %}">Reconsider Identification</a>
@@ -61,6 +67,9 @@
     <form method="post" id="review-inbox" action="{% url 'review-bulk' %}?inbox={{ inbox|urlencode }}" data-limit="{{ limit }}">
       {% csrf_token %}
       {% if eligible %}
+        {% for name,value in diagnostic_fields.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+        <input type="hidden" name="size" value="{{ size }}">
+        <input type="hidden" name="detail" value="1"><input type="hidden" name="albums" value="1"><input type="hidden" name="history" value="1">
         <div class="ri-toolbar">
           <label hidden data-select-all><input type="checkbox" class="review-choice"> {% if eligible > limit %}Select up to {{ limit }} in page order{% else %}Select eligible on page{% endif %}</label>
           <span aria-live="polite" data-count></span>

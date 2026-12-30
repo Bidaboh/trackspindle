@@ -9,6 +9,7 @@ TECH = re.compile(r'\s*[\[(](?:\d{2}\s*-?bit(?:[/ ,_-]+\d+(?:\.\d+)?\s*kHz)?|\d+
 SEP = r'(?:\s*[-_.–—]\s*|\s+)'
 PAIR = re.compile(r'(?:CD|Disc|Disk)?\s*(\d{1,3})[-_.–—](\d{1,3})'+SEP+r'(.+)', re.I)
 SINGLE = re.compile(r'(\d{1,3})'+SEP+r'(.+)')
+SIDE = re.compile(r'([A-Za-z][0-9]{1,3})(?:\s*[-_.–—]\s*|\s+)(\S.*)')
 FIELDS = {'disc':'discnumber', 'track':'tracknumber', 'year':'date'}
 
 
@@ -43,7 +44,7 @@ def combined_position(prefix, tags, folder):
 
 def filename(path, tags=None):
     path = Path(path)
-    result = dict(filename=path.name, parent=path.parent.name, parser=7,
+    result = dict(filename=path.name, parent=path.parent.name, parser=8,
                   claims=[], warnings=[], conflicts=[])
     tags = tags or {}
 
@@ -91,12 +92,25 @@ def filename(path, tags=None):
                                 ' - '.join(parts[artist_end:-1]), parts[-1].strip()))
         return matches[0] if len(matches) == 1 else None
 
-    position = PAIR.fullmatch(stem) or SINGLE.fullmatch(stem)
+    def side_prefix(value):
+        hit = SIDE.fullmatch(value)
+        if (not hit or not int(hit[1][1:]) or tagged_title(value)
+                or any(discovery_text(hit[1])==discovery_text(credit)
+                       for key in ('artist','albumartist') for credit in tags.get(key,[]))):
+            return None
+        # Plain whitespace can be part of a real title. Require an independent
+        # title in that case, and never split competing position prefixes.
+        separator=value[len(hit[1]):hit.start(2)]
+        if (separator.isspace() and not tagged_title(hit[2])) or SIDE.fullmatch(hit[2]):
+            return None
+        return hit
+
+    position = PAIR.fullmatch(stem) or SINGLE.fullmatch(stem) or side_prefix(stem)
     layout = tagged_layout(position.groups()[-1]) if position and not tagged_title(stem) else None
     artist_first = False
     if not layout and ' - ' in stem and not tagged_title(stem):
         credit, rest = stem.split(' - ', 1)
-        lead = PAIR.fullmatch(rest) or SINGLE.fullmatch(rest)
+        lead = PAIR.fullmatch(rest) or SINGLE.fullmatch(rest) or side_prefix(rest)
         known = {discovery_text(v) for k in ('artist','albumartist') for v in tags.get(k, [])}
         if (lead and discovery_text(credit) and not (SINGLE.fullmatch(stem) and discovery_text(credit) not in known) and
                 (discovery_text(credit) in known or tagged_title(lead.groups()[-1]))):
@@ -104,7 +118,8 @@ def filename(path, tags=None):
             stem = rest.strip()
             artist_first = True
     flat = re.fullmatch(r'(.+?)\s+-\s+(?:\((\d{4})\)\s+)?(.+?)\s+-\s+((?:\d{1,3}[-_.])?\d{1,3}\s+-\s+.+)', stem)
-    if not layout and flat and (flat[2] or not PAIR.fullmatch(stem) and not SINGLE.fullmatch(stem)):
+    if (not layout and flat and not tagged_title(stem) and not side_prefix(stem)
+            and (flat[2] or not PAIR.fullmatch(stem) and not SINGLE.fullmatch(stem))):
         add('artist', flat[1], 'Filename credit')
         add('year', flat[2] or '', 'Filename year')
         add('album', flat[3], 'Filename album')
@@ -117,6 +132,16 @@ def filename(path, tags=None):
     title = stem
     if tagged_title(stem):
         pass
+    elif (re.fullmatch(r'[A-Za-z][0-9]{1,3}',stem) and int(stem[1:])
+          and len(tags.get('title',[]))==1
+          and all(discovery_text(stem)!=discovery_text(credit)
+                  for key in ('artist','albumartist') for credit in tags.get(key,[]))):
+        add('side', stem.upper(), 'Side and track label')
+        title = ''
+    elif hit := side_prefix(stem):
+        # Keep the printed label intact. B1 need not be track 1 or disc 2.
+        add('side', hit[1].upper(), 'Side and track label')
+        title = hit[2]
     elif hit := PAIR.fullmatch(stem):
         add('disc', hit[1], 'Disc and track prefix')
         add('track', hit[2], 'Disc and track prefix')

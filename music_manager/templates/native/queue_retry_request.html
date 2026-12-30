@@ -23,12 +23,23 @@
       <form data-cf-final data-cf-status="{% url 'queue-retry-request' batch.pk %}" method="post" action="{% url 'queue-retry-action' batch.pk %}">{% csrf_token %}<button class="dashboard-button dashboard-button-primary" name="action" value="confirm">Retry {{ batch.selected_count }} job{{ batch.selected_count|pluralize }}</button></form>
     {% elif batch.state == 'queued' or batch.state == 'running' %}
       <p class="mt-3">Applying the confirmed selection in the background. Queued means a retry was admitted, not that its subsequent processing succeeded. This request does not resume paused processing.</p>
-    {% else %}<p class="mt-3">Queued, skipped and unsuccessful outcomes are retained. Pending entries in a stopped or interrupted request were not retried by it. This request does not change already queued work.</p>{% endif %}
+    {% else %}<p class="mt-3">Queued, skipped and unsuccessful outcomes are retained. Pending entries in a stopped, failed or interrupted request remain unchanged. This request does not change already queued work.</p>{% endif %}
     {% if stoppable %}<p>Stopping leaves previously queued jobs in place.</p><form data-cf-final data-cf-status="{% url 'queue-retry-request' batch.pk %}" method="post" action="{% url 'queue-retry-action' batch.pk %}">{% csrf_token %}<button class="dashboard-button" name="action" value="stop">Stop unprocessed retries</button></form>{% endif %}
   </section>
   <section class="detail-panel">
     <div class="dashboard-panel-heading"><h2>Prepared jobs and outcomes</h2><a class="dashboard-button dashboard-button-small" href="{{ request.get_full_path }}">Refresh results</a></div>
-    <p class="detail-help">This list reflects the last full page load. Progress above refreshes while active. Refresh results to see the latest recorded outcomes.</p><form method="get" class="dashboard-actions mb-3"><label>Outcome <select name="outcome"><option value="">All</option><option value="pending" {% if outcome == 'pending' %}selected{% endif %}>Pending</option><option value="queued" {% if outcome == 'queued' %}selected{% endif %}>Queued</option><option value="skipped" {% if outcome == 'skipped' %}selected{% endif %}>Skipped</option><option value="failed" {% if outcome == 'failed' %}selected{% endif %}>Unsuccessful</option></select></label><button class="dashboard-button dashboard-button-small">Apply filters</button></form>
+    <p class="detail-help">This list reflects the last full page load. Progress above refreshes while active. Refresh results to see the latest recorded outcomes. Skipped jobs include those whose source, job details or file operations changed.</p>
+    <form method="get" class="dashboard-actions mb-3">
+      <label>Outcome <select name="outcome">
+        <option value="">All</option>
+        <option value="pending" {% if outcome == 'pending' %}selected{% endif %}>Pending</option>
+        <option value="queued" {% if outcome == 'queued' %}selected{% endif %}>Queued</option>
+        <option value="skipped" {% if outcome == 'skipped' %}selected{% endif %}>All skipped</option>
+        <option value="changed" {% if outcome == 'changed' %}selected{% endif %}>Changed since selection</option>
+        <option value="failed" {% if outcome == 'failed' %}selected{% endif %}>Unsuccessful</option>
+      </select></label>
+      <button class="dashboard-button dashboard-button-small">Apply filters</button>
+    </form>
     <div class="table-responsive"><table class="table at-results"><thead><tr><th scope="col">Job</th><th scope="col">Selected state</th><th scope="col">Retry outcome</th><th scope="col">Explanation</th></tr></thead><tbody>
       {% for item in page %}<tr data-way-row="item-{{ item.pk }}"><td><a href="{% url 'job' item.job_id %}">{% if item.job.enrichment_track %}{{ item.job.enrichment_track.title }}{% elif item.job.kind == 'metadata_update' and item.job.location %}{{ item.job.location.relative_path }}{% elif item.job.edition %}{{ item.job.edition.title }}{% elif item.job.enrichment_artist %}{{ item.job.enrichment_artist.name }}{% else %}{{ item.job.location.relative_path }}{% endif %}</a><small class="detail-help d-block">{{ item.job_id }}</small></td><td>{% include 'native/status_badge.html' with state=item.expected_state only %}</td><td>{{ item.outcome|capfirst }}</td><td>{{ item.message|default:'Not applied yet' }}</td></tr>{% empty %}<tr><td colspan="4">No matching prepared items yet.</td></tr>{% endfor %}
     </tbody></table></div>{% include 'native/pager.html' %}

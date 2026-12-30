@@ -1,6 +1,6 @@
 """Shared recording-entity observations, separate from placement authorization."""
-from . import identifiers, matching, providers
-from .decision_checks import MAX_SHARED_RECORDINGS, measured
+from . import credit_comparison, identifiers, matching, providers
+from .decision_checks import MAX_SHARED_RECORDINGS, measured, recording_conflict
 
 
 def code_relation(wanted, raw):
@@ -11,24 +11,46 @@ def code_relation(wanted, raw):
     return 'Unclaimed' if raw else 'Missing'
 
 
+def same_codes(left, right):
+    if not isinstance(left,list) or not isinstance(right,list):
+        return False
+    a = {identifiers.canonical('isrc',v) for v in left}
+    b = {identifiers.canonical('isrc',v) for v in right}
+    return '' not in a and a == b
+
+
+def metadata_differences(item, detail):
+    """Compare the recording itself, independent of release-track spelling or timing."""
+    if not isinstance(detail,dict):
+        return ['invalid_response']
+    differences = [field for field in ('id','title') if detail.get(field)!=item.get(field)]
+    if not same_codes(item.get('isrcs',[]),detail.get('isrcs',[])):
+        differences.append('isrcs')
+    credit = detail.get('artist-credit')
+    valid = isinstance(credit,list) and all(
+            isinstance(c,dict) and isinstance(c.get('artist'),dict)
+            and isinstance(c.get('name'),str) and isinstance(c.get('joinphrase',''),str) for c in credit)
+    members = credit_comparison.members(credit) if valid else []
+    if not members or members != credit_comparison.members(item.get('artist-credit')):
+        differences.append('artist-credit')
+    return differences
+
+
 def lookup(config, report, resource, params):
     """Consume current provider responses with exact cache version binding."""
-    body = providers.get(config,resource,params)
-    bind_response(config,report,resource,params,body)
+    sources=[]
+    body = providers.get(config,resource,params,sources=sources)
+    bind_response(config,report,resource,params,body,sources=sources)
     return body
 
 
-def bind_response(config, report, resource, params, body):
-    from .identity import manifest_key
-    from .provider_frontier import certify_response
-    key = providers.request_key(config,resource,params)[2]
-    manifest = manifest_key(body)
-    expiry = certify_response(key,resource,params,manifest)
-    if not expiry:
+def bind_response(config, report, resource, params, body, *, sources=()):
+    from .provider_frontier import response_certificate
+    certificate,_ = response_certificate(config,resource,params,body,sources)
+    if not certificate:
         report['cache_unbound'] = True
     else:
-        certificate = dict(cache_key=key,manifest=manifest,expires=expiry.isoformat(),
-                           resource=resource,params=dict(params))
+        key = certificate['cache_key']
         previous = report.setdefault('cache_inputs',{}).setdefault(key,certificate)
         if previous != certificate:
             report['cache_unbound'] = True
@@ -37,8 +59,11 @@ def bind_response(config, report, resource, params, body):
 def current_inputs(config, report, *, lock=False):
     from .provider_frontier import current_certificates
     inputs = report.get('cache_inputs') or {}
-    return (not report.get('cache_unbound') and bool(inputs)
-            and all(providers.request_key(config,v['resource'],v['params'])[2]==key
+    return (not report.get('cache_unbound') and isinstance(inputs,dict) and bool(inputs)
+            and all(isinstance(v,dict) and v.get('cache_key')==key
+                    and isinstance(v.get('resource'),str) and v['resource']
+                    and isinstance(v.get('params'),dict)
+                    and providers.request_key(config,v['resource'],v['params'])[2]==key
                     for key,v in inputs.items())
             and current_certificates(inputs,lock=lock))
 
@@ -51,11 +76,13 @@ def complete(report):
             and all(v=='complete' for v in statuses.values())
             and all(measured(r.get('delta')) for r in rows.values())
             and bool(report.get('cache_inputs'))
-            and not any(v.get('status')=='conflict' for v in report.get('variants',{}).values())
+            and not recording_conflict(report)
+            and all((report.get('duration_observations') or {}).get(mid,{}).get('release_agreement') is True
+                    for mid in report.get('slots',{}))
             and not any(report.get(k) for k in ('delayed','over_budget','cache_unbound')))
 
 
-def nested_duration(config, detail, mid, title, credit):
+def nested_duration(config, detail, mid):
     """Inspect recording fields only. A cached sample cannot settle an untimed rival."""
     from .identity import release_detail, valid_external_id
     members = detail.get('releases')
@@ -74,14 +101,14 @@ def nested_duration(config, detail, mid, title, credit):
                 rec = track['recording']
                 if rec['id']!=mid:
                     continue
-                if rec['title']!=title or rec.get('artist-credit')!=credit:
+                if metadata_differences(detail,rec):
                     return 'conflict'
                 if rec.get('length'):
                     lengths.add(rec['length'])
     return 'conflict' if len(lengths)>1 else next(iter(lengths),None)
 
 
-def browse_recording_length(config, detail, mid, title, credit, raw, budget, report):
+def browse_recording_length(config, detail, mid, budget, report):
     """A recording browse object may provide its own length, never a track length."""
     from . import providers, release_pages
     from .identity import valid_external_id
@@ -127,11 +154,7 @@ def browse_recording_length(config, detail, mid, title, credit, raw, budget, rep
             audit['incomplete'] = True
             return None
         found=next((v for v in records if v['id']==mid),None)
-        if not found or found.get('title')!=title or found.get('artist-credit')!=credit:
-            audit['conflict'] = True
-            return 'conflict'
-        codes=found.get('isrcs')
-        if not isinstance(codes,list) or not all(isinstance(v,str) for v in codes) or sorted(codes)!=sorted(raw):
+        if metadata_differences(detail,found):
             audit['conflict'] = True
             return 'conflict'
         length=found.get('length')
@@ -147,13 +170,21 @@ def browse_recording_length(config, detail, mid, title, credit, raw, budget, rep
 
 
 
-def acquire(config, data, result, duration, report, *, chosen=None, tagged_track=None, catalog=None):
+def required_wait(report, exc):
+    report['delayed'] = True
+    if report.get('purpose') == 'placement':
+        report['provider_wait'] = exc.details()
+
+
+def acquire(config, data, result, duration, report, *, chosen=None, tagged_track=None, catalog=None,
+            release_slots=None):
     """One acquisition path for multi-code placement and advisory single/no-code evidence."""
     from .metadata_fields import safe_display
     tags = data['tags']
     target = report.get('target')
     wanted = identifiers.claimed(identifiers.claims(tags),'isrc')
     slots = report.get('slots') or {}
+    release_slots = release_slots or {}
     catalog = catalog or {}
     report['detail_status'] = {}
     report.setdefault('cache_inputs',{})
@@ -173,8 +204,8 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
         else:
             try:
                 item = lookup(config,report,'recording/' + mid, {'inc':'artist-credits+isrcs'})
-            except providers.ProviderWait:
-                report['delayed'] = True
+            except providers.ProviderWait as exc:
+                required_wait(report, exc)
                 report['detail_status'][mid] = 'delayed'
                 break
             except (OSError, ValueError, providers.InvalidResponse):
@@ -207,34 +238,30 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
             try:
                 detail = lookup(config,report,'recording/'+mid,
                                        {'inc':'artist-credits+isrcs+releases'})
-            except providers.ProviderWait:
-                report['delayed'] = True
+            except providers.ProviderWait as exc:
+                required_wait(report, exc)
                 report['detail_status'][mid] = attempts[mid] = 'delayed'
                 break
             except (ValueError,OSError):
                 attempts[mid] = 'failed'
             else:
-                other = detail.get('isrcs',[]) if isinstance(detail,dict) else None
-                if (not isinstance(detail,dict) or detail.get('id')!=mid or detail.get('title')!=title
-                        or detail.get('artist-credit')!=credit or not isinstance(other,list)
-                        or not all(isinstance(v,str) for v in raw+other)
-                        or sorted(raw)!=sorted(other)):
+                if metadata_differences(item,detail):
                     attempts[mid] = 'conflict'
                 elif type(detail.get('length')) is int and 0<detail['length']<2**31:
                     length = detail['length']
                     attempts[mid] = 'confirmed'
                     length_source = 'alternate_recording_detail'
                 elif detail.get('length') in (None,0):
-                    hint = nested_duration(config,detail,mid,title,credit)
+                    hint = nested_duration(config,detail,mid)
                     if hint=='conflict':
                         attempts[mid]='conflict'
                     else:
                         if hint:
                             report.setdefault('nested_duration_hints',{})[mid]=hint
                         try:
-                            recovered = browse_recording_length(config, detail, mid, title, credit, raw, duration_pages, report)
-                        except providers.ProviderWait:
-                            report['delayed'] = True
+                            recovered = browse_recording_length(config,detail,mid,duration_pages,report)
+                        except providers.ProviderWait as exc:
+                            required_wait(report, exc)
                             report['detail_status'][mid] = attempts[mid] = 'delayed'
                             break
                         if recovered == 'conflict' or (hint and recovered and recovered!=hint):
@@ -255,8 +282,8 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
             relation_budget-=1
             try:
                 alternate=variant(config,report,mid,item,tags)
-            except providers.ProviderWait:
-                report['delayed']=True
+            except providers.ProviderWait as exc:
+                required_wait(report, exc)
                 report['detail_status'][mid]='delayed'
                 break
             if missing_length:
@@ -294,6 +321,16 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
         # diagnosis only; never replace a conflicting measurement.
         observed = dict(source_ms=duration,recording_ms=length,
                         recording_origin=length_source)
+        if mid in slots:
+            observations = []
+            for _, rec in release_slots.get(mid,[]):
+                nested = rec.get('length')
+                differences = metadata_differences(item,rec)
+                observations.append(dict(metadata_match=not differences, differences=differences, recording_ms=nested,
+                    duration_match=nested in (None,0) or nested==length))
+            observed['release_observations'] = observations
+            observed['release_agreement'] = (len(observations)==len(slots[mid]) and all(
+                v['metadata_match'] and v['duration_match'] for v in observations))
         if tagged_track is not None and mid == target and type(tagged_track.get('length')) is int and tagged_track['length'] > 0:
             observed['release_track_ms'] = tagged_track['length']
             if (length_source == 'release_recording'
@@ -306,23 +343,24 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
                 except (OSError,ValueError,providers.InvalidResponse):
                     observed['verification'] = 'failed'
                 else:
-                    if (not isinstance(direct,dict) or direct.get('id')!=mid
-                            or direct.get('title')!=title or direct.get('artist-credit')!=credit
-                            or not isinstance(direct.get('isrcs'),list)
-                            or not all(isinstance(v,str) for v in raw+direct['isrcs'])
-                            or sorted(raw)!=sorted(direct['isrcs'])):
-                        observed['verification'] = 'metadata_conflict'
-                    elif type(direct.get('length')) is int and 0<direct['length']<2**31:
+                    if isinstance(direct,dict) and type(direct.get('length')) is int and 0<direct['length']<2**31:
                         observed['independent_recording_ms'] = direct['length']
+                    differences = metadata_differences(item,direct)
+                    if differences:
+                        observed['verification_differences'] = differences
+                        observed['verification'] = 'metadata_conflict'
+                    elif 'independent_recording_ms' in observed:
                         observed['verification'] = 'consistent' if direct['length']==length else 'duration_conflict'
                     else:
                         observed['verification'] = 'missing'
         observed['reconciliation']=timing(observed,config)
         report.setdefault('duration_observations',{})[mid] = observed
-        report['detail_status'][mid] = 'complete'
+        conflict = (observed.get('release_agreement') is False or
+                    observed.get('verification') in ('metadata_conflict','duration_conflict'))
+        report['detail_status'][mid] = 'conflict' if conflict else 'complete'
         state = (identifiers.recording_evidence(status, rival=mid != target, present=mid in slots)
                  if chosen is not None else 'Unknown')
-        report['rows'][mid] = dict(state=state, title=safe_display(title) or 'Withheld',
+        report['rows'][mid] = dict(state='Contradictory' if conflict else state, title=safe_display(title) or 'Withheld',
             artist=safe_display(artist) or 'Withheld', delta=abs(duration-length), isrc=status,
             duration_source=length_source,
             title_match=matching.title_relation(tags['title'][0], title),
@@ -341,8 +379,9 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
             relation_budget-=1
             try:
                 alternate=variant(config,report,mid,details[mid],tags)
-            except providers.ProviderWait:
-                report['delayed']=True
+            except providers.ProviderWait as exc:
+                # Supplementary relationships here cannot supply missing timing.
+                report['advisory_wait']=exc.details()
                 break
             if alternate and alternate!=report['duration_observations'][mid]['recording_ms']:
                 report['variants'][mid]['status']='conflict'

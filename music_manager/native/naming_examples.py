@@ -28,7 +28,7 @@ SAMPLES = (
 )
 
 
-def example(role, rule, profile, sample):
+def example(role, rule, profile, sample, config):
     label, artist, album, year, disc, position, title, credit, local = sample
     edition = SimpleNamespace(album_artist_credit=artist, title=album, date=year,
                               pk='11111111-2222-4333-8444-555555555555',
@@ -47,27 +47,26 @@ def example(role, rule, profile, sample):
                 raise ValueError('Resolve the missing album artist before generating a path.')
             if local:
                 folder = local_folder(edition)
-            elif not year:
-                raise ValueError('Legacy requires a release year for this edition.')
             elif share:
-                folder = f'({year}) {component(album)}'
+                folder = f'({naming.folder_year(edition)}) {component(album)}'
             else:
-                folder = f'{component(album)} ({year})'
+                folder = f'{component(album)} ({naming.folder_year(edition)})'
             number = f'{position:02d}'
             if local or share or disc > 1:
                 number = f'{disc}-{number}'
             relative = f'{component(artist)}/{folder}/{number} - {component(title)}{ext}'
         path = (profile + '/' if share else '') + relative
-        return {'path': path, 'parts': [(part, False) for part in path.split('/')]}
+        naming.require_discoverable(path, config)
+        return {'label': label, 'path': path, 'parts': [(part, False) for part in path.split('/')]}
     except ValueError as exc:
-        return {'error': str(exc)}
+        return {'label': label, 'error': str(exc)}
 
 
-def comparison(role, current, proposed, profile):
+def comparison(role, current, proposed, profile, config):
     rows = []
     for sample in SAMPLES:
-        before = example(role, current, profile, sample)
-        after = example(role, proposed, profile, sample) if proposed else None
+        before = example(role, current, profile, sample, config)
+        after = example(role, proposed, profile, sample, config) if proposed else None
         status = ''
         if after:
             if 'error' in after:

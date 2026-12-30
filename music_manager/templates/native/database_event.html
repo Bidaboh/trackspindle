@@ -7,6 +7,7 @@
     <div>{{ e.details.phase|default:"—" }}</div>
     <details id="event-details-{{ e.pk }}"><summary><span class="at-open">Details</span><span class="at-close">Close</span><span class="visually-hidden"> for operation {{ e.pk }}</span></summary>
       <div class="db-more">
+        {% if e.kind == 'restore' and e.details.actor_before_restore %}<p>Requested by {{ e.details.actor_before_restore.username }} · administrator {{ e.details.actor_before_restore.id }} in the previous database.</p>{% endif %}
         <p>Last update · {{ e.updated_at }}{% if e.kind == 'backup' %} · {% if e.details.scheduled %}Scheduled{% else %}Manual{% endif %}{% endif %}</p>
         {% if e.details.index_warning %}<p class="alert alert-warning">{{ e.details.index_warning|safe_diagnostic }}</p>{% endif %}
 {% if e.kind == 'archive_scan' %} · {{ e.details.examined|default:0 }} entries · {{ e.details.issues|default:0 }} needing inspection{% endif %}

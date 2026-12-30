@@ -1,8 +1,11 @@
 """Read-only measurements of the actual audio version, never normalization."""
+import hashlib
 import math
+import os
 import re
+import stat
 import subprocess
-from . import worker_runtime
+from . import measurement_cache, worker_runtime
 import tempfile
 import time
 import numpy as np
@@ -348,7 +351,7 @@ def measure(path,mode,previous=None):
             'unavailable':sorted(set(GAIN_KEYS+(MUSIC_KEYS if mode=='full' else ()))-set(values))}
 
 
-def persist(asset,result):
+def persist(asset,result,*,expected_cache=None):
     """Cache under exact byte asset; preserve typed, selected provenance.
     No DB transaction spans analysis. Measurement records don't dirty editions.
     """
@@ -359,6 +362,14 @@ def persist(asset,result):
     with transaction.atomic():
         current=AudioAsset.objects.select_for_update().get(pk=asset.pk)
         existing=current.technical.get('local_measurements',{})
+        if expected_cache is not None:
+            if current.sha256!=asset.sha256 or current.size!=asset.size:
+                raise ValueError('Audio asset changed during measurement')
+            if (existing!=expected_cache or
+                    current.technical.get('format_family')!=asset.technical.get('format_family')):
+                # Another placement or analysis of these bytes finished first.
+                asset.technical=current.technical
+                return False
         if (result['mode']=='gain_loudness' and existing.get('version')==VERSION
                 and existing.get('mode')=='full' and existing.get('spectral')
                 and len(cached_gain(existing))==len(GAIN_KEYS)):
@@ -373,16 +384,66 @@ def persist(asset,result):
                               confidence=None)
 
 
-def for_asset(asset,path,mode):
-    from .retention import digest
-    current=asset.technical.get('local_measurements',{})
-    if mode=='none':
-        return measure(path,mode,current)
+def _available(current,mode):
     if current.get('version')==VERSION and 'unavailable' not in current.get('status',''):
         if current.get('mode')==mode:return current
         if mode=='gain_loudness' and len(cached_gain(current))==len(GAIN_KEYS):
             return inspection(current,mode)
+    return None
+
+
+def _input_binding(asset,path,mode,info):
+    if not stat.S_ISREG(info.st_mode) or info.st_size!=asset.size or path.resolve(strict=True)!=path:
+        return None
+    tools=measurement_cache.source_key(path,asset.sha256,asset.size,
+        asset.technical.get('format_family'),'ffmpeg','ffprobe')
+    if not tools:
+        return None
+    return (asset.pk,path,tools,VERSION,mode,info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def premeasure(asset,path,mode,check_source):
+    """Read a fresh original without saving facts or holding an album lock."""
+    current=asset.technical.get('local_measurements',{})
+    if mode not in ('gain_loudness','full') or _available(current,mode) is not None:
+        return None
     connections.close_all()
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+        before=os.fstat(stream.fileno())
+        check_source(before)
+        binding=_input_binding(asset,path,mode,before)
+        if binding is None:
+            return None
+        with worker_runtime.timing('Verify file contents'):
+            if hashlib.file_digest(stream,'sha256').hexdigest()!=asset.sha256:
+                return None
+        result=measure(path,mode,current)
+        after=os.fstat(stream.fileno())
+        check_source(after)
+        if (binding!=_input_binding(asset,path,mode,after) or
+                result.get('version')!=VERSION or result.get('mode')!=mode or
+                'unavailable' in result.get('status','')):
+            return None
+    return binding,current,result
+
+
+def for_asset(asset,path,mode,*,premeasured=None):
+    from .retention import digest
+    current=asset.technical.get('local_measurements',{})
+    if mode=='none':
+        return measure(path,mode,current)
+    available=_available(current,mode)
+    if available is not None:
+        return available
+    connections.close_all()
+    if premeasured is not None:
+        binding,previous,result=premeasured
+        if current==previous and binding==_input_binding(asset,path,mode,path.lstat()):
+            if digest(path)!=asset.sha256:raise ValueError('Audio changed during measurement')
+            if binding==_input_binding(asset,path,mode,path.lstat()):
+                if persist(asset,result,expected_cache=previous) is not False:
+                    return result
+                return for_asset(asset,path,mode)
     result=measure(path,mode,current)
     if digest(path)!=asset.sha256:raise ValueError('Audio changed during measurement')
     persist(asset,result)
@@ -479,49 +540,95 @@ def album(paths,technical,mode):
     except (OSError,ValueError,subprocess.SubprocessError):return {}
 
 
-def permanent_album(edition,role,config,mode,*,read_only=False):
-    """Complete, unambiguous permanent role set, with version-keyed cache.
-    Called under edition lock for explicit managed updates. The inspector can
-    read the last matching cache, but never starts analysis or writes.
+def _permanent_members(edition,role,config):
+    """Database-only snapshot. A verified tag edit preserves the audio key,
+    but any observation change during measurement invalidates this attempt.
     """
     import hashlib
     import json
-    from .models import Location, Track, MetadataCopy, Edition, MaintenanceEvent
-    from .retention import role_root, digest
-    from .discovery import checked_path, observation_matches
+    from .models import Location, Track, MetadataCopy
+    from .retention import role_root
     from .upgrades import eligible_lossless
+    if edition.local_state not in ('','confirmed') or role not in ('pre-share','jellyfin'):return None
     tracks=list(Track.objects.filter(edition=edition).order_by('disc','position').values_list('pk',flat=True))
     rows=list(Location.objects.filter(track__edition=edition,role=role,
-        root=str(role_root(config,role)),present=True,asset__isnull=False).select_related('asset').order_by('pk'))
-    by={}
-    for loc in rows:by.setdefault(loc.track_id,[]).append(loc)
-    if not tracks or any(len(by.get(t,[]))!=1 for t in tracks):return {}
-    members=[];paths=[];technical=[];assets=[]
+        root=str(role_root(config,role)),present=True).select_related('asset').order_by('track__disc','track__position'))
+    if not tracks or [loc.track_id for loc in rows]!=tracks or any(not loc.asset_id for loc in rows):return None
+    origins={}
+    links=MetadataCopy.objects.filter(track__edition=edition,output_id__in=[loc.asset_id for loc in rows])
+    for track,output,source,origin in links.order_by('created_at','pk').values_list(
+            'track_id','output_id','source_id','proof__origin_asset'):
+        origins.setdefault((track,output),origin or str(source))
+    members=[];observations=[]
+    for loc in rows:
+        asset=loc.asset
+        if role=='pre-share' and not eligible_lossless(asset):return None
+        origin=origins.get((loc.track_id,asset.pk),str(asset.pk))
+        members.append([str(loc.track_id),origin,asset.technical.get('sample_rate'),asset.technical.get('channels')])
+        observations.append((loc.pk,loc.generation,loc.relative_path,loc.signature,loc.portable_signature,asset.pk,asset.sha256))
+    key=hashlib.sha256(json.dumps([GAIN_VERSION,role,members],separators=(',',':')).encode()).hexdigest()
+    return key,observations,rows
+
+
+def _observed_paths(rows,config):
+    from .discovery import checked_path, observation_matches
+    from .naming import require_discoverable
+    paths=[]
+    for loc in rows:
+        require_discoverable(loc.relative_path,config)
+        path=checked_path(loc,config)
+        if not observation_matches(path.stat(),loc.signature,loc.portable_signature):
+            raise ValueError('Permanent album member changed')
+        paths.append(path)
+    return paths
+
+
+def permanent_album_entry(edition,role,config,mode,*,read_only=False):
+    """Return evidence for the complete current role set. The caller holds
+    the edition lock for writes. Never hash or analyse audio in a transaction.
+    """
+    from .models import Edition, MaintenanceEvent
+    from .retention import digest
     try:
-        for t in tracks:
-            loc=by[t][0];asset=loc.asset
-            if role=='pre-share' and not eligible_lossless(asset):return {}
-            path=checked_path(loc,config)
-            if not observation_matches(path.stat(),loc.signature,loc.portable_signature):return {}
-            link=MetadataCopy.objects.filter(track_id=t,output=asset).order_by('created_at','pk').first()
-            origin=link.proof.get('origin_asset',str(link.source_id)) if link else str(asset.pk)
-            members.append([str(t),origin,asset.technical.get('sample_rate'),asset.technical.get('channels')])
-            paths.append(path);technical.append(asset.technical);assets.append(asset)
-        key=hashlib.sha256(json.dumps([GAIN_VERSION,role,members],separators=(',',':')).encode()).hexdigest()
-        cached=Edition.objects.values_list('provenance',flat=True).get(pk=edition.pk).get('local_album_measurements',{}).get(role,{})
-        if cached.get('signature')==key:return cached.get('values',{})
+        row=Edition.objects.get(pk=edition.pk)
+        snapshot=_permanent_members(row,role,config)
+        if not snapshot:return {}
+        key,observations,rows=snapshot
+        paths=_observed_paths(rows,config)
+        expected={'signature':key,'version':GAIN_VERSION,'role':role,'tracks':len(rows)}
+        cache=row.provenance.get('local_album_measurements')
+        cached=cache.get(role) if isinstance(cache,dict) else None
+        if not isinstance(cached,dict):cached={}
+        values=cached.get('values',{})
+        if (all(cached.get(k)==v for k,v in expected.items()) and isinstance(values,dict)
+                and set(values)==set(ALBUM_KEYS) and all(type(v) in (int,float) and math.isfinite(v) for v in values.values())):
+            # Discovery can revise a location while we stat the other tracks.
+            row=Edition.objects.get(pk=edition.pk)
+            current=_permanent_members(row,role,config)
+            if not current or current[:2]!=(key,observations):return {}
+            cache=row.provenance.get('local_album_measurements')
+            if not isinstance(cache,dict) or cache.get(role)!=cached:return {}
+            return {**expected,'values':values}
         if read_only or mode=='none':return {}
-        if any(digest(p)!=a.sha256 for p,a in zip(paths,assets)):return {}
+        if any(digest(p)!=loc.asset.sha256 for p,loc in zip(paths,rows)):return {}
         connections.close_all()
-        values=album(paths,technical,mode)
-        if not values or any(digest(p)!=a.sha256 for p,a in zip(paths,assets)):return {}
+        values=album(paths,[loc.asset.technical for loc in rows],mode)
+        if not values or any(digest(p)!=loc.asset.sha256 for p,loc in zip(paths,rows)):return {}
+        _observed_paths(rows,config)
         with transaction.atomic():
             row=Edition.objects.select_for_update().get(pk=edition.pk)
-            entry={'signature':key,'version':GAIN_VERSION,'role':role,'values':values,'tracks':len(tracks)}
+            current=_permanent_members(row,role,config)
+            if not current or current[:2]!=(key,observations):return {}
+            entry={**expected,'values':values}
             MaintenanceEvent.objects.create(kind='album_local_measurements',state='done',
                 details={'edition':str(edition.pk),**entry})
-            row.provenance={**row.provenance,'local_album_measurements':{**row.provenance.get('local_album_measurements',{}),role:entry}}
+            cache=row.provenance.get('local_album_measurements')
+            row.provenance={**row.provenance,'local_album_measurements':{**(cache if isinstance(cache,dict) else {}),role:entry}}
             row.save(update_fields=['provenance'])
-        return values
-    except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+        return entry
+    except (Edition.DoesNotExist,OSError,ValueError,KeyError,subprocess.SubprocessError):
         return {}
+
+
+def permanent_album(edition,role,config,mode,*,read_only=False):
+    return permanent_album_entry(edition,role,config,mode,read_only=read_only).get('values',{})

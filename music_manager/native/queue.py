@@ -1,14 +1,35 @@
 """Short atomic claims, fenced checkpoints and durable attempt history."""
 import uuid
 from datetime import timedelta
-from django.db import transaction
+from typing import NamedTuple
+from django.db import connection, transaction
 from django.db.models import F, Q, Exists, OuterRef
 from django.utils import timezone
 from .models import Attempt, Control, Event, Job, Worker, Review, FileOperation, MaintenanceEvent, MetadataRequestTask, Statistics
 
 LEASE_SECONDS = 90
 FAIR_INTERVAL = 8
+CLAIM_PROBES = 8
 LONG_WAIT = timedelta(minutes=15)
+SCRATCH_FAILURE = 'Scratch space limit'
+
+
+class SkippedClaim(NamedTuple):
+    job_id: uuid.UUID
+
+
+def blocked_scratch_adoption():
+    """Recognize a technical block without reopening a later staff decision."""
+    attempt = Attempt.objects.filter(job_id=OuterRef('pk'), number=OuterRef('attempts'),
+                                     outcome='blocked', failure_category=SCRATCH_FAILURE)
+    # Older blocked attempts lost their category. Only accept the complete
+    # scratch-limit diagnostic, never a generic space error or step label.
+    legacy = Q(error__regex=(
+        r'^This track needs about [0-9]+ MiB of scratch space\. MAX_SCRATCH_MIB is [0-9]+\. '
+        r'Adjust the limit in Settings, then retry\.$'))
+    return (Q(kind='adopt', state='blocked')
+            & ~Q(step__in=('adoption_deferred', 'review_dismissed', 'review_source_missing'))
+            & (Exists(attempt) | legacy))
 
 
 def current_jobs():
@@ -31,12 +52,21 @@ def retire_stale(candidates, stop, message):
             protected=current_jobs().filter(pk__in=ids).values('pk')
             rows=list(candidates.filter(pk__in=ids).exclude(pk__in=protected)
                       .select_for_update(of=('self',),skip_locked=True)
-                      .only('id','state','kind').order_by('pk'))
+                      .only('id','state','kind','attempts').order_by('pk'))
             if rows:
                 now=timezone.now()
-                Review.objects.filter(job_id__in=[row.pk for row in rows if row.kind=='adopt'],
+                from .identity_progress import IdentityProgress, dirty, terminal_jobs
+                affected = Review.objects.select_for_update().filter(job_id__in=[row.pk for row in rows if row.kind=='adopt'],
                     state__in=['pending','preparing','approved','retrying'],held_location__isnull=True
-                ).update(state='source_missing',updated_at=now)
+                )
+                # Snapshot the current, unheld review IDs before changing state.
+                # A lazy subquery would no longer match after the transition.
+                review_ids = list(affected.order_by('pk').values_list('pk', flat=True))
+                Review.objects.filter(pk__in=review_ids).update(state='source_missing', updated_at=now)
+                terminal_jobs(rows,'superseded')
+                if IdentityProgress.objects.filter(review_id__in=review_ids,outcome='Pending').update(
+                        status='', outcome='Unavailable',pending_trigger=None,updated_at=now):
+                    dirty()
                 Job.objects.filter(pk__in=[row.pk for row in rows]).update(
                     state='superseded',error=message,updated_at=now,finished_at=now)
                 Event.objects.bulk_create([Event(job=row,kind='superseded',message=message,
@@ -44,11 +74,11 @@ def retire_stale(candidates, stop, message):
         yield len(rows)
 
 
-def ready_jobs(control, now, paused_types):
+def ready_jobs(control, now, config):
     """Shared admission filters. Only claim() locks and assigns work."""
-    if control.setup_phase != 'ready' or control.paused or not control.adoption_scanned or control.adoption_error or MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
+    if not config['NUMBER_OF_WORKERS'] or control.setup_phase != 'ready' or control.paused or not control.adoption_scanned or control.adoption_error or MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
         return Job.objects.none()
-    qs = current_jobs().filter(state='queued', available_at__lte=now).exclude(kind__in=paused_types.split(','))
+    qs = current_jobs().filter(state='queued', available_at__lte=now).exclude(kind__in=config['PAUSED_JOB_TYPES'].split(','))
     if current_jobs().filter(kind='adopt',blocking_adoption=True,state__in=['queued','running','failed']).exists():
         qs = qs.filter(kind='adopt',blocking_adoption=True)
     # Expansion must finish before metadata children start changing group
@@ -59,24 +89,61 @@ def ready_jobs(control, now, paused_types):
 
 
 def has_ready_work(config):
-    return ready_jobs(Control.objects.get(pk=1), timezone.now(), config['PAUSED_JOB_TYPES']).exists()
+    return ready_jobs(Control.objects.get(pk=1), timezone.now(), config).exists()
 
 
 @transaction.atomic
-def claim(worker, *, prefer_waiting=False):
+def claim(worker, *, owner, retiring, prefer_waiting=False, after_exclusion=False, skipped=()):
     from .configuration import effective
     control = Control.objects.select_for_update().get(pk=1)
+    config = effective()
+    slot = int(worker.removeprefix('worker-'))
+    if retiring() or not 0 <= slot < config['NUMBER_OF_WORKERS']:
+        return None
     now = timezone.now()
-    qs = ready_jobs(control, now, effective()['PAUSED_JOB_TYPES'])
+    qs = ready_jobs(control, now, config)
+    if skipped:
+        qs = qs.exclude(pk__in=skipped)
     ready=qs.select_for_update(skip_locked=True, of=('self',))
     job=None
-    if prefer_waiting:
+    if after_exclusion:
+        # Deferring a raw job puts it behind every already-ready candidate,
+        # even if its one-second delay expires before the next claim.
+        job=ready.order_by('available_at','pk').first()
+    elif prefer_waiting:
         job=ready.filter(available_at__lte=now-LONG_WAIT).order_by('available_at','pk').first()
     waited=job is not None
-    if job is None:
+    if job is None and not after_exclusion:
         job=ready.order_by('-priority','created_at','pk').first()
-    if job is None:
+    if job is None or retiring():
         return None
+    # The lock holder's PostgreSQL session identity is this supervisor's
+    # generation. A pooled claim session must never inherit that authority.
+    with connection.cursor() as cursor:
+        cursor.execute('''SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid
+            WHERE l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock'
+              AND l.database=a.datid AND a.datname=current_database()
+              AND l.classid=0 AND l.objid=714203501 AND l.objsubid=1
+              AND a.pid=%s AND a.backend_start=%s''', owner)
+        if cursor.fetchone() is None:
+            raise RuntimeError('Supervisor session no longer owns this queue')
+    if retiring():
+        return None
+    if job.kind == 'raw' and job.location_id and not job.result.get('metadata_copy'):
+        # Discovery may not have retired a newly excluded observation yet.
+        # Leave recoverable intents and independent holds available.
+        from .discovery import excluded_path, exclusion_patterns
+        loc = job.location
+        if ((loc.root != config['RAW_FILES_DIRECTORY_PATH'] or
+             excluded_path(loc.relative_path, exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])))
+                and current_jobs().filter(pk=job.pk, has_hold=False, has_operation=False).exists()):
+            job.available_at = timezone.now() + timedelta(seconds=min(30, config['DISCOVERY_INTERVAL_SECONDS']))
+            job.save(update_fields=['available_at', 'updated_at'])
+            return SkippedClaim(job.pk)
+    if job.step in ('identity_pending','review_hold_disabled'):
+        # Startup may requeue a blocked identity hold after writes become available.
+        from .identity_progress import resume_retry
+        resume_retry(job,None)
     job.token = uuid.uuid4()
     job.state = 'running'
     job.finished_at = None
@@ -109,17 +176,46 @@ def record_request_outcome(row,state,now=None):
 
 def finish_locked(row, state, error='', *, attempt_outcome=None, failure_category=''):
     now = timezone.now()
-    Attempt.objects.filter(token=row.token).update(
+    token = row.token
+    Attempt.objects.filter(token=token).update(
         outcome=attempt_outcome or state, error=error, finished_at=now,
-        failure_category=failure_category if state == 'failed' else '')
+        failure_category=failure_category if state in ('failed','blocked') else '')
     row.state, row.error, row.token, row.lease_until = state, error, None, None
     row.finished_at = None if state in ('queued','running') else now
     row.save()
+    if state in ('failed','blocked','cancelled','superseded') and row.kind in ('raw','adopt'):
+        from .identity_progress import terminal_jobs
+        terminal_jobs([row],state)
     record_request_outcome(row,state,now)
     Event.objects.create(job=row, kind=state, message=error or row.step)
     from . import worker_runtime
     # Update disposable session counters only after the durable outcome commits.
-    transaction.on_commit(lambda: worker_runtime.outcome(row.pk, state))
+    transaction.on_commit(lambda pk=row.pk: worker_runtime.outcome(pk, token, state))
+    # Album and frontier parking also remove a peer from consideration. Wait
+    # for the commit so concurrent final peers can see each other's outcome.
+    if (row.kind in ('raw', 'adopt') and row.identification_scope and
+            (state not in ('queued', 'running') or attempt_outcome == 'album_wait'
+             or (attempt_outcome == 'provider_wait' and row.step == 'waiting_for_identity_search'))):
+        from .identification_wait import wake_album_waiters
+        transaction.on_commit(lambda kind=row.kind, scope=row.identification_scope:
+                              wake_album_waiters(kind, scope), robust=True)
+
+def committed_success(job):
+    """An older completion stays authoritative even after a later retry."""
+    return Attempt.objects.filter(job_id=job.pk, token=job.token, number=job.attempts,
+                                  outcome='succeeded', finished_at__isnull=False).exists()
+
+
+def record_deferred_cleanup(job):
+    try:
+        Event.objects.create(job_id=job.pk, kind='cleanup_deferred',
+            message='Processing succeeded. Inspect the operation journal before cleanup.',
+            data={'attempt': job.attempts})
+    except Exception:
+        # A best-effort note must not turn a proven success into another run.
+        import logging
+        logging.getLogger(__name__).exception('Could not record deferred cleanup for job %s', job.pk)
+
 
 @transaction.atomic
 def fail(job, error, retries):
@@ -127,10 +223,10 @@ def fail(job, error, retries):
     from .space import ScratchLimitExceeded
     if isinstance(error,ScratchLimitExceeded):
         # Retrying an unchanged single-track budget cannot admit this job.
-        # Initial adoption failures must keep gating new raw work until
-        # staff retry or explicitly defer the failed observation.
-        state='failed' if row.kind=='adopt' and row.blocking_adoption else 'blocked'
-        return finish_locked(row,state,str(error),failure_category='Scratch space limit')
+        # A later full inventory can make an online adoption mandatory.
+        # Keep both kinds of adoption retryable as the same technical failure.
+        state='failed' if row.kind=='adopt' else 'blocked'
+        return finish_locked(row,state,str(error),failure_category=SCRATCH_FAILURE)
     # Delay transient retries rather than hot-looping on an unavailable provider/source.
     row.available_at = timezone.now() + timedelta(seconds=min(300, 5 * 2 ** min(max(1,row.attempts-row.retry_baseline), 6)))
     from .providers import ProviderWait
@@ -157,7 +253,7 @@ def fail(job, error, retries):
 @transaction.atomic
 def recover():
     # Called only by the single supervisor holding the PostgreSQL session lock.
-    # No surviving worker of a previous supervisor can own that process lock.
+    # The caller also holds the exclusive worker reconciliation barrier.
     for row in Job.objects.select_for_update().filter(state='running').iterator():
         # Keep earlier failures charged, but a supervisor restart is not a
         # processing failure. Preserve the checkpoint and all historical attempts.
@@ -172,16 +268,24 @@ def recover():
 def heartbeat_batch(names, snapshot):
     """Renew only claims still owned by this snapshot, in a single short transaction."""
     ids = [job_id for job_id, token in snapshot.values()]
-    claims = (Job.objects.select_for_update().filter(pk__in=ids, state='running')
+    claims = (Job.objects.select_for_update(skip_locked=True).filter(pk__in=ids, state='running')
               .order_by('pk').values_list('pk', 'worker', 'token'))
     current = {worker: pk for pk, worker, token in claims if snapshot.get(worker) == (pk, token)}
+    # A skipped job may be inside a long registration transaction. Preserve
+    # its last worker assignment and heartbeat, without waiting on its FK.
+    uncertain = {key for key in snapshot if key not in current}
+    if uncertain:
+        visible = Job.objects.filter(pk__in=[snapshot[key][0] for key in uncertain],
+                                     state='running').values_list('pk','worker','token')
+        uncertain = {worker for pk,worker,token in visible if snapshot.get(worker) == (pk,token)}
     now = timezone.now()
     if current:
         Job.objects.filter(pk__in=current.values()).update(lease_until=now + timedelta(seconds=LEASE_SECONDS))
     workers = [Worker(name=name, heartbeat=now, job_id=current.get(name),
-                      state='working' if name in current else 'idle') for name in names]
+                      state='working' if name in current else 'idle') for name in names if name not in uncertain]
     Worker.objects.bulk_create(workers, update_conflicts=True, unique_fields=['name'],
                                update_fields=['heartbeat', 'job', 'state'])
+    return uncertain
 
 
 def show_activity(rows):
@@ -248,6 +352,8 @@ def explain_waits(rows):
         elif row.available_at > now:
             reason = 'Waiting for related album evidence' if row.step=='waiting_for_album' else (
                 'Retry delay' if row.attempts else 'Scheduled')
+            if row.step=='waiting_for_slot':
+                reason='Waiting for a shared MusicBrainz lookup or request slot'
             if row.step=='waiting_for_provider':
                 reason='Waiting for an identification provider'
             if row.step=='waiting_for_identity_search':

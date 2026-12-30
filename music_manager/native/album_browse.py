@@ -13,7 +13,8 @@ from django.views.decorators.http import require_safe
 
 from .configuration import effective
 from .library_browse import library_page, page_size
-from .models import Album, Artwork, Edition, ExternalIdentity, Location, Profile, Publication, Track
+from .models import Album, Artwork, Edition, ExternalIdentity, Profile, Publication, Track
+from . import publication
 
 ISSUES = ('failed', 'conflict', 'incomplete', 'incompatible', 'upgrade_pending')
 
@@ -99,8 +100,7 @@ def edition_directory(config, filters, group=None):
         if completion == 'empty':
             qs = qs.filter(has_placements=False)
         else:
-            eligible = Location.objects.filter(track_id=OuterRef('pk'), role='pre-share',
-                root=config['PRE_SHARE_DIRECTORY_PATH'], present=True, asset__quality__lossless__album_eligible=True)
+            eligible = publication.eligible_sources(config).filter(track_id=OuterRef('pk'))
             missing = placements.filter(~Exists(eligible))
             qs = qs.alias(has_missing=Exists(missing)).filter(has_placements=True, has_missing=completion != 'complete')
             if completion == 'nearly':
@@ -122,8 +122,7 @@ def edition_directory(config, filters, group=None):
 def position_count(config, *, retained=False):
     placements = Track.objects.filter(edition_id=OuterRef('pk'))
     if retained:
-        eligible = Location.objects.filter(track_id=OuterRef('pk'), role='pre-share',
-            root=config['PRE_SHARE_DIRECTORY_PATH'], present=True, asset__quality__lossless__album_eligible=True)
+        eligible = publication.eligible_sources(config).filter(track_id=OuterRef('pk'))
         placements = placements.filter(Exists(eligible))
     return Coalesce(Subquery(placements.order_by().values('edition_id').annotate(
         total=Count('pk')).values('total')[:1]), Value(0), output_field=IntegerField())
@@ -179,10 +178,9 @@ def edition_summaries(rows, config, back, *, from_group=False, enabled=None):
     # Only summarize visible editions, never aggregate every track in the catalog.
     enabled = Profile.objects.filter(enabled=True).count() if enabled is None else enabled
     ids = [row.pk for row in rows]
+    eligible = publication.eligible_sources(config).filter(track_id=OuterRef('pk'))
     counts = {v['edition_id']: v for v in Track.objects.filter(edition_id__in=ids).values('edition_id').annotate(
-        total=Count('id', distinct=True),
-        retained=Count('id', filter=Q(location__role='pre-share', location__root=config['PRE_SHARE_DIRECTORY_PATH'],
-            location__present=True, location__asset__quality__lossless__album_eligible=True), distinct=True))}
+        total=Count('id'), retained=Count('id', filter=Exists(eligible)))}
     pubs = {v['edition_id']: v for v in Publication.objects.filter(edition_id__in=ids, profile__enabled=True).values('edition_id').annotate(
         evaluated=Count('pk'), published=Count('pk', filter=Q(state='published')),
         issues=Count('pk', filter=Q(state__in=ISSUES)))}
@@ -303,6 +301,8 @@ def group_merge(request, pk):
         if target == source.pk:
             return HttpResponseBadRequest('Source and destination must differ.')
         destination = get_object_or_404(group_queryset({'q': ''}), pk=target)
+        from .catalog_views import merge_revision
+        context['merge_revision'], _ = merge_revision('album', source, destination)
         context['destination'] = group_evidence(destination)
     elif filters['q']:
         context.update(library_page(request, group_queryset(filters, exclude=source.pk), ('pk',), filters))

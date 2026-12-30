@@ -21,12 +21,12 @@
     <span class="detail-help">{{ observed_days }} of {{ days }} days observed</span>
   </div>
   <div class="se-metrics">
-    <div class="detail-stat"><span>First {{ metric_name|lower }} count</span><strong>{{ first_value }}</strong><span>{{ first_date|default:"No observation" }}</span></div>
-    <div class="detail-stat"><span>Latest {{ metric_name|lower }} count</span><strong>{{ last_value }}</strong><span>{{ last_date|default:"No observation" }}</span></div>
+    <div class="detail-stat"><span>First {{ metric_name|lower }} count</span><strong>{{ first_value }}{% if first_changed %} *{% endif %}</strong><span>{{ first_date|default:"No observation" }}</span></div>
+    <div class="detail-stat"><span>Latest {{ metric_name|lower }} count</span><strong>{{ last_value }}{% if last_changed %} *{% endif %}</strong><span>{{ last_date|default:"No observation" }}</span></div>
     <div class="detail-stat"><span>Edition registrations</span><strong>{{ added }}</strong><span>{{ inferred }} with inferred dates</span></div>
     <div class="detail-stat"><span>Asset registrations</span><strong>{{ registered }}</strong><span>Distinct catalog asset records</span></div>
   </div>
-  {% if scope_warning %}<p class="alert alert-warning">Some retention observations used a different folder configuration. The chart and table mark those period values with *.</p>{% endif %}
+  {% if scope_warning %}<p class="alert alert-warning">An asterisk (*) marks a count recorded before a folder change or under earlier lossless eligibility rules. The original value remains visible even if the folder was later changed back.</p>{% endif %}
   <section class="detail-panel">
     <h2>Observed {{ metric_name|lower }}</h2>
     <p class="detail-help">The latest complete snapshot per UTC day is saved{% if first_observation %} starting {{ first_observation|date:'Y-m-d' }}{% endif %}. Each {{ unit }} shows its last observation within the range. A dash means no observation. Catalog edition and track totals include drafts. Completion and retention exclude them.</p>

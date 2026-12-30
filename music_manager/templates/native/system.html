@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% load static music_privacy %}
 {% block page_title %}System · {% endblock %}
 {% block content %}
-<script defer src="{% static 'system.js' %}?v=at2"></script>
+<script defer src="{% static 'system.js' %}?v=p5c1"></script>
 <div class="detail-page" id="system-page" data-tab="{{ tab }}">
 <div class="section-head flex-wrap">
 <div><h1 class="page-heading">System</h1><p class="detail-help page-purpose">Inspect worker activity, storage, providers and recovery tasks.</p></div>
@@ -19,7 +19,7 @@
 {% if writable %}<p class="detail-help">Writes also require a writable mount and file permissions.</p>{% endif %}
 <div class="db-cards">
 <div><a href="?tab=capacity">Workers</a><strong>{{ workers.working }} working</strong><small>{{ target }} configured · {{ workers.idle }} idle · {{ workers.stale }} overdue</small></div>
-<div><a href="?tab=storage">Storage</a><strong>{% if low %}{{ low|length }} low{% elif missing %}Check paths{% else %}Above reserve{% endif %}</strong><small>{{ disks|length }} paths · {{ missing|length }} unavailable</small></div>
+<div><a href="?tab=storage">Storage</a><strong>{% if low %}{{ low|length }} low{% elif missing %}Check paths{% elif pending_space %}Checking space{% else %}Above reserve{% endif %}</strong><small>{{ disks|length }} paths · {{ missing|length }} unavailable{% if pending_space %} · {{ pending_space|length }} pending{% endif %}</small></div>
 <div><a href="?tab=providers">Providers</a><strong>{{ delays|length }} delayed</strong><small>{{ providers|length }} tracked · excludes pacing</small></div>
 <div><a href="?tab=recovery">File operations</a><strong>{% if conflict %}Conflict{% elif outstanding %}Pending{% else %}None pending{% endif %}</strong><small>{% if blocked %}Cleanup blocked{% else %}Cleanup review available{% endif %}</small></div>
 </div>
@@ -37,10 +37,11 @@
 {% if tab == 'cleanup' %}<div id="system-results">
 <section class="detail-panel" id="cleanup-batches"><h2>Cleanup batches</h2>
 <p>Results are saved as each item is checked. <a href="{% url 'system' %}?tab=cleanup#cleanup-batches">Refresh status</a>.</p>
-{% for batch in cleanup_batches %}<details data-batch="{{ batch.pk }}" {% if batch.state == 'queued' or batch.state == 'running' %}open{% endif %}><summary>{{ batch.details.label }} · {{ batch.state }} · {{ batch.details.results|length }} / {{ batch.details.items|length }} checked{% if batch.details.released != None and batch.details.retained != None %} · {{ batch.details.released }} released · {{ batch.details.retained }} retained{% endif %} · {{ batch.created_at }}</summary>
+{% for batch in cleanup_batches %}<details data-batch="{{ batch.pk }}" {% if batch.state == 'queued' or batch.state == 'running' %}open{% endif %}><summary>{{ batch.details.label }} · {{ batch.state }} · {{ batch.details.results|length }} / {{ batch.details.items|length }} checked{% if batch.details.released != None %} · {{ batch.details.released }} released{% if batch.details.uncertain != None %} · {{ batch.details.skipped }} skipped · {{ batch.details.partial }} partial · {{ batch.details.uncertain }} uncertain{% elif batch.details.retained %} · {{ batch.details.retained }} previously reported retained{% endif %}{% endif %} · {{ batch.created_at }}</summary>
 {% if batch.details.error %}{% include 'native/status_notice.html' with level="warning" title="Cleanup needs attention" body=batch.details.error|safe_diagnostic watch="cleanup" only %}{% endif %}
-{% if batch.state == 'interrupted' %}<p>Interrupted. Review the remaining files and select them again if needed.</p>{% endif %}
-<ul>{% for result in batch.details.results %}<li class="text-break"><strong>{{ result.status|capfirst }}</strong> — {{ result.path }} · {{ result.message|safe_diagnostic }}</li>{% empty %}<li>No items checked yet.</li>{% endfor %}</ul></details>{% empty %}<p>No cleanup batches yet.</p>{% endfor %}
+{% if batch.details.active_item %}<p class="text-break">{% if batch.state == 'running' %}Checking{% else %}<strong>Outcome uncertain.</strong> The batch stopped before saving the result for{% endif %} {{ batch.details.active_item.path }}</p>{% endif %}
+{% if batch.state == 'interrupted' or batch.details.partial or batch.details.uncertain or batch.details.retained %}<p class="alert alert-warning">Some files may already be gone. Inspect the recorded paths and remaining files before confirming another cleanup.</p>{% endif %}
+<ul>{% for result in batch.details.results %}<li class="text-break"><strong>{% if result.status == 'retained' %}Previously reported retained, unverified{% elif result.status == 'skipped' %}Skipped before removal{% else %}{{ result.status|capfirst }}{% endif %}</strong> — {{ result.path }} · {{ result.message|safe_diagnostic }}{% if result.observation %} {{ result.observation }}{% endif %}</li>{% empty %}<li>No items checked yet.</li>{% endfor %}</ul></details>{% empty %}<p>No cleanup batches yet.</p>{% endfor %}
 {% include 'native/pager.html' with page=cleanup_batches pager_label="Cleanup batches" %}
 </section>
 </div>
@@ -73,7 +74,14 @@
 {% else %}
 <section class="detail-panel"><h2>Pending and conflicting file operations</h2>
 {% if conflict %}<p class="alert alert-warning"><strong>Destination conflict recorded.</strong> Earlier changes may remain. Open the affected job and compare its operation history with the destination before retrying. Preserve unknown files and recovery copies.</p>
-{% elif outstanding %}<p class="alert alert-info"><strong>File work remains open.</strong> A worker may still be active. Check its job before intervening. Pause and let active work finish before manual recovery.</p>{% endif %}<div class="table-responsive"><table class="table"><thead><tr><th>Job</th><th>Destination</th><th>Status / recovery</th></tr></thead><tbody>{% for o in page %}<tr><td><a href="{% url 'job' o.job_id %}">{{ o.job_id }}</a></td><td class="text-break">{{ o.destination }}{% if o.details.relocation_approved %}<p>Previous: {{ o.details.old_directory }}</p>{% endif %}</td><td>{% include 'native/status_badge.html' with state=o.state only %}<details><summary>Recovery options</summary><p>Pause and drain first. If a new file is already installed, or a destination conflict has been resolved, retry its job instead. Cancellation releases only an unused or safely rolled-back intent. Previous known bytes can be restored only to a vacant original path. Unknown files and staged audio are preserved.</p>{% if not cancel_blocked %}<form data-confirm method="post" action="{% url 'cancel-operation' o.pk %}">{% csrf_token %}<button class="dashboard-button dashboard-button-danger">Cancel file intent</button></form>{% endif %}</details></td></tr>{% empty %}<tr><td colspan="3">None.</td></tr>{% endfor %}</tbody></table></div> </section>{% endif %}
+{% elif outstanding %}<p class="alert alert-info"><strong>File work remains open.</strong> A worker may still be active. Check its job before intervening. Pause and let active work finish before manual recovery.</p>{% endif %}<div class="table-responsive"><table class="table"><thead><tr><th>Job</th><th>Destination</th><th>Status / recovery</th></tr></thead><tbody>{% for o in page %}<tr><td><a href="{% url 'job' o.job_id %}">{{ o.job_id }}</a></td><td class="text-break">{{ o.destination }}{% if o.details.relocation_approved %}<p>Previous: {{ o.details.old_directory }}</p>{% endif %}</td><td>{% include 'native/status_badge.html' with state=o.state only %}
+{% if o.details.manifest and user.is_staff %}
+<form method="post" action="{% url 'inspect-publication' o.pk %}">{% csrf_token %}
+<button type="submit" class="dashboard-button">Inspect publication</button>
+<small class="d-block">Reads album files to compare their hashes. Large albums may take time.</small>
+</form>
+{% endif %}
+<details><summary>Recovery options</summary><p>Pause and drain first. Preserve unknown contents and investigate any uncertain installation before retrying or cancelling. Cancellation releases only an unused or safely rolled-back intent. Previous known bytes can be restored only to a vacant original path. Unknown files and staged audio are preserved.</p>{% if o.intent_revision %}<form data-confirm method="post" action="{% url 'cancel-operation' o.pk %}">{% csrf_token %}<input type="hidden" name="action" value="cancel"><input type="hidden" name="intent" value="{{ o.intent_revision }}"><button class="dashboard-button dashboard-button-danger">Cancel file intent</button></form>{% endif %}</details></td></tr>{% empty %}<tr><td colspan="3">None.</td></tr>{% endfor %}</tbody></table></div> </section>{% endif %}
 {% include 'native/library_pager.html' %}
 {% else %}
 <div id="system-readout">
@@ -109,7 +117,7 @@
 <h2>PostgreSQL connections</h2>
 {% if not estimates_stale %}{% include 'native/pool_status.html' with label='Supervisor' pool=estimates.data.pool only %}{% endif %}
 {% include 'native/pool_status.html' with label='Web' pool=web_pool only %}
-<p class="detail-help">Each process has its own pool. Queued requests and errors accumulate since process startup. Dedicated advisory lock sessions, backup tools and other clients use additional connections. These figures do not measure the server’s total capacity.</p>
+<p class="detail-help">Each process has its own pool. Workers and background maintenance share the supervisor pool. The control loop and directory scanner use up to two additional connections outside that pool. Allow separate capacity for advisory locks, live notifications, backup tools and other clients. Queued requests and errors accumulate since process startup. These figures do not measure the server’s total capacity.</p>
 </section>
 
 {% elif tab == 'storage' %}
@@ -120,7 +128,7 @@
 {% if scratch_limit and estimates.data.scratch >= scratch_limit %}{% include 'native/status_notice.html' with level="warning" title="Scratch budget reached" body="Active work can finish before new scratch reservations are admitted." watch="scratch" only %}{% endif %}{% endif %}
 {% if upload_budget %}<p>Browser backup import · {{ upload_budget.remaining|filesizeformat }} estimated writes remaining.</p>{% else %}<p>No active browser backup reservation.</p>{% endif %}
 <p>{% if combined %}Combined free-space checks enabled.{% else %}Separate budgets. Enable COMBINE_STORAGE_ESTIMATES if these locations share free space.{% endif %} Estimates are advisory. Exports reserve a rolling write window. Browser imports reserve remaining spool and archive writes in backup storage; already written upload bytes consume actual free space.</p>
-<p>Advisory reserve per location is {{ reserve|filesizeformat }}. Large conversions can require additional free space.</p><p>Role paths can share a volume, so these capacity values are not additive.</p><div class="table-responsive"><table class="table"><thead><tr><th>Role</th><th>Directory</th><th>Free / total</th></tr></thead><tbody>{% for d in disks %}<tr><td>{{ d.role }}</td><td><span class="text-break">{{ d.path }}</span></td><td>{% if d.error %}{{ d.error|safe_diagnostic }}. Capacity is unknown. Check the mount and directory access before resuming writes.{% else %}{% if d.total %}<progress aria-label="Free space for {{ d.role }}" max="{{ d.total }}" value="{{ d.free }}"></progress><br>{% endif %}{{ d.free|filesizeformat }} / {{ d.total|filesizeformat }}{% if d.low %} <strong class="text-warning">At or below reserve</strong>. Check available space and active conversions before starting more work. Preserve managed recovery files.{% endif %}{% endif %}</td></tr>{% endfor %}</tbody></table></div>
+<p>Advisory reserve per location is {{ reserve|filesizeformat }}. Large conversions can require additional free space.</p><p>Role paths can share a volume, so these capacity values are not additive. Space is sampled in the background. Readings expire after one minute. Refresh to see pending results if live updates are off.</p><div class="table-responsive"><table class="table"><thead><tr><th>Role</th><th>Directory</th><th>Free / total</th></tr></thead><tbody>{% for d in disks %}<tr><td>{{ d.role }}{% if d.at %}<br><small>Sampled {{ d.at|date:"M j, H:i:s T" }}</small>{% endif %}</td><td><span class="text-break">{{ d.path|default:"—" }}</span></td><td>{% if d.pending %}Checking space…{% elif d.error %}{{ d.error|safe_diagnostic }}. Capacity is unknown. Check the mount and directory access before resuming writes.{% else %}{% if d.total %}<progress aria-label="Free space for {{ d.role }}" max="{{ d.total }}" value="{{ d.free }}"></progress><br>{% endif %}{{ d.free|filesizeformat }} / {{ d.total|filesizeformat }}{% if d.low %} <strong class="text-warning">At or below reserve</strong>. Check available space and active conversions before starting more work. Preserve managed recovery files.{% endif %}{% endif %}</td></tr>{% endfor %}</tbody></table></div>
 </section>
 {% elif tab == 'library' %}
 <section class="detail-panel"><h2>Scheduled permanent reconciliation</h2><p><a href="{% url 'permanent' %}">Unresolved permanent files</a> · <a href="{% url 'permanent' %}?view=missing">Missing files</a> · <a href="{% url 'permanent' %}?view=history">Change history</a></p>

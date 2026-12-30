@@ -8,22 +8,48 @@ import json
 from .identification_evidence import ENGINE, digest
 from .identification_policy import snapshot
 
-VERSION=1
+VERSION=3
 # Bump when deterministic fallback inputs or candidate semantics change.
-# Engines 68 and 69 leave fallback comparison semantics unchanged.
+# Engines 68–70 leave fallback comparison semantics unchanged. Engine 70
+# adds only explicit primary slots and post-ranking decisions.
 # Newly discovered primary release IDs are already bound in scope.
-PROJECTION_ENGINE=67 if ENGINE in (68, 69) else ENGINE
+PROJECTION_ENGINE=67 if ENGINE in (68, 69, 70) else ENGINE
 MAX_REUSED=1024
 MAX_ITEM_BYTES=256*1024
 MAX_REUSED_BYTES=32*1024*1024
+
+
+def disc_input(value):
+    # A protected copy changes the location, not the observed claims or scan coverage.
+    if not isinstance(value,dict):
+        return value
+    return {k:v for k,v in value.items() if k not in ('held','historical')}
+
+
+def acoustic_input(value):
+    if not isinstance(value,dict):
+        return value
+    # The live request scope and returned scores matter. A cache refresh
+    # alone is not a new musical comparison. Check expiry separately.
+    result={k:v for k,v in value.items() if k not in ('source','binding')}
+    if isinstance(value.get('binding'),dict):
+        result['binding']=binding_input(value['binding'])
+    return result
+
+
+def binding_input(value):
+    return {k:v for k,v in value.items() if k!='expires'} if isinstance(value,dict) else value
 
 
 def scope(config,data,rows,summary,*,frontier,primary,releases,recordings,suggestions,
           seeds,variants,arrangements,common,expand):
     return digest(dict(version=VERSION,engine=PROJECTION_ENGINE,frontier=frontier,
         source=data['sha256'],tags=data['tags'],technical=data['technical'],
-        filename=data.get('filename'),disc=data.get('disc_evidence'),acoustic=data.get('acoustid'),
-        policy=snapshot(config),rows=rows,bases=summary.get('bases'),
+        filename=data.get('filename'),disc=disc_input(data.get('disc_evidence')),
+        acoustic=acoustic_input(data.get('acoustid')),policy=snapshot(config),
+        rows=[dict(r,disc_evidence=disc_input(r.get('disc_evidence')),
+                   acoustic_binding=binding_input(r.get('acoustic_binding'))) for r in rows],
+        bases=summary.get('bases'),
         conflicts=summary.get('conflicts'),context_limited=summary.get('context_limited'),
         primary=sorted(primary),releases=sorted(releases),recordings=sorted(recordings),
         suggestions=sorted(suggestions),seeds=sorted(seeds),variants=sorted(variants),

@@ -6,6 +6,8 @@ from urllib.error import HTTPError
 from django.db import connection, transaction
 from . import credit_comparison, identification_policy, edition_evidence, album_consensus, identification_routes as routes, disc_evidence, track_assignment, identifiers, providers, matching as m, release_pages
 from .models import Album, Artist, ArtistAlias, Edition, ExternalIdentity, Recording, Track
+from .catalog_manifest import artist, register_tracks
+from .edition_date import observe as observe_date, valid_date, valid_territory, unresolved as unresolved_date, unresolved_rival
 
 def valid_id(value):
     return str(uuid.UUID(str(value)))
@@ -13,7 +15,7 @@ def valid_id(value):
 def first(tags,key):
     return (tags.get(key) or [''])[0]
 
-class ReleaseEvidenceError(ValueError):
+class ReleaseEvidenceError(providers.InvalidResponse):
     """A release cannot safely supply a complete registration manifest."""
 
 
@@ -30,6 +32,9 @@ REJECTION_REASONS = frozenset({
     'Invalid release track or recording identifier',
     'Duplicate release track identifier',
     'Invalid release metadata',
+    'Nonconsecutive release track positions',
+    'Nonconsecutive disc positions',
+    'Inconsistent release count or offset',
     'Selected placement changed or disappeared',
 })
 
@@ -53,23 +58,24 @@ def manifest_key(release):
 
 
 RELEASE_PARAMS = {'inc':'artist-credits+recordings+release-groups+media+labels+isrcs+discids'}
+RECORDING_ROWS_NOTICE = 'Recording search was incomplete. Compare available placements or search by release ID.'
 
 
-def release_detail(config,rid,*,cache_only=False):
+def release_detail(config,rid,*,cache_only=False,sources=None):
+    # Both provider paths enforce validate_release for this full detail request
+    # before returning a body, including when joining an in-flight lookup.
     rid = valid_id(rid)
     resource = 'release/'+rid
     params = RELEASE_PARAMS
     if cache_only:
         _,_,key = providers.request_key(config,resource,params)
-        d = providers.cached_response(key,resource,params,None)
-        return validate_release(d,rid) if d is not None else None
+        return providers.cached_response(key,resource,params,sources)
     try:
-        d = providers.get(config,resource,params)
+        return providers.get(config,resource,params,sources=sources)
     except HTTPError as exc:
         if exc.code == 404:
             return None
         raise
-    return validate_release(d,rid)
 
 
 def validate_release(d,rid):
@@ -97,6 +103,13 @@ def validate_release(d,rid):
         return True
     def length(value):
         return value is None or (type(value) is int and 0 <= value < 2**31)
+    def declared(row, key, expected):
+        if key in row and (type(row[key]) is not int or row[key] != expected):
+            raise ReleaseEvidenceError('Inconsistent release count or offset')
+    for field in ('medium-count','media-count'):
+        declared(d,field,len(d['media']))
+    for field in ('medium-offset','media-offset','track-offset'):
+        declared(d,field,0)
     group=d.get('release-group')
     if (not text(d.get('title'),True) or not isinstance(group,dict) or not valid_external_id(group.get('id'))
             or not text(group.get('title')) or not text(d.get('date')) or not text(d.get('country')) or not credit(d.get('artist-credit'))):
@@ -113,6 +126,10 @@ def validate_release(d,rid):
                 or not isinstance(tracks,list) or not tracks or type(count) is not int or count != len(tracks)):
             raise ReleaseEvidenceError('Incomplete or inconsistent release tracklist')
         positions.add(position)
+        from .disc_evidence import valid_discs
+        if not valid_discs(medium):
+            raise ReleaseEvidenceError('Invalid release disc identifiers, sectors or offsets')
+        declared(medium,'track-offset',0)
         used=set()
         for t in tracks:
             if not isinstance(t,dict):
@@ -131,6 +148,11 @@ def validate_release(d,rid):
                     or not credit(t.get('artist-credit')) or not credit(rec.get('artist-credit'))
                     or not length(t.get('length')) or not length(rec.get('length'))):
                 raise ReleaseEvidenceError('Invalid release metadata')
+        if max(used)!=len(tracks):
+            raise ReleaseEvidenceError('Nonconsecutive release track positions')
+    if max(positions)!=len(d['media']):
+        raise ReleaseEvidenceError('Nonconsecutive disc positions')
+    declared(d,'track-count',len(track_ids))
     return d
 
 
@@ -191,6 +213,7 @@ def cached_exclusions(config, ids, tags, codes, seeds, *, observations=None):
     from django.utils import timezone
     keys = {providers.request_key(config,'release/'+rid,RELEASE_PARAMS)[2]:rid for rid in ids[:96]}
     excluded = {}
+    pending = {}
     cached = ProviderCache.objects.filter(provider='musicbrainz',pk__in=list(keys),
         expires_at__gt=timezone.now()).order_by('pk').values_list('pk','response','expires_at')[:96]
     for key,original,expiry in cached.iterator(chunk_size=4):
@@ -204,13 +227,34 @@ def cached_exclusions(config, ids, tags, codes, seeds, *, observations=None):
         if not reason:
             continue
         if observations is not None:
-            from .provider_frontier import certify_cache
+            from .provider_frontier import certify_response
+            if original.get('origin') not in release_pages.ORIGINS or original.get('music_manager_cache')!=1:
+                continue
             manifest = manifest_key(body)
-            expiry = certify_cache(key,rid,RELEASE_PARAMS,manifest,observed=(original,expiry))
+            if original.get('manifest_digest') == manifest:
+                # Hold only compact observations while streaming. The body was
+                # validated and hashed here, independently of the cache stamp.
+                pending[key] = (expiry, manifest, original['origin'], reason)
+                continue
+            expiry = certify_response(key,'release/'+rid,RELEASE_PARAMS,manifest,
+                                      observed=(original,expiry),origin=original['origin'])
             if not expiry:
                 continue
-            observations[rid] = dict(cache_key=key,manifest=manifest,expires=expiry)
+            observations[rid] = dict(cache_key=key,manifest=manifest,expires=expiry,origin=original['origin'])
         excluded[rid] = reason
+    if pending:
+        current = ProviderCache.objects.filter(pk__in=pending, provider='musicbrainz',
+            expires_at__gt=timezone.now(), response__music_manager_cache=1,
+            response__origin__in=release_pages.ORIGINS).values_list(
+                'pk', 'expires_at', 'response__manifest_digest', 'response__origin')
+        for key, expiry, manifest, origin in current:
+            if (expiry, manifest, origin) != pending[key][:3]:
+                continue
+            rid = keys[key]
+            observations[rid] = dict(cache_key=key, manifest=manifest, expires=expiry, origin=origin)
+            excluded[rid] = pending[key][3]
+        # Keep the same deterministic traversal order as the streamed query.
+        excluded = {keys[k]: excluded[keys[k]] for k in sorted(keys) if keys[k] in excluded}
     return excluded
 
 
@@ -291,7 +335,29 @@ def remixer_evidence(config, rec, placement):
     return 'corroborated' if m.expanded_mix(placement,rec['title'],[next(iter(artists))[1]]) else 'different'
 
 
-def arrangement_memberships(config, title, artist, budget, album_artist=None, artist_ids=(), album=''):
+def search_recordings(config, query, budget, summary, *, max_results=2000, advisory=False):
+    """On a damaged search page retain usable leads without certifying the result set."""
+    from .provider_frontier import discovery_get
+    seen = {}
+    def fetch(offset,limit):
+        page=discovery_get(config,'recording',{'query':query,'limit':limit,'offset':offset},
+                           None if advisory else summary)
+        seen.update((row['id'],row) for row in page['recordings'])
+        return page
+    try:
+        return release_pages.complete(fetch,item_key='recordings',count_key='count',
+            offset_key='offset',allow_missing_offset=True,page_budget=budget,max_results=max_results)
+    except providers.InvalidRecordingRows as exc:
+        search_gap(summary,'invalid_recording_rows')
+        summary['invalid_recording_rows']=summary.get('invalid_recording_rows',0)+exc.rejected
+        for row in exc.leads:
+            if len(seen)>=max_results:
+                break
+            seen.setdefault(row['id'],row)
+        return list(seen.values())
+
+
+def arrangement_memberships(config, title, artist, budget, album_artist=None, artist_ids=(), album='', *, summary):
     base = m.arrangement_base(title)
     if not base or not artist:
         return []
@@ -319,18 +385,11 @@ def arrangement_memberships(config, title, artist, budget, album_artist=None, ar
             query += ' AND '+credit
         elif len(m.discovery_text(base))<5:
             continue
-        hits = release_pages.complete(lambda offset,limit:providers.get(config,'recording',
-            {'query':query,'limit':limit,'offset':offset}),item_key='recordings',count_key='count',
-            offset_key='offset',allow_missing_offset=True,page_budget=budget)
-        def valid_credit(value):
-            return isinstance(value,list) and all(isinstance(part,str) or (
-                isinstance(part,dict) and isinstance(part.get('artist') or {},dict)
-                and isinstance(part.get('name') or (part.get('artist') or {}).get('name',''),str)
-                and isinstance(part.get('joinphrase',''),str)) for part in value)
+        hits = search_recordings(config,query,budget,summary,advisory=True)
         def by_id(parts):
             return artist_id and [p['artist'].get('id') for p in parts
                 if isinstance(p,dict) and isinstance(p.get('artist'),dict)]==[artist_id]
-        found.update(r['id'] for r in hits if valid_credit(r.get('artist-credit')) and (
+        found.update(r['id'] for r in hits if (
             by_id(r['artist-credit']) or any(
             m.credit_matches(r.get('artist-credit'),c) or m.search_credit(
                 m.artist_credit(r.get('artist-credit')))==m.search_credit(c) for c in credits if m.search_credit(c)))
@@ -355,6 +414,89 @@ def discovery_gap(exc):
         if str(exc).startswith(prefix):
             return code
     return 'invalid_page'
+
+
+def provider_placements(options):
+    """Resolve only the release track, never a same-recording placement."""
+    result={}
+    ids=sorted({o['track_id'] for o in options if valid_external_id(o.get('track_id'))})
+    for start in range(0,len(ids),500):
+        rows=ExternalIdentity.objects.filter(kind='track',provider='musicbrainz',
+            external_id__in=ids[start:start+500],entity_id__isnull=False)
+        for external,local in rows.values_list('external_id','entity_id'):
+            result.setdefault(external,set()).add(str(local))
+    return result
+
+
+def provider_tracks_current(options):
+    """Check track overrides in bulk, including additions since the comparison."""
+    mapped=provider_placements(options)
+    ids={pk for values in mapped.values() for pk in values}
+    stamps=identification_policy.track_isrc_stamps(ids) if ids else {}
+    for option in options:
+        placements=mapped.get(option.get('track_id'),set())
+        if len(placements)>1 or option.get('ambiguous_track_mapping'):
+            return False
+        pk=next(iter(placements),None)
+        if option.get('mapped_track_id') and option['mapped_track_id']!=pk:
+            return False
+        saved=(option.get('compared_facts') or {}).get('track_isrc')
+        if saved is not None:
+            if not isinstance(saved,list) or len(saved)!=3 or saved[1]!=pk or saved[2]!=stamps.get(pk):
+                return False
+        elif stamps.get(pk) is not None:
+            # Older comparisons and newly registered siblings may lack a
+            # mapping. They cannot authorize an unseen effective override.
+            return False
+    return True
+
+
+def review_binding(data, option, request_key):
+    """Tie a proposal to the source, provider scope and complete reviewed release."""
+    if not data.get('sha256') or not option.get('manifest_key'):
+        return None
+    placement={field:option.get(field) for field in (
+        'manifest_key','release_id','recording_id','track_id','disc','position','text')}
+    if 'mapped_track_id' in option:
+        placement.update(mapped_track_id=option['mapped_track_id'],
+            track_isrc=(option.get('compared_facts') or {}).get('track_isrc'))
+    return manifest_key(dict(version=1,source=data['sha256'],request=request_key,placement=placement))
+
+
+def review_bound(config, data, option):
+    saved = option.get('review_binding')
+    text = option.get('text')
+    if (not isinstance(text, dict)
+            or text.get('date') != '' and not valid_date(text.get('date'))
+            or text.get('releasecountry') != '' and not valid_territory(text.get('releasecountry'))):
+        return False
+    if not saved or not all(valid_external_id(option.get(k)) for k in ('release_id','recording_id','track_id')):
+        return False
+    key = providers.request_key(config, 'release/'+option['release_id'], RELEASE_PARAMS)[2]
+    return saved == review_binding(data, option, key)
+
+
+def release_certificates(config, manifests):
+    """Certify selected provider responses before entering the catalog transaction."""
+    from .provider_frontier import certify_cache, current_certificates
+    inputs = {}
+    for rid, manifest in sorted(manifests.items()):
+        key = providers.request_key(config, 'release/'+rid, RELEASE_PARAMS)[2]
+        expiry = certify_cache(key, rid, RELEASE_PARAMS, manifest)
+        if not expiry:
+            return {}
+        inputs[rid] = dict(cache_key=key, manifest=manifest, expires=expiry.isoformat())
+    return inputs if current_certificates(inputs) else {}
+
+
+def require_current_releases(config, manifests, certificates):
+    """Only read and lock current cache rows here. Never fetch a release under lock."""
+    from .provider_frontier import current_certificates
+    if (not manifests or {rid:cert.get('manifest') for rid,cert in certificates.items()} != manifests
+            or any(providers.request_key(config,'release/'+rid,RELEASE_PARAMS)[2] != cert['cache_key']
+                   for rid,cert in certificates.items())
+            or not current_certificates(certificates, lock=True)):
+        raise SelectedPlacementError('Release evidence changed before registration')
 
 
 def candidates(config,data,extra_release=None,manual_query=None,*,rejections=None,validated_release=None, context=None, frontier_job=None):
@@ -431,6 +573,9 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
     manual_recordings=None
     rows, summary = context or ([], {})
     from .album_memberships import complete as recording_memberships
+    from .provider_frontier import discovery_get, discovery_current, retain_response
+    def discovery_page(resource,params):
+        return discovery_get(config,resource,params,summary)
     common=set()
     artist_ids_found=set()
     sparse_only=set()
@@ -471,8 +616,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             if not recording_title or not recording_artist:
                 raise ValueError('Enter both recording title and recording artist')
             query=' AND '.join(k+':'+m.lucene_quote(v) for k,v in [('recording',recording_title),('artist',recording_artist)])
-            records=release_pages.complete(lambda offset,limit:providers.get(config,'recording',{'query':query,'limit':limit,'offset':offset}),
-                item_key='recordings',count_key='count',offset_key='offset',allow_missing_offset=True,page_budget=budget)
+            records=search_recordings(config,query,budget,summary,advisory=True)
             manual_recordings={r['id'] for r in records if m.normalize(r.get('title'))==m.normalize(recording_title) and m.normalize(m.artist_credit(r.get('artist-credit')))==m.normalize(recording_artist)}
             if len(manual_recordings)>64:
                 raise release_pages.DiscoveryError('Too many recording candidates; use an exact album or release UUID')
@@ -504,7 +648,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         try:
             group_ids=tags.get('musicbrainz_releasegroupid') or []
             if len(group_ids)==1 and valid_external_id(group_ids[0]):
-                groups=release_pages.complete(lambda offset,limit:providers.get(config,'release',
+                groups=release_pages.complete(lambda offset,limit:discovery_page('release',
                     {'release-group':group_ids[0],'limit':limit,'offset':offset}),item_key='releases',
                     count_key='release-count',offset_key='release-offset',page_budget=budget)
                 release_ids.update(r['id'] for r in groups)
@@ -514,9 +658,12 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 if resource=='recording' and barcode_hits:
                     continue
                 query=' AND '.join(k+':'+m.lucene_quote(v) for k,v in fields)
-                hits=release_pages.complete(
-                    lambda offset,limit:providers.get(config,resource,{'query':query,'limit':limit,'offset':offset}),
-                    item_key=resource+'s',count_key='count',offset_key='offset',allow_missing_offset=True,page_budget=budget)
+                if resource=='recording':
+                    hits=search_recordings(config,query,budget,summary)
+                else:
+                    hits=release_pages.complete(
+                        lambda offset,limit:discovery_page(resource,{'query':query,'limit':limit,'offset':offset}),
+                        item_key=resource+'s',count_key='count',offset_key='offset',allow_missing_offset=True,page_budget=budget)
                 stages.append('Identifier search')
                 if fields[0][0]=='barcode':
                     barcode_hits.update(hit['id'] for hit in hits)
@@ -534,21 +681,21 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 query='release:'+m.lucene_quote(original_album)
                 if not compilation:
                     query+=' AND artist:'+m.lucene_quote(albumartist or artist)
-                literal=release_pages.complete(lambda offset,limit:providers.get(config,'release',
+                literal=release_pages.complete(lambda offset,limit:discovery_page('release',
                     {'query':query,'limit':limit,'offset':offset}),item_key='releases',count_key='count',
                     offset_key='offset',allow_missing_offset=True,page_budget=budget)
                 release_ids.update(v['id'] for v in literal if m.discovery_text(v.get('title')) in album_names)
             if not bound and album and compilation:
                 query='release:'+m.lucene_quote(album)
-                if existing['date'][:4].isdigit():
+                if valid_date(existing['date']):
                     query+=' AND date:'+m.lucene_quote(existing['date'][:4])
-                releases=release_pages.complete(lambda offset,limit:providers.get(config,'release',{'query':query,'limit':limit,'offset':offset}),
+                releases=release_pages.complete(lambda offset,limit:discovery_page('release',{'query':query,'limit':limit,'offset':offset}),
                     item_key='releases',count_key='count',offset_key='offset',allow_missing_offset=True,page_budget=budget)
                 release_ids.update(v['id'] for v in releases if m.discovery_text(v.get('title')) in album_names)
                 stages.append('Compilation album')
             elif not bound and album and (albumartist or artist):
                 query=' AND '.join(k+':'+m.lucene_quote(v) for k,v in [('release',album),('artist',albumartist or artist)])
-                releases=release_pages.complete(lambda offset,limit:providers.get(config,'release',{'query':query,'limit':limit,'offset':offset}),
+                releases=release_pages.complete(lambda offset,limit:discovery_page('release',{'query':query,'limit':limit,'offset':offset}),
                     item_key='releases',count_key='count',offset_key='offset',allow_missing_offset=True,page_budget=budget)
                 release_ids.update(v['id'] for v in releases if m.normalize(v.get('title'))==m.normalize(album) or m.discovery_text(v.get('title')) in album_names)
                 stages.append('Album and credit')
@@ -556,8 +703,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             # summaries can omit release memberships; never treat them as complete.
             if not bound and title and artist:
                 query=' AND '.join(k+':'+m.lucene_quote(v) for k,v in [('recording',title),('artist',artist)])
-                records=release_pages.complete(lambda offset,limit:providers.get(config,'recording',{'query':query,'limit':limit,'offset':offset}),
-                    item_key='recordings',count_key='count',offset_key='offset',allow_missing_offset=True,page_budget=budget)
+                records=search_recordings(config,query,budget,summary)
                 discovered_recordings.update(r['id'] for r in records if m.normalize(r.get('title'))==m.normalize(title) and m.normalize(m.artist_credit(r.get('artist-credit')))==m.normalize(artist))
                 stages.append('Recording and artist')
                 aliases=credit_names(artist)
@@ -570,9 +716,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 artist_ids = tags.get('musicbrainz_artistid') or []
                 if len(artist_ids)==1 and valid_external_id(artist_ids[0]):
                     query='recording:'+m.lucene_quote(title)+' AND arid:'+artist_ids[0]
-                    records=release_pages.complete(lambda offset,limit:providers.get(config,'recording',
-                        {'query':query,'limit':limit,'offset':offset}),item_key='recordings',
-                        count_key='count',offset_key='offset',allow_missing_offset=True,page_budget=budget)
+                    records=search_recordings(config,query,budget,summary)
                     stages.append('Recording and artist ID')
                     for record in records:
                         credits=record.get('artist-credit')
@@ -584,9 +728,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 for lead in m.credit_variants(artist)[1:]:
                     query='recording:'+m.lucene_quote(title)+' AND artist:'+m.lucene_quote(lead)
                     stages.append('Primary credit')
-                    hits=release_pages.complete(lambda offset,limit:providers.get(config,'recording',
-                        {'query':query,'limit':limit,'offset':offset}),item_key='recordings',count_key='count',
-                        offset_key='offset',allow_missing_offset=True,page_budget=budget)
+                    hits=search_recordings(config,query,budget,summary)
                     suggestions.update(r['id'] for r in hits if m.title_relation(title,r.get('title'))=='same'
                                        and m.credit_matches(r.get('artist-credit'),lead))
             if not bound and len(discovered_recordings | suggestions)>64:
@@ -603,11 +745,11 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             # Broaden only an exhausted empty search. Never relax acceptance.
             if not release_ids and album and len(m.normalize(album))>=4:
                 fields=[('release',album)]
-                if existing['date'][:4].isdigit():
+                if valid_date(existing['date']):
                     fields.append(('date',existing['date'][:4]))
                 query=' AND '.join(k+':'+m.lucene_quote(v) for k,v in fields)
                 stages.append('Album without artist constraint')
-                releases=release_pages.complete(lambda offset,limit:providers.get(config,'release',
+                releases=release_pages.complete(lambda offset,limit:discovery_page('release',
                     {'query':query,'limit':limit,'offset':offset}),item_key='releases',count_key='count',
                     offset_key='offset',allow_missing_offset=True,page_budget=budget)
                 release_ids.update(v['id'] for v in releases if m.discovery_text(v.get('title')) in album_names)
@@ -627,7 +769,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                         and not compilation and not group_ids and not codes.get('barcode')
                         and not summary.get('conflicts')):
                     editions, related_editions = artist_editions(config, existing['albumartist'] or existing['artist'],
-                                               existing['album'], budget, metrics)
+                                               existing['album'], budget, metrics,summary)
                     # Only show version-related albums as alternatives when
                     # no exact edition was found. Never strip a version for proof.
                     if not editions:
@@ -683,6 +825,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
     duration=data['technical'].get('duration_ms') or float(data['technical'].get('duration') or 0)*1000
     options=[]
     additional=[]
+    tagged_slots=[]
     expand = background and config.get('IDENTITY_REVIEW_ACTION') == 'expand' and len(release_ids) == 1
     arrangement = m.arrangement_base(existing['title']) if background else ''
     rejected=0
@@ -705,7 +848,10 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         yield from sorted(release_ids, key=lambda key:(key not in primary,key))
         # Reuse complete recording memberships. Additional detail requests
         # stay inside the per-job release budget and are suggestions only.
-        if not complete or any(o['eligible'] and (o['joint_assignment'] or not rows) for o in options):
+        gaps = set(summary.get('search_gaps') or {})
+        defective = (background and not explicit and not conflict and gaps
+                     and gaps <= {'missing_release','invalid_manifest','tracklist_shape'})
+        if not defective and (not complete or any(o['eligible'] and (o['joint_assignment'] or not rows) for o in options)):
             return
         if (background and not explicit and mode in ('standard','suggest')
                 and not bound and existing['artist'] and (m.arrangement_base(existing['title'])
@@ -713,7 +859,8 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             summary.setdefault('search_stages', []).append('Arrangement suggestions')
             try:
                 hits = arrangement_memberships(config,existing['title'],existing['artist'],budget,
-                    existing.get('albumartist'),tags.get('musicbrainz_artistid') or [],existing['album']) if m.arrangement_base(existing['title']) else []
+                    existing.get('albumartist'),tags.get('musicbrainz_artistid') or [],existing['album'],
+                    summary=summary) if m.arrangement_base(existing['title']) else []
                 summary['arrangement_hits'] = len(hits)
                 if not hits and existing['album']:
                     # Search releases directly when the recording index has
@@ -788,7 +935,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 exclusions.update(validated)
                 for candidate, reason in validated.items():
                     frontier.record(candidate,'excluded',reason=reason,exclusion_scope=proof_scope,**observations[candidate])
-                    certificates[candidate] = certificate(frontier.rows[candidate])
+                    certificates[candidate] = certificate(frontier.rows[candidate],observations[candidate]['origin'])
             shortlist = [r for r in ordered if not exclusions.get(r)]
             # Only pure fallback comparisons are reusable: no embedded-slot
             # special proof, remixer lookup, manual action or provisional vote.
@@ -930,7 +1077,9 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         if frontier is not None and rid in fresh_pending:
             frontier.record(rid,'in_progress')
         try:
-            release=validated_release if validated_release is not None else release_detail(config,rid,cache_only=rid in cached_only)
+            sources=[]
+            release=validated_release if validated_release is not None else release_detail(
+                config,rid,cache_only=rid in cached_only,sources=sources)
             if release is None and rid in cached_only:
                 search_gap(summary,'expired_membership')
                 if frontier is not None and rid in frontier.rows:
@@ -963,21 +1112,29 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             complete=False;rejected+=1
             record_rejection(rejections,rid,'Release not found')
             continue
+        # A validated rival can determine uniqueness without producing a
+        # placement. Keep the exact observation before any exclusion.
+        expires=None
+        origin=release_pages.origin(sources)
+        if background and rows and rid not in sparse_only and rid not in arrangement_editions:
+            expires=retain_response(config,summary,'release/'+rid,RELEASE_PARAMS,release,sources)
+        elif frontier is not None and rid in frontier.rows:
+            # Advisory leads may advance acquisition without becoming decision inputs.
+            from .provider_frontier import response_certificate
+            _,expires=response_certificate(config,'release/'+rid,RELEASE_PARAMS,release,sources,require_origin=True)
         if (frontier is not None and rid in frontier.rows and rid not in arrangement_editions
                 and not conflict and not codes['invalid']):
-            from .provider_frontier import certify_cache, certificate
+            from .provider_frontier import certificate
             negative = manifest_exclusion(release,tags,codes,recording_seeds | variants)
-            if negative:
+            if negative and expires:
                 key = providers.request_key(config,'release/'+rid,RELEASE_PARAMS)[2]
                 manifest = manifest_key(release)
-                expires = certify_cache(key,rid,RELEASE_PARAMS,manifest)
-                if expires:
-                    frontier.record(rid,'excluded',reason=negative,cache_key=key,manifest=manifest,
-                                    expires=expires,exclusion_scope=proof_scope)
-                    certificates[rid] = certificate(frontier.rows[rid])
-                    exclusions[rid] = negative
-                    fresh_pending.discard(rid)
-                    continue
+                frontier.record(rid,'excluded',reason=negative,cache_key=key,manifest=manifest,
+                                expires=expires,origin=origin,exclusion_scope=proof_scope)
+                certificates[rid] = certificate(frontier.rows[rid],origin)
+                exclusions[rid] = negative
+                fresh_pending.discard(rid)
+                continue
         report = {}
         alias = edition_evidence.album_alias(existing['album'], release)
         facts = edition_evidence.release_facts(release, tags)
@@ -993,18 +1150,21 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             summary['fallback']['compared'] += 1
             summary['fallback']['unexamined'] -= 1
         proof = {}
+        manifests[rid] = manifest_key(release)
         if rows:
-            country_keys[rid] = edition_evidence.country_key(release)
+            variants_needed = not explicit and len(release_ids)>1
+            comparison = edition_evidence.comparison_facts(
+                release, manifests[rid], background=background, domestic=variants_needed,
+                sections=variants_needed and rid in primary)
+            country_keys[rid] = comparison['country_key']
             if background:
-                from .edition_comparison import profile
-                edition_profiles[rid] = profile(release)
-            if not explicit and country_keys[rid] and len(release_ids)>1:
-                domestic[rid] = edition_evidence.country_key(release,same_country=True)
-                domestic_year[rid] = edition_evidence.country_key(release,same_country=True,tagged_year=True)
-            manifests[rid]=manifest_key(release)
-            if not explicit and len(release_ids)>1 and rid in primary:
-                manifest_sections[rid] = (edition_evidence.country_manifest(release),
-                                          edition_evidence.country_manifest(release,same_country=True))
+                edition_profiles[rid] = comparison['profile']
+            if comparison['domestic'] is not None:
+                domestic[rid] = comparison['domestic']
+                domestic_year[rid] = comparison['domestic_year']
+            if comparison['sections'] is not None:
+                manifest_sections[rid] = comparison['sections']
+            del comparison
             compared_rows = rows
             proof = {}
             if (background and explicit and mode == 'standard' and rid in primary and complete
@@ -1016,8 +1176,10 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 summary['acoustic_comparison'] = proof
                 if len(acoustic_hits) > routes.MAX_SHARED_RECORDINGS:
                     proof['over_budget'] = True
-                if proof.get('delayed'):
-                    summary['shared_cooldown'] = True
+                if proof.get('delayed') and proof.get('provider_wait'):
+                    wait=proof['provider_wait']
+                    summary.update(temporary_provider=wait['provider'],provider_wait=wait,
+                                   shared_cooldown=not wait['requested'])
                 if proof['resolved'] and (proof['basis'] != 'timing' or routes.timing_supported(proof)):
                     # Never persist this allowance on a peer observation.
                     anchors = proof.get('anchors',{}) if proof.get('album_basis') else {}
@@ -1033,7 +1195,10 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 inspect_track = next(iter(ids['musicbrainz_releasetrackid']))
             short_slot = ''
             if background and explicit and mode=='standard' and rid in primary and complete and not conflict:
-                short_slot = routes.short_track_slot(config,data,release)
+                short_slot = routes.short_track_slot(config,data,release,summary=summary)
+                if summary.get('short_track_issue'):
+                    search_gap(summary,'short_track_credit')
+                    complete=False
                 if short_slot:
                     compared_rows = [dict(rows[0],short_slot=short_slot),*rows[1:]]
                     inspect_track = short_slot
@@ -1065,7 +1230,6 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             if rid in common:
                 report['witnesses']=album_consensus.support(rows,release,report,config)
             reports.append(report)
-        from .edition_date import observe as observe_date
         date_evidence=observe_date(release)
         event_date=(date_evidence.get('source')=='release_event' and date_evidence.get('status')=='corroborated'
                     and rid in primary and len(tags.get('date') or [])==1
@@ -1073,6 +1237,11 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                     and not codes['invalid'] and not codes['multiple'] and m.compare_tag('date',existing['date'],date_evidence['date']) is True
                     and background and bool(rows) and mode=='standard' and not conflict
                     and config.get('IDENTIFY_PROFILE') in ('balanced','permissive'))
+        release_date = date_evidence['date'] if event_date or date_evidence['status']=='present' else ''
+        country = release['country'] if valid_territory(release.get('country')) else ''
+        # A missing or malformed value cannot establish a contradiction.
+        calendar_conflicts = [field for field, value in (('date', release_date), ('releasecountry', country))
+                              if len(tags.get(field) or [])==1 and m.compare_tag(field, existing[field], value) is False]
         from .edition_layout import profile as layout_profile
         layout_context=layout_profile(tags,release,rows,config)
         rights_hint = edition_evidence.copyright_hint(release,tags)
@@ -1084,9 +1253,9 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 rec=track['recording']
                 if manual_recordings is not None and rec['id'] not in manual_recordings:
                     continue
-                text={'title':track.get('title') or rec.get('title',''),'artist':m.artist_credit(track.get('artist-credit') or rec.get('artist-credit') or release.get('artist-credit')),
+                text={'title':track.get('title') or rec.get('title',''),'artist':m.artist_credit(track.get('artist-credit') or rec.get('artist-credit')),
                     'album':release.get('title',''),'albumartist':m.artist_credit(release.get('artist-credit')),
-                    'date':(date_evidence['date'] if event_date else release.get('date') or ''),'tracknumber':str(track['position']),'discnumber':str(medium['position']),'releasecountry':(release.get('country') or '')}
+                    'date':release_date,'tracknumber':str(track['position']),'discnumber':str(medium['position']),'releasecountry':country}
                 # Embedded tags require positive agreement for automatic placement.
                 mismatches=[k for k,v in existing.items() if v and m.compare_tag(k,v,text[k]) is not True]
                 if alias and 'album' in mismatches:
@@ -1124,7 +1293,14 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                     continue
                 variant = related or (fallback and rec['id'] in variants)
                 suggested=suggested or assigned or variant
-                if not matched and not suggested and not expand:
+                # Keep a missing tagged slot separate until every automatic
+                # comparison has finished. It cannot enter ranking or consensus.
+                tagged_slot = (background and explicit and rid in ids['musicbrainz_albumid']
+                    and not conflict and rows and not report.get('incomplete')
+                    and m.number_key(existing['tracknumber']) == str(track['position'])
+                    and (m.number_key(existing['discnumber']) == str(medium['position'])
+                         or not existing['discnumber'] and len(release['media']) == 1))
+                if not matched and not suggested and not expand and not tagged_slot:
                     continue
                 id_conflict=bool((ids['musicbrainz_albumid'] and rid not in ids['musicbrainz_albumid']) or
                     (ids['musicbrainz_recordingid'] and rec['id'] not in ids['musicbrainz_recordingid']) or
@@ -1155,7 +1331,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                     continue
                 timing_penalty = MISSING_DURATION_PENALTY if delta is None else min(30, delta/1000)
                 score=100-10*len(mismatches)-30*int(id_conflict)-timing_penalty-2*len(hint_conflicts)
-                destination = options if matched or suggested else additional
+                destination = options if matched or suggested else tagged_slots if tagged_slot else additional
                 destination.append({'release_id':rid,'track_id':track['id'],'recording_id':rec['id'],'disc':medium['position'],'position':track['position'],
                     'version_conflict':version_conflict, 'invalid_identifiers':codes['invalid'],
                     'text':text,'title_relation':relation,'identifiers':code_evidence,'mismatches':mismatches,'duration_delta_ms':delta,
@@ -1186,13 +1362,26 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                     'id_conflict':id_conflict,'filename_conflicts':hint_conflicts,'explicit_ids':bool(rid_match or tid_match)})
                 from .version_evidence import observe, wording_proof
                 option = destination[-1]
+                option['date_evidence']=dict(date_evidence,used=event_date)
+                if calendar_conflicts:
+                    option['calendar_conflicts'] = calendar_conflicts
+                if event_date:
+                    option['release_event_date']=True
+                if destination is tagged_slots:
+                    option.update(tagged_slot_suggestion=True,review_only_tracklist=True,eligible=False,context_only=True)
+                    if identifier_values:
+                        option['identifier_values']=identifier_values
+                    if version_sources:
+                        option['version_sources']=version_sources
+                    continue
+                if mismatches == ['albumartist'] and rid in ids['musicbrainz_albumid'] and tid_match and rid_match:
+                    member = credit_comparison.album_member(tags,release)
+                    if member and credit['status']=='exact' and not credit['incomplete_ids']:
+                        option['album_member']=member
                 if rid in primary and background and tid_match:
                     from .recording_constraints import timing
                     option['placement_timing']=timing(dict(source_ms=duration,
                         recording_ms=rec.get('length'),release_track_ms=track.get('length')),config)
-                option['date_evidence']=dict(date_evidence,used=event_date)
-                if event_date:
-                    option['release_event_date']=True
                 if totals_conflict and total_scope=='disc_conflict':
                     from .edition_layout import observe as observe_layout
                     layout=observe_layout(layout_context,medium,track)
@@ -1260,7 +1449,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                     if not kind:
                         option['mix_difference'] = m.mix_difference(text['title'],rec['title'])
                         if (option['mix_difference']=='extra_credit' and not tags.get('remixer')
-                                and background and mode=='standard' and not conflict and not summary.get('shared_cooldown')
+                                and background and mode=='standard' and not conflict and not summary.get('provider_wait')
                                 and ids['musicbrainz_albumid']=={rid} and ids['musicbrainz_releasetrackid']=={track['id']}
                                 and routes.explicit_recording(tags,rec['id']) and not id_conflict):
                             option['remixer_evidence'] = remixer_evidence(config,rec,text['title'])
@@ -1288,6 +1477,7 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                                   title_relation='same', eligible=True)
                 if (proof.get('resolved') and proof.get('basis') == 'slot_mixed'
                         and proof.get('track') == track['id'] and not tags.get('date') and not text['date']
+                        and date_evidence['status']=='missing' and not date_evidence.get('invalid_country')
                         and bool(text['albumartist']) and relation=='same' and not version_conflict
                         and not any(option.get(k) for k in ('context_only','recording_fallback','id_conflict',
                             'code_conflict','recording_conflict','conflicting_tags','mismatches',
@@ -1307,14 +1497,14 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 frontier.record(rid,'retryable' if reason=='assignment_budget' else 'unresolved',reason=reason)
             else:
                 live_compared.add(rid)
-                manifest=manifest_key(release)
+                manifest=manifests[rid]
                 projection={}
                 if positive_scope:
                     from .frontier_comparison import encode
                     projection=encode(rid,positive_scope,manifest,report,options[start_options:],
                         additional[start_additional:],edition_profiles.get(rid),country_keys.get(rid),
                         domestic.get(rid),domestic_year.get(rid))
-                cert=frontier.compared(config,rid,RELEASE_PARAMS,manifest,
+                cert=frontier.compared(config,rid,RELEASE_PARAMS,manifest,origin=origin,expiry=expires,
                     comparison_scope=positive_scope,comparison=projection)
                 if positive_scope:
                     metrics=summary['positive_comparisons']
@@ -1386,16 +1576,24 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
                 rid=o['release_id']
                 scores[rid]=max(scores.get(rid,float('-inf')),o['score'])
         summary['membership_resume']['best']=sorted(scores,key=lambda k:(-scores[k],k))[:8]
-    from .album_memberships import inputs_current
-    if summary.get('membership_changed') or not inputs_current(config,summary.get('membership_inputs') or {}):
+    from .album_memberships import summary_current
+    if summary.get('invalid_recording_rows'):
+        complete=False
+    if not summary_current(config,summary):
         search_gap(summary,'membership_changed')
         complete=False
     for option in options+additional:
-        if option.get('sparse_suggestion'):
+        evidence = option.get('date_evidence', {})
+        if option.get('sparse_suggestion') or unresolved_date(evidence):
             option['eligible']=False
     if rows:
-        summary['incomplete'] |= not complete
         edition_evidence.mark_conflicts(options, reports, summary)
+    calendar_rivals = {o['release_id'] for o in options+additional if unresolved_rival(o)}
+    if calendar_rivals:
+        summary['unresolved_calendar_editions'] = len(calendar_rivals)
+        complete = False
+    if rows:
+        summary['incomplete'] |= not complete
         ranked=track_assignment.rank(reports,summary)
         index={r['release']:r for r in ranked}
         if edition_profiles:
@@ -1464,12 +1662,22 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         if len(supported)==1:
             candidate,field = supported[0]
             hint = hints.get(field+'_hint')
-            if field not in hints.get('conflicts',[]) and (not hint or m.compare_tag(field,hint,candidate['text'][field]) is True
-                    or m.description_difference(field,hint,candidate['text'][field])):
+            if field not in hints.get('conflicts',[]) and routes.description_hint(field,hint,candidate,tags):
+                if (field == 'album' and hint and not m.description_difference(field,hint,candidate['text'][field])
+                        and m.compare_tag(field,hint,candidate['text'][field]) is not True):
+                    candidate['album_hint_colon']=True
                 winner = candidate
                 winner.update(description_field=field, original_mismatches=list(candidate['mismatches']),
                               mismatches=[], eligible=True, route='Corroborated '+field+' description')
                 summary['description_field']=field
+    if (not winner and not viable and explicit and complete and background and rows
+            and not conflict and not summary.get('incomplete') and mode=='standard'
+            and (data.get('acoustid') or {}).get('status')=='complete'):
+        supported = [c for c in options if routes.verified_album_member(c,tags,summary,config,hints)]
+        if len(supported)==1:
+            winner=supported[0]
+            winner.update(album_member_exception=True,original_mismatches=['albumartist'],
+                          mismatches=[],eligible=True,route='Corroborated album credit member')
     # Only the separately checked country exception can resolve tied viable editions.
     if (not winner and background and rows and complete and not summary['incomplete']
             and mode in ('standard','ids') and len(viable)<=1):
@@ -1508,6 +1716,12 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         winner=album_consensus.select(options,summary,common,rows)
     if rejected:
         reason=f'Incomplete release lookup: {rejected} release(s) rejected. Compare valid placements or identify manually.'
+    elif calendar_rivals:
+        reason='A possible release has an invalid date, conflicting events or an invalid territory. Compare the editions manually.'
+    elif summary.get('invalid_recording_rows'):
+        reason=RECORDING_ROWS_NOTICE
+    elif summary.get('short_track_issue'):
+        reason=summary['short_track_issue']
     elif not complete and not (extra_release or manual_query):
         reason='Incomplete release lookup. Compare the available placements or retry analysis.'
     elif conflict:
@@ -1550,6 +1764,10 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             winner['short_track_exact']=False
     if winner and winner.get('isrc_set_match') and not (winner.get('shared_resolution') or winner.get('isrc_corroborated') or winner.get('short_track_exact')):
         winner['acoustic_block'] = routes.unresolved_reason(winner, summary, config)
+    if background and winner and len(acoustic_hits)>1 and not winner.get('shared_resolution'):
+        reason = winner.get('acoustic_block') or 'Multiple acoustic recordings qualify. Compare the unresolved alternatives.'
+        winner.update(acoustic_block=reason,automatic_block=reason)
+        winner=None
     if winner and mode == 'suggest':
         winner['automatic_block'] = 'MusicBrainz suggestions require review under the identification settings'
         winner=None
@@ -1566,6 +1784,10 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         winner['eligible']=False
         winner=None
         reason='Arrangement search results require a manual placement.'
+    if winner and unresolved_date(winner.get('date_evidence', {})):
+        reason='The provider release date or territory needs review.'
+        winner.update(eligible=False,automatic_block=reason)
+        winner=None
     # Advisory-only observations across all ISRC claim scopes. They never
     # enter the placement proof, assignment override or eligibility gates.
     if (background and context and mode=='standard' and not conflict and not codes['invalid']
@@ -1578,22 +1800,19 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
         summary['recording_competition'] = advisory(config,data,competition,duration)
     if winner and rows:
         winner['manifest_key']=manifests[winner['release_id']]
-        if winner.get('country_peers') or winner.get('structured_version_exception') or winner.get('release_event_date'):
-            from .provider_frontier import certify_cache,current_certificates
-            inputs={}
-            for rid,manifest in sorted((winner.get('country_peers') or
-                                         {winner['release_id']:winner['manifest_key']}).items()):
-                key=providers.request_key(config,'release/'+rid,RELEASE_PARAMS)[2]
-                expiry=certify_cache(key,rid,RELEASE_PARAMS,manifest)
-                if expiry:
-                    inputs[rid]=dict(cache_key=key,manifest=manifest,expires=expiry.isoformat())
-            if (len(inputs)!=len(winner.get('country_peers') or {winner['release_id']:None})
-                    or not current_certificates(inputs)):
-                winner['automatic_block']='Edition, date or version evidence changed before registration'
-                reason=winner['automatic_block']
-                winner=None
-            else:
-                winner['comparison_certificates']=inputs
+        selected = {**(winner.get('country_peers') or {}), winner['release_id']:winner['manifest_key']}
+        inputs = release_certificates(config, selected)
+        observed=summary.get('discovery_inputs',{})
+        if (not inputs or not discovery_current(config,summary)
+                or any(rid not in manifests or observed.get(
+                    providers.request_key(config,'release/'+rid,RELEASE_PARAMS)[2],{}).get('manifest')!=manifests[rid]
+                    for rid in primary)):
+            winner['automatic_block']='Release evidence changed before registration'
+            reason=winner['automatic_block']
+            search_gap(summary,'expired_membership')
+            winner=None
+        else:
+            winner['comparison_certificates']=inputs
     if not winner and additional:
         if not options:
             reason='No matching placement found. Compare the full release tracklist.'
@@ -1606,8 +1825,34 @@ def candidates(config,data,extra_release=None,manual_query=None,*,rejections=Non
             if option.get('title_relation')=='version difference':
                 option['score'] -= 20
                 option['version_penalty']=20
+        if len(tagged_slots)==1:
+            # A position-only suggestion cannot outrank an existing comparison.
+            slot=tagged_slots[0]
+            slot['comparison_score']=slot['score']
+            if options:
+                slot['score']=min(slot['score'],min(o['score'] for o in options)-1)
+            options.append(slot)
+    release_keys = {rid:providers.request_key(config, 'release/'+rid, RELEASE_PARAMS)[2] for rid in manifests}
+    compared=options + ([winner] if winner and all(winner is not item for item in options) else [])
+    mapped=provider_placements(compared)
+    for item in compared:
+        # Reused provider comparisons do not own today's catalog facts.
+        for name in ('track_isrc','track_isrc_conflict','ambiguous_track_mapping'):
+            item.pop(name,None)
+        if 'compared_facts' in item:
+            item['compared_facts']={k:v for k,v in item['compared_facts'].items() if k!='track_isrc'}
+        placements=mapped.get(item['track_id'],set())
+        if len(placements)>1:
+            item['ambiguous_track_mapping']=True
+        item['mapped_track_id']=next(iter(placements)) if len(placements)==1 else None
+        identification_policy.assess(item,data)
+    identification_policy.compare_track_isrc([item for item in compared if item['mapped_track_id']],
+                                             codes,key='mapped_track_id')
     for option in options:
-        identification_policy.assess(option, data)
+        # This includes manual and grouped searches, tagged slots and reused
+        # observations. A replay is already tied to the identical full manifest.
+        option['manifest_key'] = manifests[option['release_id']]
+        option['review_binding'] = review_binding(data, option, release_keys[option['release_id']])
     if artist_ids_found:
         metrics = summary['sparse_discovery']
         metrics['new_candidates'] = sum(o.get('release_id') in artist_ids_found for o in options)
@@ -1628,38 +1873,33 @@ def unique_mapping(**filters):
     return rows[0] if rows else None
 
 
-def mapped(kind,external,model,defaults):
+def mapped(kind,external,model,defaults,*,evidence):
     external=valid_id(external)
     row=unique_mapping(provider='musicbrainz',kind=kind,external_id=external)
     if row:
-        return model.objects.get(pk=row.entity_id)
+        entity = model.objects.filter(pk=row.entity_id).first()
+        if entity is None:
+            raise SelectedPlacementError('Mapped catalog entity is unavailable')
+        return entity
     entity=model.objects.create(**defaults)
-    ExternalIdentity.objects.create(provider='musicbrainz',kind=kind,external_id=external,entity_id=entity.pk,evidence={'source':'validated release manifest'})
+    ExternalIdentity.objects.create(provider='musicbrainz',kind=kind,external_id=external,entity_id=entity.pk,evidence=evidence)
     return entity
 
-def artist(credit):
-    name=m.artist_credit(credit)
-    entries=[v for v in credit or [] if isinstance(v,dict) and v.get('artist',{}).get('id')]
-    if len(entries)==1:
-        return mapped('artist',entries[0]['artist']['id'],Artist,{'name':name,'normalized_name':m.normalize(name)[:512]})
-    # Use exact credit members as an internal composite evidence key, not name alone.
-    import hashlib,json
-    key=hashlib.sha256(json.dumps(credit or [],sort_keys=True).encode()).hexdigest()
-    row=unique_mapping(provider='musicbrainz-credit',kind='artist',external_id=key)
-    if row:
-        return Artist.objects.get(pk=row.entity_id)
-    entity=Artist.objects.create(name=name,normalized_name=m.normalize(name)[:512],provenance={'credit':credit or []})
-    ExternalIdentity.objects.create(provider='musicbrainz-credit',kind='artist',external_id=key,entity_id=entity.pk,evidence={'credit':credit or []})
-    return entity
 
 @transaction.atomic
 def register(release,choice,*,automatic=False,remixers=(),source_tags=None):
+    try:
+        validate_release(release, choice['release_id'])
+    except ReleaseEvidenceError as exc:
+        raise SelectedPlacementError('A complete release is required') from exc
     lock_key('native-catalog-identity')
     provenance={'provider':'musicbrainz','release':release['id']}
-    edition_date=release.get('date') or ''
+    proof = observe_date(release)
+    edition_date = proof['date'] if proof['status']=='present' else ''
+    country = release['country'] if valid_territory(release.get('country')) else ''
+    if automatic and (unresolved_date(proof) or choice.get('dateless_exact') and proof['status']!='missing'):
+        raise SelectedPlacementError('Provider release date or territory requires review')
     if choice.get('release_event_date'):
-        from .edition_date import observe
-        proof=observe(release)
         if (proof.get('source')!='release_event' or proof.get('status')!='corroborated'
                 or dict(proof,used=True)!=choice.get('date_evidence')
                 or proof.get('date')!=choice.get('text',{}).get('date')
@@ -1668,55 +1908,70 @@ def register(release,choice,*,automatic=False,remixers=(),source_tags=None):
             raise SelectedPlacementError('Release event date changed')
         edition_date=proof['date']
         provenance['release_date_evidence']=proof
+    # A review may explicitly accept a placement with missing data. Never
+    # import a stale, malformed or unreviewed calendar value from the manifest.
+    reviewed = choice.get('text') or {}
+    if reviewed.get('date') != edition_date or reviewed.get('releasecountry') != country:
+        raise SelectedPlacementError('Release date or territory changed since comparison')
     group=release.get('release-group') or {}
     if not group.get('id'):
         raise ValueError('Release group unavailable')
-    existing=unique_mapping(provider='musicbrainz',kind='album',external_id=group['id'])
-    album=Album.objects.get(pk=existing.entity_id) if existing else mapped('album',group['id'],Album,{'title':group.get('title') or release['title'],'artist':artist(release.get('artist-credit')),'provenance':provenance})
-    edition_row=unique_mapping(provider='musicbrainz',kind='edition',external_id=release['id'])
-    release_artist=artist(release.get('artist-credit')) if not edition_row else None
-    edition=mapped('edition',release['id'],Edition,{'album':album,'album_artist':release_artist,'album_artist_credit':m.artist_credit(release.get('artist-credit')),'title':release['title'],'date':edition_date,'country':(release.get('country') or ''),'provenance':provenance})
-    if (not edition.album_artist_id or not edition.album_artist_credit or edition.provenance.get('album_artist_source')=='historical_album_credit') and 'album_artist' not in edition.manual_fields:
-        edition.album_artist=release_artist or artist(release.get('artist-credit'))
-        edition.album_artist_credit=m.artist_credit(release.get('artist-credit'))
-        edition.provenance={**edition.provenance,'album_artist_source':'release_credit'}
-        edition.publication_dirty=True
-        edition.save(update_fields=['album_artist','album_artist_credit','provenance','publication_dirty'])
-    if edition.album_id!=album.pk:
-        raise SelectedPlacementError('Existing edition belongs to a different album')
-    selected=None
-    selected_manifest=None
-    for medium in release['media']:
-        for t in medium['tracks']:
-            r=t['recording']
-            existing=unique_mapping(provider='musicbrainz',kind='recording',external_id=r['id'])
-            recording=Recording.objects.get(pk=existing.entity_id) if existing else mapped('recording',r['id'],Recording,{'title':r['title'],'artist':artist(r.get('artist-credit') or t.get('artist-credit') or release.get('artist-credit')),'duration_ms':r.get('length') or t.get('length') or 0,'provenance':provenance})
-            credit=m.artist_credit(t.get('artist-credit') or r.get('artist-credit') or release.get('artist-credit'))
-            placement=Track.objects.filter(edition=edition,disc=medium['position'],position=t['position']).first()
-            if placement:
-                if placement.recording_id!=recording.pk:
-                    raise SelectedPlacementError('Existing track placement conflicts with provider manifest')
-                mapped_track=unique_mapping(provider='musicbrainz',kind='track',external_id=t['id'])
-                if mapped_track and mapped_track.entity_id!=placement.pk:
-                    raise SelectedPlacementError('Existing external track mapping conflicts')
-                if not mapped_track:
-                    ExternalIdentity.objects.create(provider='musicbrainz',kind='track',external_id=t['id'],entity_id=placement.pk,evidence=provenance)
-            else:
-                placement=mapped('track',t['id'],Track,{'edition':edition,'recording':recording,'disc':medium['position'],'position':t['position'],'title':t.get('title') or r['title'],'provenance':{**provenance,'track_artist_credit':credit}})
-                if (placement.edition_id,placement.recording_id,placement.disc,placement.position)!=(edition.pk,recording.pk,medium['position'],t['position']):
-                    raise SelectedPlacementError('Conflicting track mapping')
-            if credit and not placement.provenance.get('track_artist_credit') and 'artist' not in placement.manual_fields:
-                placement.provenance={**placement.provenance,'track_artist_credit':credit}
-                placement.save(update_fields=['provenance'])
-            if t['id']==choice['track_id'] and r['id']==choice['recording_id']:
-                if selected or (medium['position'],t['position'])!=(choice['disc'],choice['position']):
-                    raise SelectedPlacementError('Selected track position changed or is ambiguous. Review the edition again.')
-                selected=placement
-                selected_manifest=(medium,t)
-    if not selected:
-        raise SelectedPlacementError('Selected placement is no longer in release')
+    credit = release.get('artist-credit')
+    name = m.artist_credit(credit)
+    members = credit_comparison.members(credit)
+    album_row = unique_mapping(provider='musicbrainz', kind='album', external_id=group['id'])
+    edition_row = unique_mapping(provider='musicbrainz', kind='edition', external_id=release['id'])
+    if edition_row and not album_row:
+        raise SelectedPlacementError('Existing edition has no matching release group')
+    if edition_row:
+        album = Album.objects.select_for_update().filter(pk=album_row.entity_id).first()
+        edition = Edition.objects.select_for_update().filter(pk=edition_row.entity_id).first()
+        if not album or not edition or edition.album_id != album.pk or edition.local_state:
+            raise SelectedPlacementError('Existing edition belongs to a different album or requires review')
+        from .catalog_manifest import check_relations
+        # The migration's inherited album artist is a provisional display
+        # value only. Never replace a protected or actual release relation.
+        inherited=(edition.provenance.get('album_artist_source')=='historical_album_credit'
+                   and 'album_artist' not in edition.manual_fields)
+        check_relations([(None if inherited else edition.album_artist_id,
+                          edition.provenance.get('album_credit_members'),members)],'release')
+        if 'album_artist' not in edition.manual_fields:
+            if name and (not edition.album_artist_id or not edition.album_artist_credit
+                         or edition.provenance.get('album_artist_source') == 'historical_album_credit'):
+                edition.album_artist = artist(credit)
+                edition.album_artist_credit = name
+                edition.provenance = {**edition.provenance, 'album_artist_source': 'release_credit',
+                                      'album_credit_members': members}
+                edition.publication_dirty = True
+                edition.save(update_fields=['album_artist', 'album_artist_credit', 'provenance', 'publication_dirty'])
+            elif name and not members and edition.album_artist_id != artist(credit).pk:
+                raise SelectedPlacementError('Incomplete release credit needs catalog comparison')
+            elif (members and edition.album_artist_credit == name
+                  and 'album_credit_members' not in edition.provenance):
+                edition.provenance = {**edition.provenance, 'album_credit_members': members}
+                edition.save(update_fields=['provenance'])
+    else:
+        release_artist = artist(credit)
+        proof_of_release = {'source': 'validated release manifest', 'release': release['id']}
+        album = mapped('album', group['id'], Album, {
+            'title': group.get('title') or release['title'], 'artist': release_artist, 'provenance': provenance},
+            evidence=proof_of_release)
+        edition = mapped('edition', release['id'], Edition, {
+            'album': album, 'album_artist': release_artist, 'album_artist_credit': name,
+            'title': release['title'], 'date': edition_date, 'country': country,
+            'provenance': {**provenance, 'album_credit_members': members}}, evidence=proof_of_release)
+    selected, selected_manifest = register_tracks(release, choice, edition, bool(edition_row), provenance)
+    if automatic:
+        _, current = selected_manifest
+        # Existing catalog names may differ from the provider. Compare like
+        # roles before considering any already proven track/recording exception.
+        if (m.title_relation(selected.title, current.get('title') or current['recording']['title']) == 'version difference'
+                or m.title_relation(selected.recording.title, current['recording']['title']) == 'version difference'
+                or m.version_conflict(source_tags or {}, selected.title, selected.recording.title)):
+            raise SelectedPlacementError('Catalog version conflicts with the selected recording')
     if automatic and (choice.get('album_supported') or choice.get('shared_basis') in ('slot_disjoint','slot_mixed') or choice.get('whole_release_total') or choice.get('single_without_hit') or choice.get('short_track_exact')
                       or choice.get('repeated_guest') or choice.get('remix_exception') or choice.get('remix_relation') in ('remix hyphen','expanded credit','expanded initials')
+                      or choice.get('album_member_exception') or choice.get('album_hint_colon')
                       or choice.get('country_peers') or choice.get('structured_version_exception') or choice.get('release_event_date')):
         _, source_track = selected_manifest
         recording = selected.recording
@@ -1736,6 +1991,8 @@ def register(release,choice,*,automatic=False,remixers=(),source_tags=None):
         _, current_track = selected_manifest
         if (not choice.get('shared_resolution') or choice.get('slot_check') != 'unopposed'
                 or not routes.repeated_guest(source_tags or {}, current_track, current_track['recording'])
+                or not routes.saved_guest(source_tags or {}, choice['text'], selected.recording,
+                    credit_comparison.members(current_track['artist-credit']), selected)
                 or selected.title != current_track.get('title')
                 or selected.recording.title != current_track['recording']['title']):
             raise SelectedPlacementError('The credited recording or release title changed')
@@ -1758,6 +2015,10 @@ def register(release,choice,*,automatic=False,remixers=(),source_tags=None):
                 or selected.title!=title or selected.recording.title!=recording_title
                 or wording_proof(title,recording_title)!=choice.get('structured_version_proof')):
             raise SelectedPlacementError('Structured version wording changed')
+    if automatic and choice.get('album_member_exception'):
+        current = credit_comparison.album_member(source_tags or {},release)
+        if not current or current != choice.get('album_member'):
+            raise SelectedPlacementError('Album credit membership changed')
     if automatic and choice.get('credit_exception'):
         # This route depends on one precise release-track credit. An older
         # catalog credit or a protected edit must never be silently replaced.

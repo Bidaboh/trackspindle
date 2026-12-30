@@ -1,7 +1,6 @@
 """On-demand, read-only excerpt plots. No catalog or quality decisions."""
 import json
 import math
-import os
 import subprocess
 
 import numpy as np
@@ -12,9 +11,9 @@ from django.shortcuts import get_object_or_404
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 
-from . import duplicates, pcm, preview, retention, reviews
+from . import duplicates, pcm, preview, reviews
 from .configuration import effective, ROLES
-from .discovery import checked_path, observation_matches, signature
+from .discovery import checked_path
 from .models import Control, Location, Review
 
 FFT = 4096
@@ -117,10 +116,14 @@ def inspect(request, pk, kind, track=None):
         if kind == 'review':
             if not review_active(pk):
                 return error('Review closed or source scan in progress.')
-            review = get_object_or_404(Review, pk=pk, state='pending')
-            path = reviews.available(review, config)
-            if not path:
-                return reviews.missing(config)
+            review = Review.objects.filter(pk=pk, state='pending').first()
+            if review is None:
+                return error('Review closed. Refresh Reviews and reopen the item if it is still listed.')
+            source = reviews.available(review, config, verify=preview.review_candidate)
+            if not source:
+                reviews.begin_source_sweep()
+                return error('Review audio is missing or changed. A source scan is underway. '
+                             'Refresh Reviews when it finishes and reopen the review if still listed.')
         else:
             sources = (duplicates.eligible(config).filter(track_id=track) if kind == 'duplicate'
                        else Location.objects.filter(present=True, role__in=ROLES))
@@ -132,19 +135,23 @@ def inspect(request, pk, kind, track=None):
                 or request.POST.get('expected_signature') != loc.signature
             ):
                 return error('Catalog observation changed. Refresh the source before inspecting.')
-            path = checked_path(loc, config)
-            if not observation_matches(path.stat(), loc.signature, loc.portable_signature):
+            expected = loc.asset.sha256 if kind == 'duplicate' else None
+            connections.close_all()
+            try:
+                source = preview.CheckedAudio(checked_path(loc, config), expected, location=loc,
+                                              allow_observation=kind == 'file')
+            except (OSError, ValueError):
                 return error('Source changed. Reconcile before inspecting it.')
-        stamp = signature(path.stat())
-        connections.close_all()
-        if kind == 'duplicate' and retention.digest(path) != loc.asset.sha256:
-            return error('Retained audio changed. Reconcile before inspecting it.')
-        with path.open('rb') as stream:
-            fd = stream.fileno()
-            if signature(os.fstat(fd)) != stamp or path.resolve(strict=True) != path:
-                return error('Source changed. Reload the page.')
-            data = decode(fd, start, seconds, channel)
-            if signature(os.fstat(fd)) != stamp or signature(path.stat()) != stamp or path.resolve(strict=True) != path:
+        with source:
+            if kind == 'review':
+                connections.close_all()
+            data = decode(source.stream.fileno(), start, seconds, channel)
+            try:
+                source.check_current()
+            except (OSError, ValueError):
+                if kind == 'review':
+                    reviews.begin_source_sweep()
+                    return error('Review audio changed during inspection. Refresh Reviews after the source scan.')
                 return error('Audio changed during inspection. Reload the page.')
         if kind == 'review':
             if not review_active(pk):

@@ -1,0 +1,38 @@
+{% extends 'base.html' %}
+{% block page_title %}Review staged copies · {% endblock %}
+{% block content %}
+<div class="detail-page">
+  <h1>Review staged copies</h1>
+  <section class="detail-panel">
+    <h2 class="text-break">{{ plan.track.title }}</h2>
+    <p class="text-break">{{ plan.track.edition.title }} · Disc {{ plan.track.disc }} · Track {{ plan.track.position }}</p>
+    <p>Select the copies that need fresh metadata after a correction. Music Manager will check the original audio, its placement, quality and existing copies before setting anything aside.</p>
+    {% if plan.installed %}
+      <p>These permanent copies will stay in place.</p>
+      <ul>{% for role, location in plan.installed.items %}
+        <li class="text-break">{{ role|capfirst }} · {{ location.relative_path }}</li>
+      {% endfor %}</ul>
+    {% endif %}
+    <form method="post">
+      {% csrf_token %}
+      <input type="hidden" name="ticket" value="{{ ticket }}">
+      <fieldset>
+        <legend class="h5">Uninstalled copies</legend>
+        {% for role, stage in plan.journals.items %}
+          <label class="d-block mb-3">
+            <input type="checkbox" name="role" value="{{ role }}">
+            <strong>{{ role|capfirst }}</strong> · Prepared {{ stage.created_at|date:"DATETIME_FORMAT" }}
+            <span class="d-block detail-help text-break">Stage {{ stage.pk }} · {% if stage.state == 'cleaned' %}Redundant file already released. Its matching permanent copy will be checked.{% else %}{{ stage.details.relative }}{% endif %}</span>
+          </label>
+        {% endfor %}
+      </fieldset>
+      <p>Keep the original audio available. The job stays inactive until you choose <strong>Retry job</strong>. That retry prepares fresh metadata for the selected destinations.</p>
+      <p class="detail-help">Old staged files and their history are kept. System cleanup can release redundant copies after the job finishes and a permanent copy is verified.</p>
+      <div class="dashboard-actions">
+        <button class="dashboard-button dashboard-button-primary">Set aside selected copies</button>
+        <a class="dashboard-button" href="{{ back }}">Keep all copies</a>
+      </div>
+    </form>
+  </section>
+</div>
+{% endblock %}

@@ -16,4 +16,16 @@
     </table></div>
     <p class="detail-help">Queue sample: {% if estimate.sampled_at %}{{ estimate.sampled_at|date:'M j, H:i:s T' }}{% if not estimate.fresh %} · Stale; counts may have changed{% endif %}{% else %}Not collected yet{% endif %}. A zero-sample count is distinct from a kind not yet collected.</p>
   </details>
+  <details data-live-disclosure="manager-raw-stages">
+    <summary>Raw processing and identification time by stage</summary>
+    {% if runtime.raw_stages %}
+      <p class="detail-help">{{ runtime.raw_attempts }} finished raw attempts in this supervisor session, including waits, retries and failures. Each second counts once per worker. Workers can overlap. The mean includes only attempts that reached that stage. Queue time is excluded.</p>
+      <div class="table-responsive"><table class="table">
+        <thead><tr><th scope="col">Stage</th><th scope="col">Attempts</th><th scope="col">Total seconds</th><th scope="col">Mean seconds</th><th scope="col">Share of worker time</th></tr></thead>
+        <tbody>{% for stage in runtime.raw_stages %}
+          <tr><th scope="row">{{ stage.name }}</th><td>{{ stage.attempts }}</td><td>{{ stage.seconds }}</td><td>{{ stage.mean }}</td><td>{{ stage.percent }}%</td></tr>
+        {% endfor %}</tbody>
+      </table></div>
+    {% else %}<p>No completed raw attempt timings available for this session.</p>{% endif %}
+  </details>
 </section>

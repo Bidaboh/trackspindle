@@ -3,43 +3,63 @@
   if (!form) return;
   const result = document.getElementById('discogs-result');
   const buttons = form.querySelectorAll('[type=submit]');
+  const fields = ['artist', 'album', 'first', 'second', 'release'];
   let request, expiry, deadline = 0;
-  function clear() {
+  function invalidate() {
     request?.abort();
     request = null;
-    clearTimeout(expiry);
-    deadline = 0;
     result.replaceChildren();
-    form.elements.release.value = '';
     buttons.forEach(button => button.disabled = false);
   }
+  function clear() {
+    invalidate();
+    clearTimeout(expiry);
+    deadline = 0;
+    form.elements.release.value = '';
+  }
   async function load(action, page = 1) {
+    if (action === 'compare') invalidate();
+    else clear();
     const data = new FormData(form);
     data.set('action', action);
     data.set('page', page);
-    const id = data.get('release');
-    clear();
-    if (action === 'compare') form.elements.release.value = id;
     const current = request = new AbortController();
+    function stillCurrent() {
+      if (request !== current || current.signal.aborted || window.TrackSession.ended ||
+          !form.isConnected || !result.isConnected) return false;
+      if (Date.now() >= deadline) {
+        clear();
+        return false;
+      }
+      if (fields.some(key => form.elements.namedItem(key).value !== data.get(key))) {
+        invalidate();
+        return false;
+      }
+      return true;
+    }
     buttons.forEach(button => button.disabled = true);
     result.textContent = 'Looking up releases…';
+    clearTimeout(expiry);
     deadline = Date.now() + 3600000;
     expiry = setTimeout(clear, 3600000);
     try {
-      const response = await fetch(form.action, {method:'POST', body:data, cache:'no-store',
-        redirect:'error', signal:current.signal, credentials:'same-origin'});
+      const response = await window.TrackSession.preview(form.action, {body:data, signal:current.signal});
       if (!response.ok || response.headers.get('X-Music-Comparison') !== 'discogs') throw new Error();
       const fragment = await response.text();
-      if (request === current && Date.now() < deadline) result.innerHTML = fragment;
+      if (stillCurrent()) result.innerHTML = fragment;
     } catch {
-      if (request === current) result.textContent = 'Review unavailable. Reload to check the source and session.';
+      if (stillCurrent()) result.textContent = 'Review unavailable. Reload to check the source and session.';
     } finally {
-      if (request === current) buttons.forEach(button => button.disabled = false);
+      if (stillCurrent()) buttons.forEach(button => button.disabled = false);
     }
   }
-  form.addEventListener('input', event => {
+  function changed(event) {
     if (event.target.name === 'artist' || event.target.name === 'album') clear();
-  });
+    else if (fields.includes(event.target.name)) invalidate();
+  }
+  form.addEventListener('input', changed);
+  form.addEventListener('change', changed);
+  form.addEventListener('reset', clear);
   form.addEventListener('submit', event => {
     event.preventDefault();
     load(event.submitter?.value || 'search');

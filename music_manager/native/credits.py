@@ -1,5 +1,4 @@
 """Staff-requested ISRC comparisons. No identity, selection or output authority."""
-from datetime import timedelta
 import hashlib
 from http.client import HTTPException, HTTPSConnection
 import json
@@ -142,7 +141,7 @@ def preview(code):
     if data is None:
         return {'error': 'Credits.fm has no result for this ISRC.'}
     providers.observe(PROVIDER, 'ok', code=200)
-    expires = timezone.now() + timedelta(seconds=config['PROVIDER_CACHE_TTL_SECONDS'])
+    expires = providers.cache_expiry(config['PROVIDER_CACHE_TTL_SECONDS'])
     ProviderCache.objects.update_or_create(pk=key, defaults={
         'provider': PROVIDER, 'response': data, 'expires_at': expires})
     return {'data': data, 'cached': False, 'expires': expires}

@@ -69,9 +69,9 @@
 <label for="dn-profile">Share profile · example only</label>
 <select class="form-select" id="dn-profile" name="profile" {% if user.is_staff %}form="dn-editor"{% endif %}>{% for p in profiles %}<option {% if profile == p %}selected{% endif %}>{{ p }}</option>{% endfor %}</select>
 {% if not user.is_staff %}<button class="dashboard-button">Update examples</button></form>{% endif %}
-<p class="small">Fictional data. Highlighting shows changed components. Examples do not check the disk, collisions, ownership or publication eligibility. A local draft illustrates naming only.</p>
+<p class="small">These fictional examples use the current discovery exclusions. Highlighting shows changed components. Examples do not check the disk, collisions, ownership or publication eligibility. A local draft illustrates naming only.</p>
 <p role="status" data-progress class="small"></p>
 {% include 'native/naming_paths.html' %}
 </section></div></div>
-<script defer src="{% static 'naming.js' %}"></script>
+<script defer src="{% static 'naming.js' %}?v=rf1"></script>
 {% endblock %}

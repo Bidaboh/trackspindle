@@ -80,7 +80,7 @@ METRICS = [('editions', 'Editions'), ('artists', 'Artists'), ('tracks', 'Track p
 INTERVALS = [('auto', 'Automatic'), ('day', 'Day'), ('month', 'Month'), ('year', 'Year')]
 
 
-def growth(request, calendar, config):
+def growth(request, calendar, config, coverage_revision):
     query = request.GET
     today = timezone.now().astimezone(utc.utc).date()
     dates = calendar.data.get('days', {}) if calendar else {}
@@ -141,16 +141,20 @@ def growth(request, calendar, config):
     requested_scope = collection_stats.scope(config)
     samples = StatisticsDay.objects.filter(day__range=(start, end)).order_by('day')
     first_sample = None
+    first_changed = last_changed = False
     for sample in samples.iterator():
         if metric not in sample.data:
             continue
+        last_changed = metric in ('complete', 'retained') and (
+            sample.data.get('scope') != requested_scope or sample.data.get('root_revision') != coverage_revision)
         if first_sample is None:
             first_sample = sample
+            first_changed = last_changed
         row = bucket(sample.day.isoformat())
         row['samples'] += 1
         row['measured'] = sample.data.get(metric)
         row['observed'] = sample.day.isoformat()
-        row['changed'] = metric in ('complete', 'retained') and sample.data.get('scope') != requested_scope
+        row['changed'] = last_changed
 
     # Fill ordinary short calendar ranges for visible gaps. Longer, explicitly
     # fine-grained ranges remain sparse rather than allocating millions of dates.
@@ -194,6 +198,7 @@ def growth(request, calendar, config):
                    added=fmt(sum(r['added'] for r in rows)) if calendar else '—',
                    inferred=fmt(sum(r['inferred'] for r in rows)) if calendar else '—',
                    registered=fmt(sum(r['assets'] for r in rows)) if calendar else '—',
-                   scope_warning=any(r['changed'] for r in rows) or bool(first_sample and metric in ('complete', 'retained') and first_sample.data.get('scope') != requested_scope),
+                   first_changed=first_changed, last_changed=last_changed,
+                   scope_warning=first_changed or any(r['changed'] for r in rows),
                    no_samples=not observed, has_growth=bool(calendar or observed))
     return context

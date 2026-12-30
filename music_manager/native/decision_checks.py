@@ -5,8 +5,35 @@ from math import isfinite
 MAX_SHARED_RECORDINGS = 12
 
 
+def recording_conflict(proof):
+    """Keep contradictory observations disqualifying, including in older saved proofs."""
+    fields = ('detail_status','duration_lookup','duration_observations','variants','browse_audit')
+    if not isinstance(proof,dict) or any(not isinstance(proof.get(k,{}),dict) for k in fields):
+        return True
+    if any('conflict' in proof.get(k,{}).values() for k in ('detail_status','duration_lookup')):
+        return True
+    for observation in proof.get('duration_observations',{}).values():
+        if not isinstance(observation,dict):
+            return True
+        nested = observation.get('release_observations',[])
+        if (observation.get('verification') in ('metadata_conflict','duration_conflict')
+                or observation.get('release_agreement') is False or not isinstance(nested,list)
+                or any(not isinstance(row,dict) or not row.get('metadata_match')
+                       or not row.get('duration_match') for row in nested)):
+            return True
+        separate = observation.get('independent_recording_ms')
+        if separate is not None and separate != observation.get('recording_ms'):
+            return True
+    return (any(not isinstance(v,dict) or v.get('status')=='conflict'
+                for v in proof.get('variants',{}).values())
+            or any(not isinstance(v,dict) or v.get('conflict')
+                   for v in proof.get('browse_audit',{}).values()))
+
+
 def timing_supported(proof, *, maximum=250, advantage=1000):
     """Same inclusive boundaries for registration and historical comparisons."""
+    if recording_conflict(proof):
+        return False
     rows = proof['rows']
     target = proof['target']
     chosen = rows[target]
@@ -23,7 +50,7 @@ def mixed_competitor_timing(proof):
     target = proof.get('target')
     chosen = rows.get(target, {})
     slots = proof.get('slots', {})
-    if (not 2 <= len(rows) <= MAX_SHARED_RECORDINGS
+    if (recording_conflict(proof) or not 2 <= len(rows) <= MAX_SHARED_RECORDINGS
             or set(rows) != set(proof.get('detail_status', {}))
             or any(v != 'complete' for v in proof['detail_status'].values())
             or proof.get('delayed') or proof.get('over_budget') or proof.get('catalog_conflict')
@@ -62,7 +89,7 @@ def timing_change(proof, expected, maximum, advantage):
     target = proof.get('target')
     if not target or not isinstance(rows, dict) or not isinstance(proof.get('slots'), dict):
         return 'Unavailable'
-    if (not expected or set(expected) != set(rows) or target not in rows
+    if (recording_conflict(proof) or not expected or set(expected) != set(rows) or target not in rows
             or not 2 <= len(rows) <= MAX_SHARED_RECORDINGS or proof.get('delayed') or proof.get('over_budget')
             or any(not isinstance(r, dict) or not measured(r.get('delta'))
                    or r.get('isrc') not in ('Exact','Missing','Disjoint','Invalid','Overlapping')
@@ -86,6 +113,43 @@ def score_trial(score, tied, minimum):
     return 'Tied leaders' if tied else 'Proposed leader'
 
 
+
+GATE_VERSION = 2
+GATE_FIELDS = (
+    'local_track_id','title_relation','version_conflict','assessment','explicit_ids','placement_match','edition_match',
+    'track_id','release_id','credit_exception','incomplete_artist_ids','album_member_exception','album_hint_colon',
+    'domestic_equivalent','whole_release_total','short_track_exact','single_without_hit','remix_exception',
+    'structured_version_exception','isrc_set_match','isrc_corroborated','explicit_recording','acoustic_class',
+    'shared_resolution','acoustic_block',
+)
+REPORT_FIELDS = ('release','focus','incomplete','tied','competing','rank','isolated','collisions',
+                 'order_breaks','coverage','margin','separation','country_resolved','excluded_by')
+
+
+def profile_inputs(facts):
+    """Reject incomplete projections instead of treating absent exceptions as false."""
+    if not isinstance(facts, dict) or facts.get('version') != GATE_VERSION:
+        return None
+    try:
+        option, source, summary = facts['option'], facts['data'], facts['summary']
+        if (not set(GATE_FIELDS) <= option.keys()
+                or not {'recording','edition','position'} <= option['assessment'].keys()
+                or not isinstance(summary['editions'], list)):
+            return None
+        for report in summary['editions']:
+            if report != {'release':'other','incomplete':True} and not set(REPORT_FIELDS) <= report.keys():
+                return None
+        flags = (option['structured_version_exception'],option['filename_conflicts'],
+                 source['filename']['conflicts'],source['identifiers']['invalid'],
+                 source['disc_evidence']['incomplete'],source['disc_evidence']['skipped'],
+                 summary['incomplete'],summary['conflicts'],summary['context_limited'])
+        if not all(type(flag) is bool for flag in flags):
+            return None
+    except (KeyError, AttributeError, TypeError):
+        return None
+    return dict(option=option, data=source, summary=summary)
+
+
 def profile_trial(snapshot, legacy, profile, automatic):
     """Replay a fixed proposal only. Never interpret a missing gate as permission."""
     from . import identification_policy as policy
@@ -93,7 +157,7 @@ def profile_trial(snapshot, legacy, profile, automatic):
         if not legacy:
             return 'Unavailable', 'No saved profile inputs.', None
         # Old gates have no original policy. Do not supply invented settings.
-        return 'Partial history', 'Profile inputs exist without original settings or decision stage.', None
+        return 'Unavailable', 'Historical profile inputs lack the original settings or decision stage.', None
     if not isinstance(snapshot, dict) or snapshot.get('version') != 1:
         return 'Unavailable', 'Unsupported snapshot version.', None
     stage = snapshot.get('stage')
@@ -106,7 +170,9 @@ def profile_trial(snapshot, legacy, profile, automatic):
     if stage != ('passed' if automatic else 'profile'):
         return 'Unavailable', 'Decision stage is inconsistent.', None
     settings = snapshot.get('settings')
-    gates = snapshot.get('gates')
+    gates = profile_inputs(snapshot.get('gates'))
+    if gates is None:
+        return 'Unavailable', 'This history lacks complete versioned profile inputs.', None
     placement = snapshot.get('placement')
     if (not isinstance(settings, dict) or not isinstance(gates, dict)
             or not isinstance(placement, (tuple,list)) or not placement
@@ -125,22 +191,6 @@ def profile_trial(snapshot, legacy, profile, automatic):
             if type(settings[k]) is not int or not low <= settings[k] <= high:
                 raise ValueError
         if settings['IDENTIFY_PROFILE'] not in policy.CHOICES['IDENTIFY_PROFILE']:
-            raise ValueError
-        option = gates['option']
-        if not {'local_track_id','title_relation','version_conflict','filename_conflicts',
-                'placement_match','edition_match','track_id','release_id','credit_exception',
-                'incomplete_artist_ids','remix_exception','isrc_set_match','isrc_corroborated',
-                'explicit_recording','acoustic_class','shared_resolution','acoustic_block'} <= option.keys():
-            raise ValueError
-        if not isinstance(gates['summary']['editions'], list):
-            raise ValueError
-        source = gates['data']
-        if any(type(v) is not bool for v in (source['filename']['conflicts'],source['identifiers']['invalid'],
-                                             source['disc_evidence']['incomplete'],source['disc_evidence']['skipped'])):
-            raise ValueError
-        if not {'recording','edition','position'} <= gates['option']['assessment'].keys():
-            raise ValueError
-        if not {'editions','incomplete','conflicts','context_limited'} <= gates['summary'].keys():
             raise ValueError
         original = policy.review_reason(settings, **gates)
         proposed = policy.review_reason({**settings,'IDENTIFY_PROFILE':profile}, **gates)
@@ -196,6 +246,8 @@ def combined_trial(facts, timing, profile, *, album_screen=False):
     if any(not proof.get(key) or proof[key] != lead.get(field) for key,field in
            (('target','recording_id'), ('release','release_id'), ('track','track_id'))):
         return 'No linked placement'
+    if recording_conflict(proof):
+        return 'Incomplete or conflicting evidence'
     if proof.get('resolved'):
         return 'Already resolved recording'
     if lead.get('slot_check') != 'unopposed':
@@ -240,6 +292,8 @@ def combined_trial(facts, timing, profile, *, album_screen=False):
 
 def album_timing(proof, release_delta):
     """Only for a separately corroborated album. Never used by the ordinary timing rule."""
+    if recording_conflict(proof):
+        return ''
     rows = proof['rows']
     target = proof['target']
     chosen = rows[target]

@@ -69,8 +69,16 @@
         <dt>Signed in as</dt><dd>{{ user.username }}</dd>
         <dt>Display timezone</dt><dd>{% if values %}{{ values.TIMEZONE }}{% else %}{{ config.TIMEZONE }}{% endif %}</dd>
         <dt>Workers{% if config.ADAPTIVE_WORKERS %} · maximum{% endif %}</dt><dd>{% if values %}{{ values.NUMBER_OF_WORKERS }}{% else %}{{ config.NUMBER_OF_WORKERS }}{% endif %}</dd>
+        <dt>Allowed job types</dt><dd>{{ job_policy.allowed|join:", "|default:"None" }}</dd>
+        <dt>Paused job types</dt><dd>{{ job_policy.paused|join:", "|default:"None" }}</dd>
         {% for name,path in paths %}<dt>{{ name }}</dt><dd><code>{{ path }}</code></dd>{% endfor %}
       </dl>
+      {% if not job_policy.allowed %}
+        <p class="alert alert-warning">All job types are paused. Starting allows inventory and scheduling, but workers cannot claim any jobs.</p>
+      {% elif job_policy.adoption_paused %}
+        <p class="alert alert-warning">Library adoption is paused. If the initial inventory finds music to adopt, other job types must wait until that work finishes.</p>
+      {% endif %}
+      {% if step == 'start' %}<p>Starting keeps these job type settings. <a href="{% url 'workers' %}">Review in Worker Manager</a></p>{% endif %}
       <p class="si-notice">{% if config.MEDIA_WRITE_ENABLED %}<strong>Media writes enabled.</strong> Eligible jobs can install files when the mount permits writing.{% else %}<strong>Read-only media.</strong> Processing does not enable media writes.{% endif %} Mount permissions remain unchanged.</p>
       {% if step == 'start' %}
         {% if blocker %}<p class="alert alert-warning" role="alert">{{ blocker }} <a href="{% url 'workers' %}">Worker Manager</a> · <a href="{% url 'database' %}">Database</a></p>{% endif %}

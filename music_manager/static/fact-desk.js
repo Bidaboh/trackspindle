@@ -51,6 +51,7 @@
       row.removeAttribute('data-blank');
       row.querySelectorAll('input,textarea').forEach(control => {control.value = '';});
       button.before(row);
+      row.dispatchEvent(new Event('input', {bubbles:true}));
       row.querySelector('input,textarea').focus();
     });
   });
@@ -72,14 +73,14 @@
   }
   let dirty = false;
   editor.addEventListener('input', () => {dirty = true;});
+  editor.addEventListener('change', () => {dirty = true;});
   window.addEventListener('beforeunload', event => {
-    if (dirty) {
+    if (dirty && !window.TrackSession?.ended) {
       event.preventDefault();
       event.returnValue = true;
     }
   });
-  document.addEventListener('submit', event => {
-    if (event.target.closest('#action-confirmation') &&
-        event.target.querySelector('[name=action][value=edit]')) dirty = false;
+  document.addEventListener('trackspindle:approved', event => {
+    if (event.detail.source === editor) dirty = false;
   });
 })();

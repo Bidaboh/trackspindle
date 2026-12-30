@@ -7,6 +7,21 @@ from django.utils.crypto import salted_hmac
 
 register = template.Library()
 
+
+def page_generation(user, session_key):
+    """A comparison marker only. The cookie and current permissions still authorize."""
+    if not session_key or not user.is_authenticated or not user.is_active:
+        return ''
+    return salted_hmac('trackspindle.live.page.v1',
+        f'{user.pk}:{user.is_staff}:{user.is_superuser}:{session_key}', algorithm='sha256').hexdigest()
+
+
+@register.simple_tag(takes_context=True)
+def live_page(context):
+    request = context.get('request')
+    return page_generation(request.user, request.session.session_key) if request else ''
+
+
 # Route name, existing section key and display label.
 SECTIONS = {
     'dashboard': ('dashboard', 'Dashboard'),

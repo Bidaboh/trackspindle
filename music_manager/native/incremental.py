@@ -51,19 +51,42 @@ def is_protected(relative, protection):
             parent = parent.rpartition('/')[0]
     return False
 
+
+def blocked_directory(root,folder):
+    """Confirm ENOTDIR inside a readable, canonical library root.
+    Never convert a root failure or an unconfirmed traversal error to absence.
+    """
+    if not folder.is_relative_to(root) or '..' in folder.parts or folder==root:
+        return False
+    with retention.open_directory(root) as opened:
+        parent=root
+        for component in folder.relative_to(root).parts:
+            parent=parent/component
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                return os.path.samestat(os.fstat(opened),root.lstat()) and root.resolve(strict=True)==root
+    return False
+
+
+def walk_error(root,error):
+    # A directory can turn into a file after os.walk listed its parent.
+    if isinstance(error,NotADirectoryError) and error.filename and blocked_directory(root,Path(error.filename)):
+        return
+    raise error
+
+
 def inspect_path(root,relative,patterns):
-    rel=Path(relative)
-    if rel.is_absolute() or '..' in rel.parts or not rel.parts:
-        raise ValueError('Unsafe recorded permanent path')
-    if any(discovery.excluded(p,patterns) for p in rel.parts) or rel.suffix.casefold() not in discovery.AUDIO_SUFFIXES:
+    if discovery.excluded_path(relative,patterns):
         return None,'excluded'
-    path=root/rel
+    path=root/relative
     try:
         if path.resolve(strict=True)!=path:return None,'unsafe'
         info=path.lstat()
         return (info,'') if stat.S_ISREG(info.st_mode) else (None,'unsafe')
     except FileNotFoundError:
         return None,'missing'
+    except NotADirectoryError:
+        if blocked_directory(root,path.parent):return None,'unsafe'
+        raise
     # Permission, IO and mount errors abort the scan, never imply absence.
 
 
@@ -74,7 +97,7 @@ def info_for(root,relative,patterns):
 def root_for(config,role):
     root=Path(config[ROLES[role]])
     if not root.is_dir() or root.resolve(strict=True)!=root:
-        raise ValueError('Missing or unsafe permanent root: '+str(root))
+        raise ValueError(f'Missing or unsafe {role} root: {root}')
     return root
 
 def apply(role,root,relatives,config,patterns,scan_id,stop,allow_missing=False):
@@ -111,13 +134,14 @@ def apply(role,root,relatives,config,patterns,scan_id,stop,allow_missing=False):
                 pass
         return changed
 
-def inventory(root,patterns,stop):
+def inventory(root,patterns,stop,*,role='permanent'):
     """Yield batches including directory-only traversal work for responsiveness."""
-    def fail(exc):raise exc
+    def fail(exc):walk_error(root,exc)
+    inventory_names = discovery.InventoryNames(role, root)
     batch=[];visited=0
     for folder,dirs,names in os.walk(root,followlinks=False,onerror=fail):
         if stop.is_set():return
-        dirs[:]=[d for d in dirs if not discovery.excluded(d,patterns) and not (Path(folder)/d).is_symlink()]
+        dirs[:] = inventory_names.directories(folder, dirs, patterns)
         visited+=1
         for name in names:
             if stop.is_set():return
@@ -125,12 +149,15 @@ def inventory(root,patterns,stop):
             if not discovery.excluded(name,patterns) and Path(name).suffix.casefold() in discovery.AUDIO_SUFFIXES:
                 relative=(Path(folder)/name).relative_to(root).as_posix()
                 info=info_for(root,relative,patterns)
-                if info is not None:batch.append((relative,info))
+                if info is not None and inventory_names.readable(folder, name):
+                    batch.append((relative,info))
             if len(batch)>=BATCH or visited>=BATCH:
                 yield batch;batch=[];visited=0
         if visited>=BATCH:
             yield batch;batch=[];visited=0
     if batch or visited:yield batch
+    if not stop.is_set():
+        inventory_names.require_complete()
 
 def run(config,stop,event):
     """Report logical observations and actual elapsed time including waits."""
@@ -157,12 +184,12 @@ def run(config,stop,event):
 
 
 def _run(config,stop):
-    patterns=[p.strip() for p in config['DISCOVERY_EXCLUDE_GLOBS'].split(',') if p.strip()]
+    patterns=discovery.exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
     scan_id=uuid.uuid4()
     examined=changed=0
     for role in ROLES_TO_SCAN:
         root=root_for(config,role)
-        for entries in inventory(root,patterns,stop):
+        for entries in inventory(root,patterns,stop,role=role):
             if stop.is_set():return
             keys={discovery.path_key(role,root,r):(r,info) for r,info in entries}
             known=Location.objects.only('id','path_key','present','signature','portable_signature').in_bulk(keys,field_name='path_key')

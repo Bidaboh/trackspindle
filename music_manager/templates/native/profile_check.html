@@ -1,6 +1,6 @@
 {% if check.total %}
 <details class="small">
-  <summary>Last source check · {{ check.compatible }} of {{ check.total }} compatible</summary>
+  <summary>{% if check.basis == 'recorded_before_recovery' %}Recorded before recovery{% else %}Last source check{% endif %} · {{ check.compatible }} of {{ check.total }} compatible</summary>
   <ul>
     {% for group in check.groups %}
     <li>{% if group.blocked %}<strong>Incompatible · </strong>{% endif %}

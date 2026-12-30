@@ -1,6 +1,8 @@
 """Pace exact aggregates and publish only complete library snapshots."""
 from datetime import datetime, timedelta, timezone as utc
 from time import monotonic
+from uuid import uuid4
+from .configuration import effective
 
 from django.db import transaction
 from django.db.models import Count, Sum, Min, Q
@@ -8,7 +10,7 @@ from django.db.models.functions import TruncDate
 from django.utils import timezone
 
 from . import identification_stats, audio_stats, collection_stats, composition, operational_stats
-from .models import (Artist, Attempt, AudioAsset, Edition, Job, Location, ProviderCache,
+from .models import (Control, Artist, Attempt, AudioAsset, Edition, Job, Location, ProviderCache,
                      Publication, Review, Statistics, StatisticsDay, StatisticsDirty, Track)
 
 
@@ -118,18 +120,59 @@ def health(state, index=0, **extra):
         'state': state, 'completed': index, 'total': len(STEPS), **extra}})
 
 
+SCOPES = {'audio': audio_stats.scope, 'coverage': collection_stats.scope}
+ROOT_KEYS = {name:'roots_' + name for name in SCOPES}
+ROOT_CHECK_SECONDS = 30
+
+
+class ChangedRoots(Exception):
+    """The counts are still useful except for the named path-dependent phases."""
+
+
+def record_root_change(keys):
+    """Caller holds Control. Keep a change and its reversal distinguishable."""
+    keys = set(keys)
+    if not keys.intersection(audio_stats.STORAGE_ROOTS.values()):
+        return
+    changed = ['audio']
+    if keys.intersection(('PRE_SHARE_DIRECTORY_PATH', 'JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH')):
+        changed.append('coverage')
+    for name in changed:
+        Statistics.objects.update_or_create(pk=ROOT_KEYS[name], defaults={'data':{'revision':uuid4().hex}})
+
+
+def root_revision(name):
+    return Statistics.objects.filter(pk=ROOT_KEYS[name]).values_list('data__revision',flat=True).first()
+
+
+def root_revisions(readings=None):
+    """Missing markers are the original generation, before the first folder change."""
+    if readings is None:
+        readings = Statistics.objects.in_bulk(ROOT_KEYS.values())
+    return {name:readings[key].data.get('revision') if key in readings else None
+            for name,key in ROOT_KEYS.items()}
+
+
 @transaction.atomic
-def publish_snapshot(snapshot):
+def publish_snapshot(snapshot, revisions):
     # Keep growing calendars out of the library row read by other pages.
     data = snapshot.copy()
     calendar = data.pop('calendar')
     row, _ = Statistics.objects.update_or_create(pk='library', defaults={'data': data})
     Statistics.objects.update_or_create(pk='registration_calendar', defaults={'data': calendar})
+    # Serialize the potentially large payloads first. Roll them back together
+    # on drift and never publish a daily observation for superseded folders.
+    Control.objects.select_for_update().get(pk=1)
+    config = effective()
+    changed = [name for name, scope in SCOPES.items() if
+               data[name]['scope'] != scope(config) or revisions[name] != root_revision(name)]
+    if changed:
+        raise ChangedRoots(*changed)
     coverage = data['coverage']
     daily = {key: data[key] for key in ('artists', 'editions', 'tracks', 'assets', 'asset_bytes', 'published_editions')}
     daily.update(complete=coverage['complete'],
                  retained=coverage['genuine'] + coverage['inconclusive'],
-                 scope=coverage['scope'])
+                 scope=coverage['scope'], root_revision=revisions['coverage'])
     day = row.refreshed_at.astimezone(utc.utc).date()
     StatisticsDay.objects.update_or_create(day=day, defaults={'recorded_at': row.refreshed_at, 'data': daily})
     return row
@@ -142,6 +185,10 @@ class Collector:
         self.completed = None
         # Never trust persisted counts for reuse after a restart or restore.
         self.previous = {}
+        self.revisions = {}
+        self.published_scope = None
+        self.published_revisions = {}
+        self.next_root_check = 0
         self.loaded = False
         self.started = None
         self.reset()
@@ -161,7 +208,12 @@ class Collector:
             return False
         if self.busy_since is not None and now - self.busy_since < config['STATISTICS_BUSY_DELAY_SECONDS']:
             return False
+        return self.collection_due(config) or now >= self.next_root_check
+
+    def collection_due(self, config):
         if not self.loaded or self.index or not self.completed:
+            return True
+        if self.published_scope != audio_stats.scope(config):
             return True
         # A future snapshot after restore or clock adjustment must not stall collection.
         age = (timezone.now() - self.completed).total_seconds()
@@ -170,6 +222,14 @@ class Collector:
     def collect_step(self, config):
         model = SOURCES[self.index]
         source = model if isinstance(model, str) else model._meta.model_name
+        if source in SCOPES:
+            revision = root_revision(source)
+            if self.revisions.get(source) != revision:
+                self.previous.pop(source, None)
+                if source == 'audio':
+                    self.audio_pass = None
+                    self.audio_seconds = 0
+            self.revisions[source] = revision
         if source == 'audio' and self.audio_pass is not None:
             # Do not clear any invalidations raised since the first page.
             if audio_stats.scope(self.audio_pass.config) == audio_stats.scope(config):
@@ -217,12 +277,28 @@ class Collector:
 
     def tick(self, config):
         if not self.loaded:
-            self.completed = Statistics.objects.filter(pk='library').values_list(
-                'refreshed_at', flat=True).first()
+            previous = Statistics.objects.filter(pk='library').values_list(
+                'refreshed_at', 'data__audio__scope', 'data__coverage__scope',
+                'data__audio__root_revision', 'data__coverage__root_revision').first()
+            revisions = root_revisions()
+            if (previous and previous[1] == audio_stats.scope(config)
+                    and previous[2] == collection_stats.scope(config)
+                    and previous[3] == revisions['audio']
+                    and previous[4] == revisions['coverage']):
+                self.completed, self.published_scope = previous[:2]
+                self.published_revisions = revisions
+                self.next_root_check = monotonic() + ROOT_CHECK_SECONDS
             health('Waiting for next collection')
             self.loaded = True
         if not self.due(config):
             return
+        if not self.collection_due(config):
+            # Run behind the supervisor's maintenance gate. An A–B–A
+            # change has the same paths but cannot reuse the old reading.
+            if self.published_revisions == root_revisions():
+                self.next_root_check = monotonic() + ROOT_CHECK_SECONDS
+                return
+            self.completed = None
         if self.index == 0:
             self.started = monotonic()
             self.data = {'started_at': timezone.now().isoformat(), 'timings': []}
@@ -259,10 +335,23 @@ class Collector:
                 return
             self.data['count_seconds'] = round(sum(row['seconds'] for row in self.data['timings']), 3)
             self.data['collection_seconds'] = round(monotonic() - self.started, 1)
-            row = publish_snapshot(self.data)
+            for name in SCOPES:
+                self.data[name] = {**self.data[name], 'root_revision': self.revisions[name]}
+            row = publish_snapshot(self.data, self.revisions)
+            self.published_scope = self.data['audio']['scope']
+            self.published_revisions = self.revisions.copy()
+            self.next_root_check = monotonic() + ROOT_CHECK_SECONDS
             self.completed = row.refreshed_at
             health('Complete', len(STEPS))
             self.reset()
+        except ChangedRoots as drift:
+            # Re-enter the paced collector. Reuse every unaffected phase unless
+            # its normal dirty flag or age independently requires a fresh read.
+            for source in drift.args:
+                self.previous.pop(source, None)
+            self.completed = None
+            self.reset()
+            health('Folders changed. Refreshing affected counts')
         except Exception as exc:
             self.previous.clear()
             failed = self.index

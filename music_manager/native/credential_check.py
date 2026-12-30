@@ -49,6 +49,8 @@ def check(provider, value, user_key):
         body = b'{"items":[{"ref":"check","isrc":"USRC17607839"}]}'
     client = HTTPSConnection(host, timeout=timeout)
     try:
+        # Honor shared pacing, but never request a lookup reservation. A
+        # credential that passed this probe has not yet been committed.
         delay = providers.reserve(provider, interval)
         if delay:
             raise ValidationError(f'Check delayed. Try again in {math.ceil(delay)} seconds.', code='delay')
@@ -57,7 +59,7 @@ def check(provider, value, user_key):
         with client.getresponse() as response:
             code = response.status
             if code != 200:
-                providers.http_status(provider, code, response.getheader('Retry-After'))
+                providers.http_status(provider, code, response.getheader('Retry-After'), endpoint='credential')
                 if code in (401, 403):
                     raise ValidationError('Authorization denied. Check the credential and account permissions.', code='denied')
                 if code == 400 and provider == 'acoustid':
@@ -72,11 +74,11 @@ def check(provider, value, user_key):
     except providers.ProviderWait:
         raise ValidationError('The provider requested a delay. See System for the next request time.', code='delay') from None
     except (ValueError, RecursionError, OverflowError):
-        providers.observe(provider, 'authorization unconfirmed')
+        providers.observe(provider, 'authorization unconfirmed', endpoint='credential')
         raise ValidationError('The response did not confirm access. Check your key and try again.', code='unconfirmed') from None
     except (HTTPException, OSError):
-        providers.observe(provider, 'unavailable')
+        providers.observe(provider, 'unavailable', endpoint='credential')
         raise ValidationError('Could not reach the provider securely. Try again later.', code='unconfirmed') from None
     finally:
         client.close()
-    providers.observe(provider, 'ok', code=200)
+    providers.observe(provider, 'ok', code=200, endpoint='credential')

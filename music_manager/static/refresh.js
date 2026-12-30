@@ -38,7 +38,7 @@
       }
     };
   }
-  function mount({target, read, interval, topics=null, adaptive=false, holdable=true, block=()=>'', first=interval, timeoutMs=20000}) {
+  function mount({target, read, interval, topics=null, adaptive=false, holdable=true, block=()=>'', first=interval, timeoutMs=20000, catchupMs=0}) {
     const box = document.createElement('div');
     box.className = 'lr-strip';
     box.innerHTML = '<div><strong></strong><span class="visually-hidden" role="status" aria-atomic="true"></span><small aria-live="off"></small></div>';
@@ -78,7 +78,7 @@
     const apply = button('Show changes', () => run(true,true));
     let timer, active, generation=0, delay=interval, held=false, stopped=false;
     let failed=false, pending='', checked='', displayed=stamp(), manual=false, again=false;
-    const reason = () => held ? 'View held. Processing is unchanged.' :
+    const reason = () => revoked ? 'Session changed · reload to continue' : held ? 'View held. Processing is unchanged.' :
       protectedView() ? 'Updates on hold during review' : block();
     function render() {
       const why = reason();
@@ -100,32 +100,46 @@
         if (hold) hold.hidden=true;
       }
     }
-    let streaming=false, dirty=false, nextRead=0, revoked=false;
+    let streaming=false, dirty=false, nextRead=0, revoked=window.TrackSession.ended;
     function schedule(ms) {
       clearTimeout(timer);
       if (document.hidden || stopped || held || revoked) return;
-      if (streaming && !dirty && !failed && ms>0) return;
+      if (streaming && !dirty && !failed && ms>0) {
+        // Keep one timer, replaceable by the next notification. A deferred
+        // read must be reissued even when no further notifications arrive.
+        if (pending) ms=Math.min(15000,Math.max(5000,interval));
+        else if (catchupMs) ms=catchupMs;
+        else return;
+      }
       timer=setTimeout(run,ms);
     }
-    if (topics) document.addEventListener('trackspindle:push',event=>{
+    // Server invalidations and local time gates share the same single-flight
+    // read. A notification during a read reserves one follow-up, never a loop.
+    function requestChange() {
+      if (dirty || held || stopped || revoked || document.hidden) return;
+      dirty=true;
+      if (!active) schedule(Math.max(0,nextRead-performance.now()));
+    }
+    const interested=typeof topics==='function' ? topics : topic=>topics.includes(topic);
+    document.addEventListener('trackspindle:push',event=>{
       const update=event.detail;
       if (update.topics.includes('session')) {
         revoked=true;
+        dirty=again=false;
         invalidate();
         failed=true;
         render();
         return;
       }
+      if (!topics || revoked) return;
       const first=!streaming;
       streaming=update.connected;
       if (!streaming) {
         if (!active) schedule(interval);
         return;
       }
-      if (!first && !update.topics.includes('resync') && !update.topics.some(t=>topics.includes(t))) return;
-      if (dirty) return;
-      dirty=true;
-      if (!active) schedule(Math.max(0,nextRead-performance.now()));
+      if (!first && !update.topics.includes('resync') && !update.topics.some(interested)) return;
+      requestChange();
     });
     function invalidate() {
       generation++;
@@ -172,7 +186,7 @@
         active=null;
         manual=false;
         render();
-        schedule(again ? 0 : streaming && dirty && !failed ? Math.max(0,nextRead-performance.now()) : delay);
+        schedule(again ? 0 : dirty && !failed ? Math.max(0,nextRead-performance.now()) : delay);
         again=false;
       }
     }
@@ -186,7 +200,7 @@
     window.addEventListener('online',()=>{delay=interval;wake();});
     render();
     schedule(first);
-    return {wake,render,invalidate,box};
+    return {wake,render,invalidate,requestChange,box};
   }
   window.TrackRefresh={mount,stamp,protectedView,reading,anchor};
 })();
@@ -197,7 +211,7 @@
   if (!panel) return;
   const {mount,reading}=window.TrackRefresh;
   async function read(signal) {
-    const response=await fetch(location.href,{signal,cache:'no-store',redirect:'error',credentials:'same-origin'});
+    const response=await window.TrackSession.read(location.href,{signal,cache:'no-store',redirect:'error',credentials:'same-origin'});
     if (!response.ok || !response.headers.get('content-type')?.includes('text/html')) throw Error();
     const next=new DOMParser().parseFromString(await response.text(),'text/html').getElementById('retry-progress');
     if (!next || next.dataset.requestId!==panel.dataset.requestId) throw Error();

@@ -25,10 +25,11 @@ from .models import Statistics
 ACTIVE = ('queued','running')
 KINDS = {'changed':'Observation changed', 'content_changed':'File bytes changed',
          'returned':'File returned', 'missing':'Missing', 'unsafe':'Unsafe or non-file path',
+         'managed_excluded':'Discovery skipped a managed path. Ownership was preserved.',
          'excluded':'Excluded by settings', 'root_changed':'Previous directory'}
 FILTERS = {'unresolved':'Unresolved', 'attention':'Needs attention', 'missing':'Missing',
            'absent':'All unavailable', 'all':'All current directories',
-           'previous':'Previous directories', 'history':'Change history'}
+           'previous':'Previous directories', 'exclusions':'Exclusion warnings', 'history':'Change history'}
 
 
 def configured(config):
@@ -129,10 +130,13 @@ def findings(request):
         return render(request, 'native/library_operations.html', operations)
     filters = {'view': mode, 'role': role, 'q': query, 'location': focus, 'size': page_size(request.GET)}
     history=PermanentChange.objects.filter(location__in=locations)
-    if mode=='history':
+    if mode in ('history','exclusions'):
+        if mode=='exclusions':history=history.filter(kind='managed_excluded')
         context=library_page(request, history.select_related('location').defer('location__observed_tags'), ('-pk',), filters)
         page=context['page']
-        for item in page:item.label=KINDS.get(item.kind,item.kind)
+        for item in page:
+            item.label=KINDS.get(item.kind,item.kind)
+            item.previous_root=item.location.root!=config[ROLES[item.location.role]]
     else:
         rows=(locations.exclude(configured(config)) if mode=='previous' else locations.filter(configured(config)))
         rows=rows.select_related('track').only(
@@ -157,9 +161,12 @@ def findings(request):
                      state='pending').values_list('job_id','pk'))
         latest=latest_changes(ids)
         preview_offers=catalog_preview_offers(page, config)
+        patterns=discovery.exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
         for loc in page:
-            loc.preview_available=loc.pk in preview_offers
             loc.previous_root=loc.root!=config[ROLES[loc.role]]
+            loc.exclusion_conflict=(loc.present and loc.managed and not loc.previous_root
+                                    and discovery.excluded_path(loc.relative_path,patterns))
+            loc.preview_available=loc.pk in preview_offers
             loc.adoption=jobs.get(loc.pk) if loc.present and not loc.previous_root else None
             if loc.adoption:loc.pending_review=reviews.get(loc.adoption.pk)
             item=latest.get(loc.pk)
@@ -231,10 +238,9 @@ def explain_row(loc, entry, asset, config, latest, protections):
     if not loc.previous_root:
         loc.protected_path = incremental.is_protected(loc.relative_path, protections[loc.role])
         rel = Path(loc.relative_path)
-        patterns = [part.strip() for part in config['DISCOVERY_EXCLUDE_GLOBS'].split(',') if part.strip()]
+        patterns = discovery.exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
         loc.excluded_path = (rel.is_absolute() or '..' in rel.parts or not rel.parts
-                             or rel.suffix.casefold() not in discovery.AUDIO_SUFFIXES
-                             or any(discovery.excluded(part, patterns) for part in rel.parts))
+                             or discovery.excluded_path(rel,patterns))
     loc.byte_match = bool(asset and asset.sha256 and loc.asset_id == asset.pk)
     loc.different_bytes = bool(asset and asset.sha256 and loc.asset_id and loc.asset.sha256
                                and loc.asset_id != asset.pk)
@@ -318,9 +324,12 @@ def observation(loc):
 @login_required
 @require_POST
 def request_check(request,pk):
+    from .restore_dispatch import staff_allowed
     if not request.user.is_staff:return HttpResponseForbidden()
     with transaction.atomic():
         control=Control.objects.select_for_update().get(pk=1)
+        if not staff_allowed(request.user.pk):
+            return HttpResponseForbidden('Access or restore status changed. Reload the library.')
         if issue:=blocker(control):return HttpResponse(issue,status=409)
         loc=get_object_or_404(Location.objects.filter(configured(effective())),pk=pk)
         if str(loc.generation)!=request.POST.get('generation') or str(int(loc.present))!=request.POST.get('present'):
@@ -358,7 +367,7 @@ def check(event,config,stop):
         raise ValueError('The configured directory or recorded path changed.')
     if incremental.is_protected(relative,incremental.protected(role,root)):
         raise ValueError('Resolve the outstanding file operation in System first.')
-    patterns=[p.strip() for p in config['DISCOVERY_EXCLUDE_GLOBS'].split(',') if p.strip()]
+    patterns=discovery.exclusion_patterns(config['DISCOVERY_EXCLUDE_GLOBS'])
     info,reason=incremental.inspect_path(root,relative,patterns)
     expected=loc.asset.sha256 if loc.asset_id else Job.objects.filter(kind='adopt',location=loc,
         generation=loc.generation).values_list('result__analysis__sha256',flat=True).first()
@@ -373,13 +382,21 @@ def check(event,config,stop):
     if stop.is_set():raise InterruptedError()
     with transaction.atomic():
         control=Control.objects.select_for_update().get(pk=1)
+        from .restore_dispatch import staff_allowed
+        if not staff_allowed(event.details.get('actor'),config):
+            raise ValueError('Administrator access, settings or restore status changed during the check.')
         if issue:=blocker(control,event.pk):raise ValueError(issue)
+        from .association_guard import fence
+        fence()
         locked=Location.objects.select_for_update().get(pk=loc.pk)
         if observation(locked)!=snapshot:raise ValueError('Catalog changed during comparison.')
         if stop.is_set():raise InterruptedError()
         if info is None:
             discovery.mark_absent(Location.objects.filter(pk=loc.pk),{loc.pk:reason})
-            result=KINDS[reason]+'. No audio was modified.'
+            if locked.managed and reason=='excluded':
+                result='Discovery excludes this path. No file was checked. Ownership was preserved. Review the discovery exclusions and check again.'
+            else:
+                result=KINDS[reason]+'. No audio was modified.'
         else:
             changed=different or not loc.present or not discovery.observation_matches(info,loc.signature,loc.portable_signature)
             discovery.observe(role,root,relative,info,uuid.uuid4(),0,blocking_adoption=True,content_changed=different)

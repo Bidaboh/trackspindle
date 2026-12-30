@@ -8,7 +8,7 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_safe
 
-from . import audio_stats, collection_reports, collection_stats
+from . import audio_stats, collection_reports, collection_stats, statistics
 from .configuration import effective
 from .models import Location, Statistics, ProviderLimit, Track
 from .providers import NAMES
@@ -253,7 +253,7 @@ def publications(records):
     return dict(rows=rows, headings=[s.replace('_', ' ').capitalize() for s in extra])
 
 
-def collection(readings, interval):
+def collection(readings, interval, pending):
     snapshot = readings.get('library')
     error = readings.get('library_last_error')
     health = readings.get('library_health')
@@ -263,8 +263,14 @@ def collection(readings, interval):
             and (not snapshot or health.refreshed_at > snapshot.refreshed_at)
             and (not failed or health.refreshed_at > error.refreshed_at))
     now = timezone.now()
-    due = snapshot.refreshed_at + timedelta(seconds=interval) if snapshot else None
     future = bool(snapshot and snapshot.refreshed_at > now)
+    due = None
+    if snapshot and not future and not pending:
+        try:
+            due = timezone.localtime(snapshot.refreshed_at + timedelta(seconds=interval))
+        except OverflowError:
+            # Still show elapsed status when a calendar deadline cannot be rendered.
+            pass
     if busy:
         status = 'Updating statistics' if snapshot else 'First collection'
     elif failed:
@@ -273,7 +279,9 @@ def collection(readings, interval):
         status = 'Awaiting first collection'
     elif future:
         status = 'Check snapshot time'
-    elif now >= due:
+    elif pending:
+        status = 'Folder counts pending refresh'
+    elif (now - snapshot.refreshed_at).total_seconds() >= interval:
         status = 'Collection due'
     else:
         status = 'Snapshot available'
@@ -325,7 +333,7 @@ def storage_report(data, config):
              percentage(r['size'], total), f"{100 * r['size'] / (total or 1):.6f}%")
             for label, r in sorted(formats.items(), key=lambda item: -item[1]['size'])]
     roles = []
-    if data['audio']['scope'] == audio_stats.scope(config):
+    if data.get('audio', {}).get('scope') == audio_stats.scope(config):
         for key in [*audio_stats.STORAGE_ROOTS, 'combined']:
             r = storage['roles'][key]
             label = {'combined': 'Across roles', 'hold': 'Review hold'}.get(key, key.capitalize())
@@ -392,17 +400,29 @@ def index(request):
     if tab not in dict(TABS):
         tab = 'library'
     staff = request.user.is_staff
-    keys = ['library', 'library_health', 'library_last_error']
+    keys = ['library', 'library_health', 'library_last_error', *statistics.ROOT_KEYS.values()]
     if tab == 'growth':
         keys.append('registration_calendar')
     if staff and tab == 'storage':
         keys.append('worker_storage')
-    readings = Statistics.objects.in_bulk(keys)
-    snapshot = readings.get('library')
-    data = snapshot.data if snapshot else {}
     config = effective()
+    # Read both revisions in the same statement as the last complete
+    # snapshot. Never modify that reading or the dated growth history.
+    readings = Statistics.objects.in_bulk(keys)
+    revisions = statistics.root_revisions(readings)
+    snapshot = readings.get('library')
+    data = snapshot.data.copy() if snapshot else {}
+    pending = set()
+    for name, scope in statistics.SCOPES.items():
+        phase = data.get(name)
+        if phase and (phase.get('scope') != scope(config)
+                      or phase.get('root_revision') != revisions[name]):
+            pending.add(name)
+            data.pop(name)
     context = dict(section='statistics', tab=tab, tabs=TABS, snapshot=snapshot, stats=data,
-                   staff=staff, collector=collection(readings, config['STATISTICS_REFRESH_SECONDS']))
+                   invalid_statistics_interval=config.get('invalid_statistics_interval'),
+                   staff=staff, pending_folders=pending,
+                   collector=collection(readings, config['STATISTICS_REFRESH_SECONDS'], pending))
     if tab in ('library', 'quality'):
         locations = distribution(data.get('locations'), 'role', 'Present locations by role',
                                  'Recorded paths. One asset can appear in several locations.',
@@ -422,7 +442,8 @@ def index(request):
     elif tab == 'composition':
         context.update(collection_reports.composition(data, config))
     elif tab == 'growth':
-        context.update(collection_reports.growth(request, readings.get('registration_calendar'), config))
+        context.update(collection_reports.growth(request, readings.get('registration_calendar'),
+                                                 config, revisions['coverage']))
     elif tab == 'audio':
         context.update(audio_context(data, config, request.GET.get('scope')))
     elif tab == 'identification' and data.get('identification'):

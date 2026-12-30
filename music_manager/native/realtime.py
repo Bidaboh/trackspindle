@@ -22,6 +22,7 @@ from django.utils import timezone
 from . import live_counts, operations, queue
 from .models import Control, Statistics, Worker
 from .processing_display import processing_status
+from .templatetags.orientation import page_generation
 
 log = logging.getLogger('gunicorn.error')
 TOPICS = frozenset(('counts','jobs','workers','control','reviews','metadata','auth','retry',
@@ -63,7 +64,7 @@ def identity(key):
         if not user or not user.is_active or not constant_time_compare(
                 session.get(auth.HASH_SESSION_KEY, ''), user.get_session_auth_hash()):
             return None
-        return user.pk, bool(user.is_staff)
+        return user.pk, bool(user.is_staff), page_generation(user, key)
     finally:
         connections.close_all()
 
@@ -234,10 +235,15 @@ class Hub:
             principal = await asyncio.to_thread(identity, key) if key else None
         except Exception:
             principal = None
-        if not principal or not self.online:
+        # Compare the page marker before accepting or queuing any snapshot.
+        # Never add identifiers to notification topics, URLs or payloads.
+        protocol = 'trackspindle.' + principal[2] if principal else ''
+        offered = scope.get('subprotocols') or []
+        if (not principal or not self.online or len(offered) != 1
+                or not constant_time_compare(offered[0], protocol)):
             await send({'type':'websocket.close','code':1008})
             return
-        await send({'type':'websocket.accept'})
+        await send({'type':'websocket.accept', 'subprotocol':protocol})
         peer = Peer()
         self.peers.add(peer)
         code = 1011

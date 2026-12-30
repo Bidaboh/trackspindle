@@ -53,7 +53,7 @@
   {% for chart in tags %}
     <section class="detail-panel">
       <h2>{{ chart.title }}</h2>
-      <p class="detail-help">Up to 20 labels across {{ chart.known }} {{ chart.unit }} with selected metadata. Multiple labels can apply, so shares can exceed 100% in total.</p>
+      <p class="detail-help">Up to 20 labels across {{ chart.known }} {{ chart.unit }} with at least one usable selected label. Multiple labels can apply, so shares can exceed 100% in total.</p>
       <ul class="se-series se-scroll">
         {% for row in chart.rows %}
           <li class="se-bar"><span>{{ row.label }}</span><span class="se-track" aria-hidden="true"><i style="width:{{ row.width }}"></i></span><strong>{{ row.count }}</strong><span class="se-share">{{ row.percent }}</span></li>

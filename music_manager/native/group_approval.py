@@ -1,14 +1,14 @@
 """Release Desk. Only an explicit, signed set of placements can be committed."""
 from collections import Counter, defaultdict
 from hashlib import sha256
+from itertools import groupby
 import json
 from urllib.parse import urlencode
 from uuid import UUID
 
-from django.contrib.auth import get_user_model
 from django.core import signing
 from django.db import transaction
-from django.db.models import Count, Exists, OuterRef
+from django.db.models import Count, Exists, OuterRef, Q, Subquery
 from django.db.models.fields.json import KT
 from django.http import HttpResponseForbidden, QueryDict
 from django.shortcuts import redirect, render
@@ -19,7 +19,7 @@ from . import acoustid, identity, review_comparison, reviews
 from .configuration import effective
 from .pagination import page as keyset_page
 from .library_browse import library_page, page_size
-from .models import (Control, Event, Job, Location, MaintenanceEvent, Review,
+from .models import (Control, Event, Job, Location, MaintenanceEvent, ProviderCache, Review,
                      ReviewCandidate, ReviewDecision)
 
 LIMIT = 25
@@ -68,22 +68,32 @@ def paused(control):
     return ''
 
 
-def position_map(matches, filters, selected):
+def position_map(matches, filters, selected, revision):
     # Count files, even when several providers or searches repeat a suggestion.
+    # Text extraction also excludes JSON null. Keep historical counts for
+    # navigation, reserving overlap notices for bound, active suggestions.
+    matches = matches.alias(bound_key=KT('evidence__review_binding'),
+                            manifest=KT('evidence__manifest_key'))
+    bound = Q(bound_key__gt='',manifest__gt='',review__job__state='review')
+    if revision:
+        bound &= Q(manifest=revision)
     groups = matches.annotate(d=KT('evidence__disc'), t=KT('evidence__position')).values(
-        'd', 't').annotate(files=Count('review_id', distinct=True)).order_by()
+        'd', 't').annotate(files=Count('review_id', distinct=True),
+                          current=Count('review_id', distinct=True, filter=bound)).order_by()
     counts = {}
+    current = {}
     for group in groups:
         key = position({'disc': group['d'], 'position': group['t']})
         if key:
             counts[key] = group['files']
+            current[key] = group['current']
     discs = defaultdict(list)
     for (disc, track), count in sorted(counts.items()):
         slot = f'{disc}-{track}'
         url = '?' + urlencode(dict(filters, slot=slot)) + '#directory'
         discs[disc].append(dict(track=track, count=count, url=url, slot=slot,
                                 active=selected == slot))
-    return dict(discs), counts
+    return dict(discs), current
 
 
 def location_state(loc):
@@ -118,103 +128,308 @@ def tracklist(config, release):
     try:
         manifest = identity.release_detail(config, release, cache_only=True)
     except (ValueError, OSError):
-        return {}
+        return {}, None
     if not manifest:
-        return {}
-    return {f"{m['position']}-{t['position']}": (t['id'], t['recording']['id'])
-            for m in sorted(manifest['media'], key=lambda m: m['position'])
-            for t in sorted(m['tracks'], key=lambda t: t['position'])}
+        return {}, None
+    slots = {f"{m['position']}-{t['position']}": (t['id'], t['recording']['id'])
+             for m in sorted(manifest['media'], key=lambda m: m['position'])
+             for t in sorted(m['tracks'], key=lambda t: t['position'])}
+    return slots, identity.manifest_key(manifest)
 
 
-def recommend(row, scores, roster):
-    """Display-only ranking. Require independent corroboration for bulk selection."""
-    strong = []
-    acoustic = {mid for mid, score in scores.items() if score >= .8}
-    for c in row.options:
-        ev = c.evidence
-        c.acoustic_conflict = bool(acoustic - {ev.get('recording_id')})
-        c.roster_conflict = bool(roster and roster.get(c.coord) != (ev.get('track_id'), ev.get('recording_id')))
-        c.warning |= c.acoustic_conflict or c.roster_conflict
-        fields = set(ev.get('matched_fields') or ())
-        c.support = (4 * int('tracknumber' in fields) + 2 * int('discnumber' in fields)
-                     + 4 * int('title' in fields) + 2 * int('artist' in fields)
-                     + 5 * int(bool(ev.get('placement_match'))) + 3 * int(bool(ev.get('recording_match')))
-                     + 3 * int((c.acoustic_score or 0) >= .8)
-                     + 2 * int(c.delta is not None and c.delta <= 2000)
-                     - len(c.conflicts) - len(ev.get('filename_conflicts') or ())
-                     - 4 * int(c.acoustic_conflict or c.roster_conflict))
-        if (c.allowed and roster and not c.warning and ev.get('eligible')
-                and c.delta is not None and c.delta <= 2000
-                and {'title', 'artist', 'tracknumber', 'discnumber'} <= fields):
-            strong.append(c)
-    ranked = sorted((c for c in row.options if c.allowed), key=lambda c: -c.support)
-    row.suggestion = None
-    if ranked and ranked[0].support > 0 and (len(ranked) == 1 or ranked[0].support > ranked[1].support):
-        row.suggestion = ranked[0]
-    row.strong = bool(len(strong) == 1 and row.suggestion is strong[0])
-    row.warning = row.suggestion.warning if row.suggestion else any(c.warning for c in row.options)
-    if row.suggestion:
-        best = row.suggestion
-        row.concerns = list(best.conflicts)
+def preload_group_evidence(rows):
+    """Read just the saved policy and acoustic observations for this page."""
+    from types import SimpleNamespace
+    from .diagnostics import review_inputs
+    from .models import Evidence
+
+    def valid(pk):
+        return type(pk) is int and 0<pk<2**63
+
+    def load(query, *, extra=False):
+        prefix='payload__extra__' if extra else 'payload__'
+        context=prefix+'album_context__'
+        group_keys=('acoustic_enabled','acoustic_minimum','acoustic_status','replay_policy')
+        # Avoid fetching large local match lists, graphs or provider comparisons.
+        metadata=('review','attempt','keys','base','local','album_from_local','policy') if extra else ()
+        fields=['payload__'+k for k in metadata]
+        projected=query.annotate(has_context=Q(**{prefix+'has_key':'album_context'}),
+                                 has_audio=Q(**{prefix+'has_key':'acoustid'}))
+        for entry in projected.values('pk','job_id','kind','has_context','has_audio',
+                                      *fields,prefix+'acoustid',*(context+k for k in group_keys)):
+            subset={}
+            if entry['has_audio']:
+                subset['acoustid']=entry[prefix+'acoustid']
+            if entry['has_context']:
+                subset['album_context']={k:entry[context+k] for k in group_keys if entry[context+k] is not None}
+            if extra:
+                data={k:entry['payload__'+k] for k in metadata}
+                keys=data['keys']
+                if not isinstance(keys,list) or not all(isinstance(k,str) for k in keys):
+                    continue
+                data['keys']=[k for k in keys if k in ('acoustid','album_context')]
+                data['extra']=subset
+            else:
+                data=subset
+            saved[entry['pk']]=SimpleNamespace(job_id=entry['job_id'],kind=entry['kind'],payload=data)
+
+    saved={}
+    references=[(r.diagnostic or {}).get('review_evidence') for r in rows]
+    ids={ref['record'] for ref in references if isinstance(ref,dict) and valid(ref.get('record'))}
+    load(Evidence.objects.filter(kind='review_analysis',pk__in=ids),extra=True)
+    ids={record.payload[key] for record in saved.values() for key in ('base','local')
+         if valid(record.payload.get(key))}
+    load(Evidence.objects.filter(kind__in=['audio_analysis_v2','local_identity'],pk__in=ids))
+    for row in rows:
+        analysis,_,policy,_=review_inputs(row,preloaded=saved)
+        summary,result=acoustid.saved_summary(analysis,policy)
+        row.acoustic_summary=summary
+        row.acoustic_unknown=not summary['policy_known'] and summary['enabled'] is not False
+        row.qualifying_recordings=frozenset(result['hits'])
+
+
+def eligible(candidate,row,config,revision):
+    """Approval eligibility never depends on display ranking or acoustic support."""
+    evidence=candidate.evidence
+    return bool(not row.block and isinstance(evidence,dict) and complete(evidence)
+                and isinstance(evidence.get('manifest_key'),str) and evidence['manifest_key']
+                and (not revision or evidence['manifest_key']==revision)
+                and identity.review_bound(config,row.job.result.get('analysis') or {},evidence))
+
+
+def placement(candidate):
+    ev=candidate.evidence
+    return (ev.get('release_id'),ev.get('manifest_key'),position(ev),
+            ev.get('track_id'),ev.get('recording_id'))
+
+
+def decorate(candidate,row,roster,config,revision,*,counts=None,details=True):
+    """Display only. Explicit searches can have run with different acoustic settings."""
+    if not hasattr(row,'acoustic_summary'):
+        preload_group_evidence([row])
+    ev=candidate.evidence
+    if details:
+        candidate.allowed=eligible(candidate,row,config,revision)
+    coord=position(ev)
+    candidate.coord=f'{coord[0]}-{coord[1]}' if coord else ''
+    candidate.shared=bool(candidate.allowed and counts and counts.get(coord,0)>1)
+    hits=row.qualifying_recordings
+    mid=ev.get('recording_id')
+    candidate.acoustic_conflict=bool(hits and (len(hits)>1 or mid not in hits))
+    candidate.roster_conflict=bool(roster and roster.get(candidate.coord)!=(ev.get('track_id'),mid))
+    # A recorded lookup flag is historical. Derive competition once, from
+    # the pinned attempt. Leave all original evidence intact for inspection.
+    try:
+        if ev.get('recording_conflict'):
+            candidate.evidence={**ev,'recording_conflict':False}
+        review_comparison.explain(candidate,row.job.result.get('analysis') or {},
+                                  row.acoustic_summary['scores'],details=details)
+    finally:
+        candidate.evidence=ev
+    extra=[]
+    if ev.get('slot_check') in ('contested','incompatible'):
+        extra.append('Competing position')
+    if ev.get('placement_conflict') or ev.get('explicit_recording_conflict'):
+        extra.append('Placement identifiers')
+    if ev.get('identifier_disagreement') and not ev.get('code_conflict'):
+        extra.append('Conflicting identifier evidence')
+    candidate.conflicts.extend(extra)
+    candidate.extra_checks.extend(extra)
+    candidate.warning=bool(candidate.conflicts or candidate.unverified_fields or ev.get('filename_conflicts')
+                           or candidate.acoustic_conflict or candidate.roster_conflict)
+    fields=set(ev.get('matched_fields') or ())
+    timed=type(candidate.delta) in (int,float) and 0<=candidate.delta<=2000
+    candidate.support=(4*int('tracknumber' in fields)+2*int('discnumber' in fields)
+                       +4*int('title' in fields)+2*int('artist' in fields)
+                       +5*int(bool(ev.get('placement_match')))+3*int(bool(ev.get('recording_match')))
+                       +3*int(len(hits)==1 and mid in hits)+2*int(timed)
+                       -len(candidate.conflicts)-len(candidate.unverified_fields)-len(ev.get('filename_conflicts') or ())
+                       -4*int(candidate.acoustic_conflict or candidate.roster_conflict))
+    required={'title','artist','discnumber','tracknumber'}
+    agreements={label for label,_,_,status in candidate.comparison if status in ('Matches','Equivalent credit')}
+    text=ev.get('text') or {}
+    candidate.strong=bool(candidate.allowed and roster and revision and not candidate.warning
+        and (text.get('discnumber'),text.get('tracknumber'))==(str(coord[0]),str(coord[1]))
+        and timed and required<=fields and all(review_comparison.FIELDS[k] in agreements for k in required)
+        and not (row.acoustic_unknown and row.acoustic_summary['scores']))
+    return candidate
+
+
+def material(candidate):
+    """Compare claims and contradictions, excluding search method, rank and worker gates."""
+    ev=candidate.evidence
+    return (ev.get('text'),candidate.delta,ev.get('release_track_delta_ms'),ev.get('provider_recording_delta_ms'),
+            frozenset(ev.get('matched_fields') or ()),frozenset(review_comparison.warning_labels(candidate)),
+            ev.get('identifiers') or {},ev.get('identifier_values') or {},
+            bool(ev.get('recording_match')),bool(ev.get('placement_match')),candidate.strong)
+
+
+def recommend(row,candidates,roster,config,revision,*,counts=None):
+    """Stream comparisons in placement order, retaining only the leading record and tie state."""
+    if not hasattr(row,'acoustic_summary'):
+        preload_group_evidence([row])
+    row.record_count=row.allowed_count=row.placement_count=0
+    row.shared=row.warning=row.conflicting_evidence=False
+    row.concerns=[]
+    row.suggestion=None
+    best=None
+    previous_slot=None
+    competing_slot=False
+    strong=0
+    tied=False
+    for _,records in groupby(candidates,key=placement):
+        leader=reference=None
+        conflict=False
+        for candidate in records:
+            row.record_count+=1
+            candidate.allowed=eligible(candidate,row,config,revision)
+            if not candidate.allowed:
+                continue
+            row.allowed_count+=1
+            decorate(candidate,row,roster,config,revision,counts=counts,details=False)
+            row.warning |= candidate.warning
+            row.shared |= candidate.shared
+            if leader is not None and not conflict:
+                if reference is None:
+                    reference=material(leader)
+                conflict=reference!=material(candidate)
+            if leader is None or (candidate.support,-candidate.pk)>(leader.support,-leader.pk):
+                leader=candidate
+        if not leader:
+            continue
+        row.placement_count+=1
+        row.conflicting_evidence |= conflict
+        strong+=int(leader.strong and not conflict)
+        if not best or leader.support>best.support:
+            best=leader
+            competing_slot=previous_slot==leader.coord
+            tied=False
+        else:
+            competing_slot |= best.coord==leader.coord
+            if leader.support==best.support:
+                tied=True
+        previous_slot=leader.coord
+    row.multiple=row.placement_count>1
+    if best and best.support>0 and not tied:
+        row.suggestion=best
+        row.warning=best.warning
+        row.concerns=list(best.conflicts)
+        row.concerns.extend('Unverified · '+name for name in best.unverified_fields)
         if best.evidence.get('filename_conflicts'):
             row.concerns.append('Filename')
         if best.acoustic_conflict:
             row.concerns.append('AcoustID recording')
         if best.roster_conflict:
             row.concerns.append('Release tracklist')
-    row.tracks = sorted(ranked, key=lambda c: (position(c.evidence), c.pk))
+        if competing_slot:
+            row.warning=True
+            row.concerns.append('Competing placements at this position')
+    if row.conflicting_evidence:
+        row.warning=True
+        row.concerns.append('Comparisons for the same placement disagree')
+    row.strong=bool(row.suggestion and row.suggestion.strong and strong==1 and not row.warning)
 
 
-def prepare(rows, release, *, counts=None, lock=False, roster=None):
+def candidate_versions(rows):
+    # Every append takes the review lock. One indexed lookup covers all
+    # releases and options for the review without scanning the history.
+    latest = ReviewCandidate.objects.filter(review_id=OuterRef('pk')).order_by('-pk')
+    cases = Review.objects.filter(pk__in=[r.pk for r in rows]).annotate(
+        last_candidate=Subquery(latest.values('pk')[:1]))
+    return {pk:last or 0 for pk,last in cases.values_list('pk','last_candidate')}
+
+
+def case_state(row, versions, revision):
+    job = row.job
+    loc = job.location
+    row.block = ''
+    unavailable = (not loc or not loc.present or loc.generation != job.generation
+                   or loc.signature != job.signature)
+    if job.state != 'review' or job.step != 'identity_review' or row.state != 'pending':
+        row.block = 'This file is no longer awaiting identification. Reload Reviews.'
+    elif unavailable and (job.kind == 'adopt' or
+                          not (row.held_location and row.held_location.present or job.result.get('track_id'))):
+        row.block = 'Source changed or unavailable. Open Review Audio.'
+    row.stamp = digest([reviews.version(row, job), row.state, row.reason,
+                        job.kind, job.step, job.state, job.signature, job.generation,
+                        job.result, location_state(loc), location_state(row.held_location),
+                        versions.get(row.pk), revision])
+
+
+def describe_row(row):
+    loc = row.job.location
+    row.folder, _, row.filename = (loc.relative_path if loc else '').rpartition('/')
+    row.filename = row.filename or str(row.pk)
+    analysis = row.job.result.get('analysis') or {}
+    tags = review_comparison.visible_tags(analysis)
+    row.source = {k: identity.first(tags, k) for k in ('artist', 'title', 'discnumber', 'tracknumber')}
+    row.technical = analysis.get('technical') or {}
+    # Stale evidence alone does not prevent a fresh staff lookup.
+    row.can_search = not row.block and bool(analysis)
+
+
+def prepare(request, rows, release, config, revision, filters, *, counts, roster):
+    versions = candidate_versions(rows)
+    option_signer = signing.Signer(salt=salt(request,release,'options'))
+    settings_stamp = digest(config)
+    preload_group_evidence(rows)
+    order = ['evidence__'+k for k in (
+        'release_id','disc','position','manifest_key','track_id','recording_id')]
     candidates = ReviewCandidate.objects.filter(
         review_id__in=[r.pk for r in rows], evidence__release_id=release)
-    if lock:
-        candidates = candidates.select_for_update()
-    grouped = defaultdict(list)
-    for candidate in candidates.order_by(*review_comparison.RANKING):
-        grouped[candidate.review_id].append(candidate)
-
-    counts = counts or {}
-    for row in rows:
-        job = row.job
-        loc = job.location
-        row.folder, _, row.filename = (loc.relative_path if loc else '').rpartition('/')
-        row.filename = row.filename or str(row.pk)
-        row.block = ''
-        unavailable = (not loc or not loc.present or loc.generation != job.generation
-                       or loc.signature != job.signature)
-        if job.state != 'review':
-            row.block = 'Job changed. Reload Reviews.'
-        elif unavailable and (job.kind == 'adopt' or
-                              not (row.held_location_id or job.result.get('track_id'))):
-            row.block = 'Source changed or unavailable. Open Review Audio.'
-        analysis = job.result.get('analysis') or {}
-        tags = review_comparison.visible_tags(analysis)
-        row.source = {k: identity.first(tags, k) for k in ('artist', 'title', 'discnumber', 'tracknumber')}
-        row.technical = analysis.get('technical') or {}
-        scores = acoustid.evidence(analysis.get('acoustid'))['scores']
-        row.options = grouped[row.pk]
-        placements = set()
+    stream = candidates.order_by('review_id',*order,'pk').iterator(chunk_size=32)
+    # Keep just one placement comparison and a brief sample per case in memory.
+    # Repeated searches remain available individually on the evidence pages.
+    groups = groupby(stream, key=lambda c:c.review_id)
+    group_id, records = next(groups,(None,()))
+    for row in sorted(rows,key=lambda r:r.pk):
+        case_state(row, versions, revision)
+        describe_row(row)
+        sample = []
+        first = None
+        pinned = None
+        def brief():
+            nonlocal first,pinned
+            for candidate in records:
+                if first is None:
+                    first = candidate
+                yield candidate
+                if (candidate.allowed and len(sample)<3 and
+                        all(placement(candidate)!=placement(c) for c in sample)):
+                    sample.append(candidate)
+                if (filters.get('slot') and getattr(candidate,'coord',None)==filters['slot']
+                        and (pinned is None or candidate.support>pinned.support)):
+                    pinned = candidate
+        recommend(row, brief() if group_id==row.pk else (), roster, config, revision, counts=counts)
+        if group_id==row.pk:
+            group_id, records = next(groups,(None,()))
+        if not row.block and not row.allowed_count:
+            row.block = 'Search for this release again in Review Audio to confirm the current tracklist.'
+        params = QueryDict(urlencode(dict(filters, options=str(row.pk))), mutable=True)
+        for key in ('cursor','siblings_cursor'):
+            if request.GET.get(key):
+                params[key] = request.GET[key][:4096]
+        row.expanded = request.GET.get('options') == str(row.pk)
+        if row.expanded:
+            params['options_cursor'] = request.GET.get('options_cursor','')[:4096]
+            row.option_page = keyset_page(candidates.filter(review_id=row.pk),request,('-pk',),
+                size=12,param='options_cursor',query_params=params)
+            sample = list(row.option_page)
+        elif not sample and first:
+            sample = [first]
+        if pinned and pinned not in sample:
+            sample.insert(0,pinned)
+        # Always expose the suggestion, including on subsequent evidence pages.
+        if row.suggestion and row.suggestion not in sample:
+            sample.insert(0,row.suggestion)
+        row.options = sample
+        if not row.expanded and row.record_count>len(sample):
+            row.more_options = '?' + params.urlencode()
         for candidate in row.options:
-            review_comparison.explain(candidate, analysis, scores)
-            candidate.warning = bool(candidate.conflicts or candidate.evidence.get('filename_conflicts'))
-            valid = complete(candidate.evidence)
-            candidate.allowed = not row.block and valid
-            keys = review_comparison.PROVIDER_KEYS + review_comparison.POSITIONS
-            placements.add(tuple(candidate.evidence[k] for k in keys) if valid else candidate.pk)
-            coord = position(candidate.evidence)
-            candidate.shared = counts.get(coord, 0) > 1
-            candidate.coord = ''
-            if coord:
-                candidate.coord = f'{coord[0]}-{coord[1]}'
-        recommend(row, scores, roster)
-        row.placement_count = len(placements)
-        row.multiple = row.placement_count > 1
-        row.stamp = digest([reviews.version(row, job), row.state, row.reason,
-                            job.kind, job.step, job.state, job.signature, job.generation,
-                            job.result, location_state(loc), location_state(row.held_location),
-                            [(c.pk, c.score, c.evidence) for c in row.options]])
-        row.shared = any(c.shared for c in row.options)
+            decorate(candidate,row,roster,config,revision,counts=counts)
+        row.tracks = sorted((c for c in row.options if c.allowed),
+                            key=lambda c:(position(c.evidence),c.pk))
+        row.option_stamp = option_signer.signature(row.stamp+settings_stamp)
 
 
 def folder_scope(release, origin):
@@ -265,20 +480,32 @@ def directory(request, release):
     selected = position(dict(zip(('disc', 'position'), parts))) if len(parts) == 2 else None
     slot = f'{selected[0]}-{selected[1]}' if selected else ''
     ctx.update(clear_slot='?' + urlencode(filters) + '#directory', slot=slot)
-    discs, counts = position_map(matches, filters, slot)
+    config = effective()
+    roster, revision = tracklist(config, release)
+    fragment = request.headers.get('X-Group-Options') == '1'
+    discs, counts = position_map(matches, filters, slot, revision)
     if selected:
         matches = matches.annotate(d=KT('evidence__disc'), t=KT('evidence__position')).filter(
             d=parts[0], t=parts[1])
         filters['slot'] = slot
     qs = Review.objects.filter(state='pending', pk__in=matches.values('review_id')).select_related(
         'job__location', 'held_location')
+    if fragment:
+        try:
+            selected_id = UUID(request.GET.get('options','')[:64])
+        except ValueError:
+            return reviews.conflict('Reload Group Approval to see current evidence.')
+        row = qs.filter(pk=selected_id).first()
+        if not row or blocked:
+            return reviews.conflict('Reload Group Approval to see current evidence.')
+        prepare(request,[row],release,config,revision,filters,counts=counts,roster=roster)
+        ctx.update(row=row,token=request.user.is_staff and not row.block)
+        return render(request,'native/group_options.html',ctx)
     ctx.update(library_page(request, qs, ('-created_at', 'pk'), filters))
     rows = list(ctx['page'])
     if ctx['origin'] and not blocked:
         ctx.update(folder_context(request, release, ctx['origin'], filters))
-    config = effective()
-    roster = tracklist(config, release)
-    prepare(rows, release, counts=counts, roster=roster)
+    prepare(request,rows,release,config,revision,filters,counts=counts,roster=roster)
     ctx.update(roster=roster, strong_count=sum(r.strong for r in rows))
     first = next((c for row in rows for c in row.options), None)
     if not first:
@@ -286,7 +513,7 @@ def directory(request, release):
             review__state='pending', evidence__release_id=release).first()
         if first:
             review_comparison.explain(first, {}, {})
-    eligible = {str(r.pk): r.stamp for r in rows if any(c.allowed for c in r.options)}
+    eligible = {str(r.pk):r.stamp for r in rows if r.allowed_count and not r.block}
     token = ''
     if request.user.is_staff and not blocked and eligible:
         token = signing.dumps([digest(config), eligible],
@@ -304,7 +531,7 @@ def directory(request, release):
     return render(request, 'native/review_group.html', ctx)
 
 
-def selection(request, release, config, roster):
+def selection(request, release, config, revision):
     post = request.POST
     final = 'ticket' in post
     key = 'ticket' if final else 'page_token'
@@ -321,7 +548,7 @@ def selection(request, release, config, roster):
         if not isinstance(payload, list) or len(payload) != 2:
             raise Changed
         choices, snapshot = payload
-        if snapshot != digest(roster):
+        if snapshot != revision:
             raise Changed
         return choices, True
     choices = {}
@@ -357,14 +584,49 @@ def pending_rows(choices, *, lock=False):
     return rows
 
 
-def resolve(release, choices, *, lock=False, roster=None):
+def resolve(release, choices, config, revision, *, lock=False, preview=False, roster=None):
+    from .diagnostics import RANK_LABELS
     rows = pending_rows(choices, lock=lock)
-    prepare(rows, release, lock=lock, roster=roster)
+    versions = candidate_versions(rows)
+    if preview:
+        preload_group_evidence(rows)
+    ids = [review_comparison.candidate_id(item[0]) for item in choices.values()]
+    if None in ids or len(set(ids)) != len(rows):
+        raise Changed
+    selected = ReviewCandidate.objects.filter(pk__in=ids,review_id__in=choices,
+                                               evidence__release_id=release).order_by('pk')
+    if lock:
+        selected = selected.select_for_update()
+    by_case = {c.review_id:c for c in selected}
+    if lock:
+        identity.lock_key('native-catalog-identity')
+    if not identity.provider_tracks_current([c.evidence for c in by_case.values()]):
+        raise Changed
     for row in rows:
-        cid, stamp = choices[str(row.pk)]
-        row.chosen = next((c for c in row.options if str(c.pk) == cid and c.allowed), None)
-        if not row.chosen or row.stamp != stamp:
+        case_state(row,versions,revision)
+        item = choices[str(row.pk)]
+        candidate = by_case.get(row.pk)
+        if (not candidate or str(candidate.pk)!=item[0] or row.stamp!=item[1]
+                or not eligible(candidate,row,config,revision)):
             raise Changed
+        row.chosen = candidate
+        exact = digest([candidate.pk,candidate.score,candidate.evidence])
+        if preview:
+            # Compare against the same distinct original placements as a
+            # single approval. Stream the narrow evidence outside Control,
+            # only for the selected cases. The ticket signs the rank with
+            # this observation and the case's append-only candidate revision.
+            rank = reviews.original_rank(row,candidate.evidence)
+            item.extend([exact,rank])
+            row.rank_label = RANK_LABELS[rank]
+            describe_row(row)
+            decorate(candidate,row,roster,config,revision)
+        elif len(item)!=4 or item[2]!=exact or item[3] not in RANK_LABELS:
+            raise Changed
+        row.original_rank = item[3]
+    # Even without a cached roster, a batch must describe one release revision.
+    if len({row.chosen.evidence['manifest_key'] for row in rows}) != 1:
+        raise Changed
     return rows
 
 
@@ -372,7 +634,8 @@ def save(request, release, rows):
     for row in rows:
         job = row.job
         ReviewDecision.objects.create(review=row, actor=request.user, decision={
-            'action': 'approve', 'candidate': row.chosen.evidence, 'group_release': release})
+            'action': 'approve', 'candidate': row.chosen.evidence, 'candidate_id':row.chosen.pk,
+            'group_release': release, 'original_rank':row.original_rank})
         row.state = 'approved'
         row.save(update_fields=['state', 'updated_at'])
         job.state = 'queued'
@@ -407,9 +670,9 @@ def approve(request, release):
         if paused(Control.objects.get(pk=1)):
             raise Changed
         config = effective()
-        roster = tracklist(config, release)
-        choices, final = selection(request, release, config, roster)
-        rows = resolve(release, choices, roster=roster)
+        roster, revision = tracklist(config, release)
+        choices, final = selection(request, release, config, revision)
+        rows = resolve(release, choices, config, revision, preview=not final, roster=roster)
         if not final:
             counts = Counter(r.chosen.coord for r in rows)
             for row in rows:
@@ -418,8 +681,14 @@ def approve(request, release):
             ctx.update(rows=rows, roster=roster, covered=len(covered),
                        missing=[slot for slot in roster if slot not in covered],
                        ticket=signing.dumps(
-                [digest(config), [choices, digest(roster)]], salt=salt(request, release, 'confirm'), compress=True))
+                [digest(config), [choices, revision]], salt=salt(request, release, 'confirm'), compress=True))
             return render(request, template, ctx)
+        # Certify the validated manifest outside the write transaction. Under
+        # Control only the small cache revision and selected evidence are read.
+        certificates = identity.release_certificates(config,{release:revision}) if revision else {}
+        if revision and not certificates:
+            raise Changed
+        cache_key = identity.providers.request_key(config,'release/'+release,identity.RELEASE_PARAMS)[2]
         # Audio reads stay outside the write transaction.
         try:
             current = reviews.sources_current(rows, config)
@@ -427,16 +696,20 @@ def approve(request, release):
             current = False
         with transaction.atomic():
             control = Control.objects.select_for_update().get(pk=1)
-            if paused(control) or effective() != config:
+            if paused(control) or not reviews.staff_current(request.user,config):
                 raise Changed
-            if not get_user_model().objects.select_for_update().filter(
-                    pk=request.user.pk, is_active=True, is_staff=True).exists():
+            rows = resolve(release, choices, config, revision, lock=True, roster=roster)
+            from .provider_frontier import current_certificates
+            if revision:
+                if not current_certificates(certificates,lock=True):
+                    raise Changed
+            elif ProviderCache.objects.select_for_update().filter(
+                    pk=cache_key,provider='musicbrainz',expires_at__gt=timezone.now()).exists():
                 raise Changed
-            rows = resolve(release, choices, lock=True, roster=roster)
+            if not reviews.sources_locked(rows,current):
+                return reviews.missing(config,request)
             # A slow source read must not extend confirmation validity.
-            selection(request, release, config, tracklist(config, release))
-            if not current:
-                return reviews.missing(config, request)
+            selection(request, release, config, revision)
             save(request, release, rows)
     except (signing.BadSignature, Changed):
         return render(request, template, dict(ctx, stale=True), status=409)

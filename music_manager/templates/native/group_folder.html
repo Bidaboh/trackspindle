@@ -8,7 +8,7 @@
   {% elif problem %}
     <h1 id="confirmation-title">Folder addition stopped</h1>
     <p role="alert">{{ problem }}</p>
-    <p>{{ saved }} file{{ saved|pluralize }} received suggestions during this request. No files were approved. Refresh before retrying. Files with saved suggestions are excluded from later additions.</p>
+    <p>{{ saved }} file{{ saved|pluralize }} received suggestions in earlier completed batches. No files were approved. Refresh before retrying. Files with saved suggestions are excluded from later additions.</p>
   {% else %}
     <h1 id="confirmation-title">Add {{ total }} file{{ total|pluralize }} to Group Approval?</h1>
     <p class="text-break">{{ folder }} · MusicBrainz release {{ release_id }}</p>
@@ -22,6 +22,7 @@
       <button type="submit" class="dashboard-button dashboard-button-primary">Add {{ total }} file{{ total|pluralize }}</button>
     </form>
   {% endif %}
+  {% if problem and not lookup %}<a class="dashboard-button" href="{% url 'reviews' %}">Review inbox and scan status</a>{% endif %}
   <a class="dashboard-button" href="{{ directory_url }}#folder-reviews">Return to Group Approval</a>
 </section>
 {% endblock %}

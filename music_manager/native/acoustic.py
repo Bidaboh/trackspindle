@@ -21,8 +21,8 @@ from . import worker_runtime
 
 
 @worker_runtime.decorate('FFmpeg / Chromaprint fingerprint', lambda v: 'Fingerprint ready' if v[0] else 'No fingerprint')
-def fingerprint(path,ffmpeg,ffprobe,timeout):
-    data=json.loads(m.command([ffprobe,'-v','error',*LOCAL_INPUT,'-show_streams','-show_format','-of','json',path],min(timeout,30)))
+def fingerprint(path,ffmpeg,ffprobe,timeout,*,probe=None):
+    data=m.inspect_streams(path,ffprobe,timeout) if probe is None else probe
     audio=[s for s in data['streams'] if s.get('codec_type')=='audio']
     if len(audio)!=1:return None,'EXPECTED_ONE_AUDIO_STREAM'
     s=audio[0]
@@ -55,10 +55,28 @@ def compare(a,b):
 
 ALGORITHM = 'chromaprint-prefix-hamming-v1'
 
-def bands(fp):
-    # Position-independent buckets tolerate small offsets; full Hamming scoring filters collisions.
+def bands(fp, *, probe=False):
+    # Leave existing index rows intact. Query all eight possible offsets, with
+    # up to 32 additional probes distributed over each non-indexed phase.
+    frames=words(fp)
+    sampled=list(frames[::8])
+    if probe:
+        for phase in range(1,8):
+            values=frames[phase::8]
+            count=min(32,len(values))
+            sampled.extend(values[i*len(values)//count] for i in range(count))
     return sorted({(i, format((word >> (16*i)) & 65535, '04x'))
-                   for word in words(fp)[::8] for i in (0,1)})
+                   for word in sampled for i in (0,1)})
+
+
+def shortlist(qs, minimum, limit, audit, label):
+    # Each fingerprint has a unique (band, value) index row. Repeated keys
+    # from overlapping query phases must never multiply its votes.
+    ids=list(qs.values('fingerprint_id').annotate(hits=Count('pk')).filter(hits__gte=minimum)
+             .order_by('-hits','fingerprint_id').values_list('fingerprint_id',flat=True)[:limit+1])
+    if audit is not None:
+        audit[label]=dict(limit=limit,compared=min(limit,len(ids)),saturated=len(ids)>limit)
+    return ids[:limit]
 
 def store(asset, fp):
     if not fp:
@@ -69,10 +87,10 @@ def store(asset, fp):
         FingerprintBand.objects.bulk_create([FingerprintBand(fingerprint=row, band=i, value=v)
                                               for i,v in bands(fp)], ignore_conflicts=True)
 
-def candidates(fp, asset_id=None):
+def candidates(fp, asset_id=None, *, audit=None):
     if not fp:
         return []
-    keys = bands(fp)
+    keys = bands(fp,probe=True)
     condition = Q()
     for i in (0,1):
         condition |= Q(band=i, value__in=[v for b,v in keys if b==i])
@@ -82,12 +100,10 @@ def candidates(fp, asset_id=None):
         fingerprint__duration_ms__range=(max(0,duration-margin), duration+margin))
     if asset_id:
         qs = qs.exclude(fingerprint__asset_id=asset_id)
-    ids = list(qs.values('fingerprint_id').annotate(hits=Count('id')).filter(hits__gte=3)
-               .order_by('-hits','fingerprint_id').values_list('fingerprint_id',flat=True)[:64])
+    ids = shortlist(qs,3,64,audit,'prefix')
     result = []
     for row in Fingerprint.objects.filter(pk__in=ids):
         match = compare(fp, json.loads(row.raw))
         if match:
             result.append({'asset_id':str(row.asset_id), **match})
-    return sorted(result,key=lambda v:-v['similarity'])
-
+    return sorted(result,key=lambda v:(-v['similarity'],v['asset_id']))

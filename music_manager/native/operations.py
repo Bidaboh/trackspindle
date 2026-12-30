@@ -1,19 +1,22 @@
 """Paced operational estimates and authenticated worker management."""
 from datetime import datetime, timedelta, timezone as datetime_zone
+import json
 import os
 from time import monotonic
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
+from django.core import signing
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Count, F, Q
 from django.http import JsonResponse, HttpResponseForbidden
 from django.shortcuts import render, redirect
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.views.decorators.http import require_safe, require_POST
 from django.views.decorators.cache import never_cache
-from .processing_display import processing_status
-from .configuration import JOB_TYPES, WORKER_PROFILES, effective, validate
+from .processing_display import job_policy, processing_status
+from .configuration import DEFAULTS, JOB_TYPES, WORKER_PROFILES, effective, resolve, validate
 from .worker_scaling import INTERVAL
 from .models import (Attempt, Control, Job, MaintenanceEvent, MetadataRequest,
                      Profile, Review, Setting, Statistics, Worker, Event, Location)
@@ -39,8 +42,9 @@ def duration(seconds):
 
 
 def timing(kind):
-    # Select a bounded recent terminal job sample through the existing
-    # finished/state indexes. Join only the corresponding final attempts.
+    # Keep the predicate and tie-breaker aligned with native_job_timing_sample.
+    # The general history indexes sort by creation time before ID and do
+    # not lead with kind. Join only the corresponding final attempts.
     ids = list(Job.objects.filter(kind=kind, state__in=['succeeded','review','blocked','failed'],
         finished_at__isnull=False).order_by('-finished_at','pk').values_list('pk',flat=True)[:SAMPLE_SIZE])
     rows = Attempt.objects.filter(job_id__in=ids, number=F('job__attempts'),
@@ -60,10 +64,13 @@ def timing(kind):
             'mean':average(times),'success_mean':average(successes)}
 
 
-def ready_count(config, now):
-    # Retain the slower operations snapshot for existing consumers.
-    qs = queue.ready_jobs(Control.objects.get(pk=1), now, config['PAUSED_JOB_TYPES'])
-    return len(list(qs.values_list('pk',flat=True)[:max(1,config['NUMBER_OF_WORKERS'])]))
+def ready_count(config, now, target):
+    # Count a bounded SQL subquery. The requested maximum can be much
+    # larger than this supervisor can admit, even in fixed worker mode.
+    if target is None or target<=0:
+        return 0
+    qs = queue.ready_jobs(Control.objects.get(pk=1), now, config)
+    return qs.order_by()[:target].count()
 
 
 class Collector:
@@ -96,9 +103,15 @@ class Collector:
                   'requests': MetadataRequest.objects.filter(state__in=['queued','running']).count(),
                   'profiles': Profile.objects.count(),
                   'accounts': get_user_model().objects.count(), **self.catalog}
+        storage=Statistics.objects.filter(pk='worker_storage',
+            refreshed_at__gte=timezone.now()-timedelta(seconds=45)).values_list('data__runtime',flat=True).first() or {}
+        requested=config['NUMBER_OF_WORKERS']
+        actual=storage.get('target')
+        target=min(requested,actual) if type(actual) is int and actual>=0 else None
         Statistics.objects.update_or_create(pk='operations', defaults={'data': {
             'rows':rows,'timings':list(self.timing.values()),'counts':counts,
-            'ready':ready_count(config,now),'paused_types':config['PAUSED_JOB_TYPES'],
+            'ready':ready_count(config,now,target),'paused_types':config['PAUSED_JOB_TYPES'],
+            'requested_workers':requested,'worker_target':target,'busy_workers':storage.get('busy'),
             'adoption_failed':queue.current_jobs().filter(kind='adopt',blocking_adoption=True,state='failed').exists(),
             'adoption_pending':queue.current_jobs().filter(kind='adopt',blocking_adoption=True,state__in=['queued','running']).exists()}})
 
@@ -128,7 +141,8 @@ def summary(config, control=None, ops=None, runtime=None, *, read_missing=True):
     counts = (ops.data if ops else {}).get('rows',[])
     timings = {v['kind']:v for v in (ops.data if ops else {}).get('timings',[])}
     paused = set(config['PAUSED_JOB_TYPES'].split(','))
-    target = runtime.get('target') if runtime else (0 if config['NUMBER_OF_WORKERS']==0 else None)
+    observed = runtime.get('target') if runtime else None
+    target = min(observed, config['NUMBER_OF_WORKERS']) if observed is not None else None
     rows = []
     total = 0.
     unknown = 0
@@ -162,6 +176,8 @@ def summary(config, control=None, ops=None, runtime=None, *, read_missing=True):
     elif not queued and not running:
         eta = 'No queued or running jobs'
         reason = 'Blocked, review and failed jobs require separate resolution.'
+    elif not gate and target is None:
+        reason = 'Waiting for a current supervisor sample to estimate worker capacity.'
     elif gate or not target:
         reason = 'Processing paused, waiting for inventory, or no current worker slots.'
     elif held == queued and queued and not running:
@@ -178,7 +194,11 @@ def summary(config, control=None, ops=None, runtime=None, *, read_missing=True):
         eta = None; reason = 'Failed initial adoption must be resolved before the queue can finish.'
     elif not gate and 'adopt' in paused and ops and ops.data.get('adoption_pending'):
         eta = None; reason = 'Initial adoption is paused; other job types must wait.'
-    return {'eta':eta,'reason':reason,'queued':queued,'running':running,'held':held,'delayed':delayed,
+    # Live activity can change between operations samples. Bind the displayed
+    # estimate to the full mix of current jobs, not only the queue total.
+    workload = json.dumps([ops.refreshed_at.isoformat(), queued, running,
+                           [[r['kind'], r['queued'], r['running']] for r in rows]]) if counts_available else ''
+    return {'eta':eta,'reason':reason,'workload':workload,'queued':queued,'running':running,'held':held,'delayed':delayed,
             'rows':rows,'sampled_at':ops.refreshed_at if ops else None,'fresh':fresh,'target':target,
             'counts_available':counts_available}
 
@@ -221,6 +241,65 @@ def chrome(request):
 
 
 WORKER_SETTINGS = ('NUMBER_OF_WORKERS', 'ADAPTIVE_WORKERS', 'ADAPTIVE_WORKER_PROFILE', 'PAUSED_JOB_TYPES')
+WORKER_GROUPS = {'concurrency': WORKER_SETTINGS[:3], 'types': WORKER_SETTINGS[3:]}
+CLEAR_ACTIONS = {'clear_count': ('NUMBER_OF_WORKERS', 'Worker count'),
+                 'clear_mode': ('ADAPTIVE_WORKERS', 'Worker mode'),
+                 'clear_profile': ('ADAPTIVE_WORKER_PROFILE', 'Scaling speed'),
+                 'clear_types': ('PAUSED_JOB_TYPES', 'Allowed job types')}
+
+
+class StaleWorkerDraft(Exception):
+    pass
+
+
+def worker_settings():
+    # Displayed values, sources and revisions must describe one DB observation.
+    saved = Setting.objects.filter(name__in=DEFAULTS).in_bulk()
+    return resolve({name: row.value for name, row in saved.items()}, tolerate_invalid_limits=True), saved
+
+
+def worker_fallback(name):
+    return validate(name, os.environ.get(name, DEFAULTS[name]))
+
+
+def fallback_label(name):
+    try:
+        value = worker_fallback(name)
+    except ValidationError:
+        return 'Invalid environment setting. Correct it before clearing.'
+    if name == 'PAUSED_JOB_TYPES':
+        return ', '.join(label for key, label in JOB_TYPES.items() if key not in value.split(',')) or 'None'
+    if name == 'ADAPTIVE_WORKERS':
+        return 'Adaptive' if value else 'Manual'
+    if name == 'ADAPTIVE_WORKER_PROFILE':
+        return WORKER_PROFILES[value]
+    return str(value)
+
+
+def worker_revision(request, group, config, saved, *, conflict=False):
+    # Bind only the submitted group. Include hidden fallbacks even when an
+    # override currently masks them. Never send raw environment values to HTML.
+    state = []
+    for name in WORKER_GROUPS[group]:
+        row = saved.get(name)
+        state.append([name, row.updated_at.isoformat() if row else None,
+                      row.value if row else None, config[name], os.environ.get(name), DEFAULTS[name]])
+    choices = list(JOB_TYPES if group == 'types' else WORKER_PROFILES)
+    payload = json.dumps([str(request.user.pk), request.session.session_key, group, state, choices, conflict],
+                         sort_keys=True, separators=(',', ':'))
+    return signing.Signer(salt='native.worker-settings').signature(payload)
+
+
+def check_worker_revision(request, group):
+    # Caller holds Control through the restore check and the eventual writes.
+    config, saved = worker_settings()
+    token = request.POST.get('revision', '')
+    if constant_time_compare(token, worker_revision(request, group, config, saved)):
+        return
+    if request.POST.get('reviewed') == 'yes' and constant_time_compare(
+            token, worker_revision(request, group, config, saved, conflict=True)):
+        return
+    raise StaleWorkerDraft
 
 
 def manager_slots(runtime, now):
@@ -256,34 +335,37 @@ def manager_slots(runtime, now):
 @require_safe
 @never_cache
 def manager(request):
+    return manager_page(request)
+
+
+def manager_page(request, conflict=None):
     now = timezone.now()
-    records = Statistics.objects.in_bulk(['operations', 'worker_storage', 'library'])
+    records = Statistics.objects.in_bulk(['operations', 'worker_storage', 'library','discovery_health'])
     ops, storage = records.get('operations'), records.get('worker_storage')
     runtime = storage.data.get('runtime', {}) if storage and storage.refreshed_at >= now-timedelta(seconds=45) else {}
-    config = effective()
+    config, saved = worker_settings()
     control = Control.objects.get(pk=1)
     info = summary(config, control=control, ops=ops, runtime=runtime, read_missing=False)
     online, retired = manager_slots(runtime, now)
-    saved = set(Setting.objects.filter(name__in=WORKER_SETTINGS).values_list('name', flat=True))
     sources = {name: 'Saved override' if name in saved else 'Environment' if name in os.environ else 'Default'
                for name in WORKER_SETTINGS}
     history = [{**entry, 'stamp':datetime.fromtimestamp(entry['at'],datetime_zone.utc)}
                for entry in runtime.get('history',[])]
     until = max(0, round(1000*(INTERVAL-(now-storage.refreshed_at).total_seconds()))) if runtime else 0
-    context = {'profile':config['ADAPTIVE_WORKER_PROFILE'], 'profiles':WORKER_PROFILES.items(),
+    context = {'discovery_health':records.get('discovery_health'), 'profile':config['ADAPTIVE_WORKER_PROFILE'], 'profiles':WORKER_PROFILES.items(),
         'decisions':history, 'until_ms':min(until,INTERVAL*1000), 'section': 'workers', 'runtime': runtime, 'runtime_sampled_at': storage.refreshed_at if storage else None,
         'online_slots': online, 'retired_slots': retired, 'estimate': info,
         'max_workers': config['NUMBER_OF_WORKERS'], 'adaptive': config['ADAPTIVE_WORKERS'],
         'sources': sources, 'control': control,
         'processing': processing_status(control, runtime.get('target')),
-        'adoption_paused': 'adopt' in config['PAUSED_JOB_TYPES'].split(','),
+        'job_policy': job_policy(config),
         'draining_slots': bool(runtime and (len(online) > runtime['target'] or runtime['busy'] > runtime['target'])),
         'policy_pending': bool(runtime and (runtime.get('maximum') != config['NUMBER_OF_WORKERS']
                            or runtime.get('adaptive') != config['ADAPTIVE_WORKERS']
                            or runtime.get('profile') != config['ADAPTIVE_WORKER_PROFILE']))}
     context['live_navigation'] = navigation(request, ops, records.get('library'), control,
         context['processing']['label'], runtime.get('busy'))
-    if live_status.requested(request):
+    if not conflict and live_status.requested(request):
         fragments = [
             ('manager-metrics', 'native/worker_manager_metrics.html', context, None),
             ('manager-admission', 'native/worker_manager_admission.html', context, None),
@@ -294,36 +376,53 @@ def manager(request):
         fragments += [('manager-kind-'+row['kind'], 'native/worker_manager_kind.html',
                        {**context, 'row': row}, None) for row in info['rows']]
         return live_status.response(request, fragments, navigation=context['live_navigation'])
-    context['notice'] = request.session.pop('worker_notice', None)
-    return render(request, 'native/worker_manager.html', context)
+    context['notice'] = None if conflict else request.session.pop('worker_notice', None)
+    if request.user.is_staff:
+        context['fallbacks'] = {name: fallback_label(name) for name in WORKER_SETTINGS}
+        context['revisions'] = {group: worker_revision(request, group, config, saved, conflict=group == conflict)
+                                for group in WORKER_GROUPS}
+        # Keep attempted edits separate from the effective metrics and badges.
+        draft = request.POST if conflict == 'concurrency' else {}
+        context['draft'] = {
+            'count': draft.get('NUMBER_OF_WORKERS', str(config['NUMBER_OF_WORKERS'])),
+            'adaptive': draft.get('ADAPTIVE_WORKERS', str(config['ADAPTIVE_WORKERS'])).lower() == 'true',
+            'profile': draft.get('ADAPTIVE_WORKER_PROFILE', config['ADAPTIVE_WORKER_PROFILE']),
+        }
+        selected = set(request.POST.getlist('allowed')) if conflict == 'types' else None
+        for row in info['rows']:
+            row['selected'] = row['kind'] in selected if selected is not None else not row['paused']
+        context['conflict'] = conflict
+        if conflict and request.POST.get('action') in CLEAR_ACTIONS:
+            context['attempted_clear'] = CLEAR_ACTIONS[request.POST['action']][1]
+    return render(request, 'native/worker_manager.html', context, status=409 if conflict else 200)
 
 
 @login_required
 @require_POST
+@never_cache
 def set_concurrency(request):
+    from .first_setup import active_actor
     if not request.user.is_staff:
         return HttpResponseForbidden()
     action = request.POST.get('action')
-    clear = {'clear_count':('NUMBER_OF_WORKERS','Worker count'),
-             'clear_mode':('ADAPTIVE_WORKERS','Worker mode'),
-             'clear_profile':('ADAPTIVE_WORKER_PROFILE','Scaling speed')}
-    if action != 'save' and action not in clear:
+    if action != 'save' and (action not in CLEAR_ACTIONS or CLEAR_ACTIONS[action][0] not in WORKER_GROUPS['concurrency']):
         return HttpResponseForbidden()
     try:
         with transaction.atomic():
             Control.objects.select_for_update().get(pk=1)
+            if not active_actor(request):
+                return HttpResponseForbidden('Active staff access is required.')
             if MaintenanceEvent.objects.filter(kind='restore', state__in=['queued', 'running']).exists():
                 raise ValidationError('Restore is queued or running')
+            check_worker_revision(request, 'concurrency')
             if action == 'save':
-                values = {name: validate(name, request.POST.get(name, '')) for name in WORKER_SETTINGS[:2]}
-                if 'ADAPTIVE_WORKER_PROFILE' in request.POST:
-                    values['ADAPTIVE_WORKER_PROFILE'] = validate('ADAPTIVE_WORKER_PROFILE',
-                                                               request.POST['ADAPTIVE_WORKER_PROFILE'])
+                values = {name: validate(name, request.POST.get(name, '')) for name in WORKER_GROUPS['concurrency']}
                 for name, value in values.items():
                     Setting.objects.update_or_create(pk=name, defaults={'value': value})
                 message = 'Worker concurrency saved.'
             else:
-                name, label = clear[action]
+                name, label = CLEAR_ACTIONS[action]
+                worker_fallback(name)
                 Setting.objects.filter(pk=name).delete()
                 message = label + ' override cleared.'
             values = effective()
@@ -331,6 +430,8 @@ def set_concurrency(request):
                 'actor': request.user.pk, 'action': action, 'count': values['NUMBER_OF_WORKERS'],
                 'adaptive': values['ADAPTIVE_WORKERS'], 'profile':values['ADAPTIVE_WORKER_PROFILE']})
         notice = {'ok': True, 'message': message + ' Active work drains normally; the supervisor applies the settings without a restart.'}
+    except StaleWorkerDraft:
+        return manager_page(request, 'concurrency')
     except ValidationError as exc:
         notice = {'ok': False, 'message': '; '.join(exc.messages) + '. No changes saved.'}
     request.session['worker_notice'] = notice
@@ -339,18 +440,41 @@ def set_concurrency(request):
 
 @login_required
 @require_POST
+@never_cache
 def set_types(request):
+    from .first_setup import active_actor
     if not request.user.is_staff:return HttpResponseForbidden()
+    action = request.POST.get('action', 'save')
+    if action not in ('save', 'clear_types'):
+        return HttpResponseForbidden()
     allowed = set(request.POST.getlist('allowed'))
-    if not allowed.issubset(JOB_TYPES):return HttpResponseForbidden()
-    paused = validate('PAUSED_JOB_TYPES',','.join(k for k in JOB_TYPES if k not in allowed))
-    with transaction.atomic():
-        Control.objects.select_for_update().get(pk=1)
-        if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
-            return HttpResponseForbidden('Restore queued or running')
-        Setting.objects.update_or_create(pk='PAUSED_JOB_TYPES',defaults={'value':paused})
-        Event.objects.create(kind='worker_types',message='Allowed job types updated',data={'actor':request.user.pk,'paused':paused})
-    request.session['worker_notice'] = {'ok': True, 'message': 'Allowed job types saved. Already claimed jobs finish normally.'}
+    name = 'PAUSED_JOB_TYPES'
+    try:
+        with transaction.atomic():
+            Control.objects.select_for_update().get(pk=1)
+            if not active_actor(request):
+                return HttpResponseForbidden('Active staff access is required.')
+            if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
+                return HttpResponseForbidden('Restore queued or running')
+            check_worker_revision(request, 'types')
+            if not allowed.issubset(JOB_TYPES):
+                return HttpResponseForbidden()
+            if action == 'clear_types':
+                paused = worker_fallback(name)
+                Setting.objects.filter(pk=name).delete()
+                message = 'Allowed job types override cleared.'
+            else:
+                paused = validate(name, ','.join(k for k in JOB_TYPES if k not in allowed))
+                Setting.objects.update_or_create(pk=name, defaults={'value':paused})
+                message = 'Allowed job types saved.'
+            Event.objects.create(kind='worker_types', message=message,
+                                 data={'actor':request.user.pk,'paused':paused,'action':action})
+        notice = {'ok': True, 'message': message + ' Already claimed jobs finish normally.'}
+    except StaleWorkerDraft:
+        return manager_page(request, 'types')
+    except ValidationError as exc:
+        notice = {'ok': False, 'message': ' '.join(exc.messages) + '. No changes saved.'}
+    request.session['worker_notice'] = notice
     return redirect('workers')
 
 

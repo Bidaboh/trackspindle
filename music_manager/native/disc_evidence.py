@@ -175,17 +175,56 @@ def collect(job, config, path, tags):
     return result
 
 
+def valid_discs(medium):
+    discs=medium.get('discs',[])
+    if not isinstance(discs,list):
+        return False
+    for disc in discs:
+        if not isinstance(disc,dict) or not disc:
+            return False
+        if 'id' in disc and (not isinstance(disc['id'],str) or not DISC_ID.fullmatch(disc['id'])):
+            return False
+        sectors=disc.get('sectors')
+        if 'sectors' in disc and (type(sectors) is not int or not 0<sectors<2**31):
+            return False
+        if 'offsets' in disc:
+            offsets=disc['offsets']
+            if (not isinstance(offsets,list) or not offsets
+                    or any(type(v) is not int or not 0<=v<2**31 for v in offsets)
+                    or any(a>=b for a,b in zip(offsets,offsets[1:]))
+                    or (sectors is not None and offsets[-1]>=sectors)):
+                return False
+            if 'offset-count' in disc and (type(disc['offset-count']) is not int or disc['offset-count']!=len(offsets)):
+                return False
+    return True
+
+
 def compare(evidence, medium):
+    if not valid_discs(medium):
+        from .identity import ReleaseEvidenceError
+        raise ReleaseEvidenceError('Invalid release disc information')
     discs = medium.get('discs')
     discs = [d for d in discs if isinstance(d,dict)] if isinstance(discs,list) else []
     result = {}
-    if evidence.get('ids'):
-        result['Disc ID'] = ('missing' if not discs else 'match' if all(
-            any(d.get('id')==value for d in discs) for value in evidence['ids']) else 'different')
-    for claim in evidence.get('claims',[]):
-        if 'offsets' in claim and claim.get('crc')!='differ':
-            same = any(d.get('offsets')==claim['offsets'] and d.get('sectors')==claim['sectors'] for d in discs)
-            if not same or 'Sector table' not in result:
-                result['Sector table'] = 'match' if same else 'different' if any(
-                    d.get('offsets') and d.get('sectors') for d in discs) else 'missing'
+    ids = set(evidence.get('ids') or ())
+    tables = [c for c in evidence.get('claims',[]) if 'offsets' in c and c.get('crc')!='differ']
+    possible = discs
+    if ids:
+        known = [d for d in discs if d.get('id')]
+        possible = [d for d in known if len(ids)==1 and d['id'] in ids]
+        result['Disc ID'] = 'different' if len(ids)>1 else 'match' if possible else 'different' if known else 'missing'
+    if tables:
+        available = [d for d in possible if d.get('offsets') and d.get('sectors')]
+        common = any(all(d['offsets']==c['offsets'] and d['sectors']==c['sectors'] for c in tables)
+                     for d in available)
+        conflicting = any((c['offsets'],c['sectors']) != (tables[0]['offsets'],tables[0]['sectors'])
+                          for c in tables[1:])
+        other_pressing = ids and any(d.get('id') and d['id'] not in ids
+            and d.get('offsets')==tables[0]['offsets'] and d.get('sectors')==tables[0]['sectors']
+            for d in discs)
+        result['Sector table'] = ('match' if common else 'different'
+                                  if available or conflicting or other_pressing else 'missing')
+        if not common and result.get('Disc ID')=='match':
+            # A matching ID alone cannot validate a table from another pressing.
+            result['Disc ID'] = result['Sector table']
     return result

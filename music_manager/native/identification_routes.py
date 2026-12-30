@@ -1,6 +1,6 @@
 """Independent acceptance evidence. Rankings and filename hints alone cannot authorize."""
-from . import matching, identifiers
-from .decision_checks import timing_supported, album_timing, mixed_competitor_timing, MAX_SHARED_RECORDINGS
+from . import matching, identifiers, credit_comparison
+from .decision_checks import timing_supported, album_timing, mixed_competitor_timing, MAX_SHARED_RECORDINGS, recording_conflict
 
 
 def recording_hits(config, data):
@@ -30,6 +30,25 @@ def repeated_guest(tags, track, recording):
         return False
     return bool(re.fullmatch(re.escape(base) + r' \((?:feat\.?|featuring) ' + re.escape(guest) + r'\)',
                              recording['title'], re.I))
+
+
+def saved_guest(tags, text, recording, expected, track=None):
+    """Repeat the literal guest comparison using the catalog's ordered artist identities."""
+    if (not recording or not recording.artist_id or recording.manual_fields
+            or recording.artist.manual_fields or recording.artist.merged_into_id
+            or recording.artist.name != text['artist'] or not expected or len(expected)!=2):
+        return False
+    credit = recording.artist.provenance.get('credit')
+    if (not isinstance(credit,list) or credit_comparison.members(credit)!=expected
+            or recording.provenance.get('recording_credit_members',expected)!=expected
+            or matching.artist_credit(credit)!=text['artist']):
+        return False
+    if track and (track.manual_fields or track.recording_id!=recording.pk or track.title!=text['title']
+            or track.provenance.get('track_artist_credit')!=text['artist']
+            or track.provenance.get('track_credit_members',expected)!=expected):
+        return False
+    return repeated_guest(tags,{'title':text['title'],'artist-credit':credit},
+                          {'title':recording.title,'artist-credit':credit})
 
 
 def compare_competition(config, data, release, result, duration, rows):
@@ -85,7 +104,8 @@ def compare_competition(config, data, release, result, duration, rows):
     from .recording_competition import acquire, bind_response
     from .identity import RELEASE_PARAMS
     bind_response(config,report,'release/'+release['id'],RELEASE_PARAMS,release)
-    acquire(config,data,result,duration,report,chosen=chosen,tagged_track=tagged_track,catalog=catalog)
+    acquire(config,data,result,duration,report,chosen=chosen,tagged_track=tagged_track,catalog=catalog,
+            release_slots=rival_slots)
     selected = report['rows'].get(target)
     if selected and selected['title_match'] == 'version difference':
         placement = tagged_track.get('title') or chosen['title']
@@ -103,6 +123,8 @@ def compare_competition(config, data, release, result, duration, rows):
     rivals = [mid for mid in result['hits'] if mid != target]
     if report['catalog_conflict']:
         issues.append('A catalog identity or ISRC conflicts with this recording.')
+    if recording_conflict(report):
+        issues.append('Recording details disagree across provider responses. Compare the credits, ISRCs and durations.')
     if not selected:
         issues.append('The tagged recording lacks complete recording details or duration.')
     else:
@@ -110,6 +132,7 @@ def compare_competition(config, data, release, result, duration, rows):
                 and selected['isrc'] == 'Exact' and selected['delta'] <= 250
                 and repeated_guest(tags, tagged_track, chosen)):
             report['repeated_guest'] = True
+            report['guest_credit'] = credit_comparison.members(chosen['artist-credit'])
         elif selected['title_match'] != 'same':
             issues.append('The tagged recording describes a different version.' if selected['title_match'] == 'version difference'
                           else 'The recording title differs from the embedded title.')
@@ -130,6 +153,8 @@ def compare_competition(config, data, release, result, duration, rows):
             # and a different title, not from absence of a tag or a shared title.
             rival = rival_slots[mid]
             distinct = (row and row['isrc']=='Disjoint' and len(rival)==1
+                        and report['detail_status'].get(mid)=='complete'
+                        and report['duration_observations'][mid].get('release_agreement') is True
                         and len(slots[target])==1 and slots[mid][0]!=slots[target][0]
                         and row['title_match']=='different'
                         and identifiers.recording_codes(wanted,rival[0][1].get('isrcs'))=='Disjoint'
@@ -167,6 +192,7 @@ def compare_competition(config, data, release, result, duration, rows):
     audit = {}
     traces = {}
     anchors = retained_anchors(rows,release,config,audit=audit,traces=traces)
+    protected = {peer['job'] for peer in rows[1:] if peer.get('vote_history')=='protected'}
     peers = pinned_neighbors(rows,release,target,config.get('IDENTIFY_DURATION_MS',2000),
                              details=details,anchors=anchors)
     # Independent exact-slot subgraph, evaluated before the focus may
@@ -187,6 +213,8 @@ def compare_competition(config, data, release, result, duration, rows):
         and not mixed and not report.get('title_equivalence') else '')
     for item in details:
         item['history'] = audit.get(item['job'])
+        if 'history_excluded' in item['reasons'] and item['history'] in (None,'no_history'):
+            item['history'] = 'protected' if item['job'] in protected else 'dependent'
         item.update(traces.get(item['job'],{}))
         if item['history']:
             from .witness_history import REASONS
@@ -280,13 +308,16 @@ def unresolved_reason(option, summary, config):
 
 
 def shared_placement(option, summary, tags, config):
+    from .recording_competition import complete
     proof = summary.get('acoustic_comparison') or {}
-    if proof.get('competition_version'):
-        from .recording_competition import complete
-        if not complete(proof) or proof.get('claim_scope') != 'multiple':
-            return False
+    if (proof.get('competition_version')!=1 or proof.get('purpose')!='placement'
+            or proof.get('claim_scope')!='multiple' or not complete(proof)
+            or bool(option.get('repeated_guest'))!=bool(proof.get('repeated_guest'))):
+        return False
     if proof.get('repeated_guest') and (
             option.get('slot_check') != 'unopposed' or not option.get('provisional_assignment')
+            or not proof.get('guest_credit')
+            or proof['guest_credit'] != (option.get('credit_comparison') or {}).get('members')
             or option.get('duration_source') != 'MusicBrainz release track'
             or 'releasecountry' not in option.get('matched_fields', [])
             or option.get('duration_delta_ms') is None or option['duration_delta_ms'] > 250
@@ -361,7 +392,8 @@ def shared_placement(option, summary, tags, config):
     # An absent date is not a conflicting date. Only the exact mixed route
     # with the additional barcode/artist/group checks may use a dateless slot.
     if (proof.get('basis') == 'slot_mixed' and not tags.get('date')
-            and not option['text']['date']):
+            and not option['text']['date'] and option.get('dateless_exact')
+            and option.get('date_evidence', {}).get('status') == 'missing'):
         required.remove('date')
     return (required <= set(option['matched_fields']) and explicit_recording(tags, option['recording_id'])
             and all(option.get(k) for k in ('recording_match','edition_match','placement_match')))
@@ -445,6 +477,55 @@ def descriptive_route(option, tags, summary, codes, config):
     if set(option.get('filename_conflicts', ())) - {field}:
         return ''
     return field
+
+
+def description_hint(field, hint, option, tags):
+    """Only a path hint may omit a colon in an already corroborated album."""
+    proposed = option['text'][field]
+    if (not hint or matching.compare_tag(field, hint, proposed) is True
+            or matching.description_difference(field, hint, proposed)):
+        return True
+    if field != 'album' or descriptive_field(option, tags) != 'album':
+        return False
+    source = tags['album'][0]
+    return (':' in source and ' '.join(source.replace(':', ' ').casefold().split())
+            == ' '.join(hint.casefold().split()))
+
+
+def verified_album_member(option, tags, summary, config, hints):
+    """A partial album credit cannot establish a recording or edition."""
+    if (not option.get('album_member') or option.get('mismatches') != ['albumartist']
+            or config.get('IDENTIFY_PROFILE') not in ('balanced', 'permissive')
+            or config.get('IDENTIFY_MUSICBRAINZ') != 'standard'
+            or not config.get('IDENTIFY_ACOUSTID') or not option.get('unique_acoustic')
+            or not compatible(dict(option, mismatches=[]))
+            or any(option.get(k) for k in ('manual_lookup','context_only','recording_fallback',
+                    'type_alias','excluded_by','incomplete_artist_ids','release_event_date',
+                    'whole_release_total','assignment_waiting','totals_conflict','placement_conflict'))
+            or any(summary.get(k) for k in ('incomplete','context_limited','conflicts'))
+            or not option.get('joint_assignment') or option.get('album_rank') != 1
+            or option.get('assignment_margin',0) <= 0 or option.get('title_relation') != 'same'
+            or option.get('release_track_delta_ms') is None
+            or option['release_track_delta_ms'] > min(1000, config.get('IDENTIFY_DURATION_MS',2000))
+            or set(option.get('filename_conflicts', ())) - {'albumartist'}
+            or hints.get('conflicts')):
+        return False
+    evidence = option['identifiers']
+    if (not {'isrc','musicbrainz_artistid','musicbrainz_albumartistid','musicbrainz_releasegroupid'} <= set(evidence)
+            or any(v != 'match' for v in evidence.values())):
+        return False
+    if not explicit_recording(tags,option['recording_id']):
+        return False
+    for field, target in (('musicbrainz_albumid','release_id'),('musicbrainz_releasetrackid','track_id')):
+        if [v.lower() for v in tags.get(field, [])] != [option[target]]:
+            return False
+    fields = set(option['matched_fields'])
+    if not {'album','title','artist','tracknumber','date'} <= fields or not (
+            'discnumber' in fields or option['single_medium']):
+        return False
+    hint = hints.get('albumartist_hint')
+    return not hint or any(matching.compare_tag('albumartist',hint,name) is True
+                           for name in (tags['albumartist'][0],option['text']['albumartist']))
 
 
 def verified_credit(option, tags, summary, config, hints):
@@ -564,7 +645,7 @@ def verified_structured_version(option, tags, summary, config):
             and len(tags.get('title',[]))==1
             and matching.title_relation(tags['title'][0],track_title)=='same')
 
-def short_track_slot(config, data, release):
+def short_track_slot(config, data, release, *, summary=None):
     """Only a genuinely short file, complete tagged provider slot and two provider lengths."""
     from . import acoustid, edition_evidence
     tags = data['tags']
@@ -586,6 +667,11 @@ def short_track_slot(config, data, release):
     codes = identifiers.claims(tags)
     if codes['invalid'] or codes['multiple']!=['isrc'] or not codes.get('barcode'):
         return ''
+    album_credit=matching.artist_credit(release.get('artist-credit'))
+    if not album_credit:
+        if summary is not None:
+            summary['short_track_issue']='The release is missing the album artist credit needed to confirm this short track.'
+        return ''
     target = tags['musicbrainz_releasetrackid'][0].lower()
     for medium in release['media']:
         for track in medium['tracks']:
@@ -599,7 +685,7 @@ def short_track_slot(config, data, release):
                     or type(rec_length) is not int or rec_length<=0 or abs(duration-rec_length)>250):
                 return ''
             text = dict(title=track.get('title') or rec['title'],artist=matching.artist_credit(track.get('artist-credit') or rec.get('artist-credit')),
-                album=release['title'],albumartist=matching.artist_credit(release['artist-credit']),date=release.get('date',''),
+                album=release['title'],albumartist=album_credit,date=release.get('date',''),
                 discnumber=str(medium['position']),tracknumber=str(track['position']),releasecountry=release.get('country',''),
                 tracktotal=str(len(medium['tracks'])),disctotal=str(len(release['media'])))
             if (not all(matching.compare_tag(k,tags[k][0],v) is True for k,v in text.items())

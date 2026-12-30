@@ -71,11 +71,12 @@
 {% include 'native/fact_pager.html' with list_page=page anchor="evidence" landmark="Evidence" %}</details>
 <details class="detail-panel" id="decisions" {% if request.GET.decision_cursor %}open{% endif %}><summary>Staff decision timeline · {{ spec.label }}</summary>
 {% for item in timeline %}<div class="cme-line"><strong>{{ item.action }}</strong> · {{ item.date }}{% if item.actor %} · Staff account #{{ item.actor }}{% endif %}
+{% if item.source_subject %}<p>From {{ scope }} <a href="{% url 'metadata-facts' scope item.source_subject %}?field={{ field|urlencode }}&amp;compare={{ item.origin_id }}#comparison">{{ item.source_subject }} · View original evidence #{{ item.origin_id }}</a></p>{% endif %}
 <div class="cme-pair"><div>Previous<div class="cme-value">{{ item.before }}</div></div><div>Selected<div class="cme-value">{{ item.after }}</div></div></div>
 <details><summary>Original evidence</summary><div class="cme-value">{{ item.origin }}</div></details></div>
 {% empty %}No staff decisions recorded on this page.{% endfor %}
 {% include 'native/fact_pager.html' with list_page=decision_page anchor="decisions" landmark="Staff decisions" %}</details>
 {% include 'native/fact_research.html' %}
 </div></div></div>
-<script defer src="{% static 'fact-desk.js' %}"></script>
+<script defer src="{% static 'fact-desk.js' %}?v=p5d1"></script>
 {% endblock %}

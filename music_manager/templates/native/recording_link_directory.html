@@ -45,6 +45,7 @@
         {% if row.uses %}<a class="dashboard-button" href="?tab=matches&amp;candidate={{ item.pk }}&amp;owner={{ row.pk }}#directory">Inspect separate placements</a>{% endif %}
       {% else %}
         <summary><span>Disc {{ row.disc }} · Track {{ row.position }}</span><strong>{{ row.title }}<small>{{ row.edition.album_artist_credit }} · {{ row.edition.title }} · {{ row.edition.date|default:"Undated" }}</small></strong><span>{{ row.edition.local_state|default:"Provider"|capfirst }} · {% if row.has_audio %}Audio recorded{% else %}No audio recorded{% endif %}</span></summary>
+        <p>Track artist · {{ row.display_artist|default:"Unknown artist" }}{% if row.credit_protected %} · Protected placement credit{% endif %}</p>
         <p>Placement · <code data-copy>{{ row.pk }}</code></p>
         <div class="dashboard-actions flex-wrap">
           <a class="dashboard-button" href="{% url 'album' row.edition_id %}?track={{ row.pk }}" target="_blank" rel="noopener">Open edition ↗</a>

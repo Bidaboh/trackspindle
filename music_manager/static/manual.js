@@ -3,7 +3,8 @@
   const root = byId('manual-desk');
   const form = byId('identity-form');
   const dialog = byId('mi-dialog');
-  if (!dialog.showModal || !window.fetch) return;
+  const session = window.TrackSession;
+  if (!dialog.showModal || !window.fetch || !session?.read || session.ended) return;
   const input = name => form.elements.namedItem(name);
   const value = name => input(name).value.trim();
   const picked = kind => byId('mi-picked-' + kind);
@@ -52,7 +53,7 @@
   async function fragment(params, selector) {
     const url = new URL(root.dataset.review, location.origin);
     url.search = new URLSearchParams(params);
-    const response = await fetch(url, {cache:'no-store', redirect:'error'});
+    const response = await session.read(url);
     if (!response.ok) throw Error();
     const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
     const part = doc.querySelector(selector);
@@ -69,6 +70,8 @@
   function range(start = '', delay = 0) {
     clearTimeout(timer);
     const serial = ++rangeSerial;
+    const current = () => serial === rangeSerial && !session.ended && root.isConnected &&
+      positions.isConnected && status.isConnected && form.isConnected;
     status.textContent = '';
     if (value('target_mode') !== 'existing' || !value('draft')) {
       positions.textContent = value('target_mode') === 'new' ?
@@ -78,29 +81,32 @@
     }
     positions.textContent = 'Checking positions…';
     timer = setTimeout(async () => {
+      if (!current()) return;
       try {
         const part = await fragment({desk:'positions', draft:value('draft'), disc:value('disc'),
           position:value('position'), start, inbox:root.dataset.inbox}, '[data-mi-range]');
-        if (serial !== rangeSerial) return;
+        if (!current()) return;
         positions.replaceChildren(part);
         occupancy();
         if (start) byId('mi-disc').focus({preventScroll:true});
       } catch {
-        if (serial === rangeSerial) positions.textContent = 'Positions unavailable. Reopen the review to check current source and catalog state.';
+        if (current()) positions.textContent = 'Positions unavailable. Reopen the review to check current source and catalog state.';
       }
     }, delay);
   }
 
   async function find(params) {
     const serial = ++lookupSerial;
+    const current = () => serial === lookupSerial && !session.ended && root.isConnected &&
+      results.isConnected && dialog.isConnected && dialog.open;
     results.textContent = 'Searching the catalog…';
     try {
       const part = await fragment(params, '[data-mi-results]');
-      if (serial !== lookupSerial) return;
+      if (!current()) return;
       results.replaceChildren(part);
       dialog.scrollTop = 0;
     } catch {
-      if (serial === lookupSerial) results.textContent = 'Search unavailable. Check the review status and try again.';
+      if (current()) results.textContent = 'Search unavailable. Check the review status and try again.';
     }
   }
 

@@ -1,6 +1,7 @@
 """Descriptive groups for the background collector. No tag or provider requests."""
 from collections import Counter
 from datetime import timezone as utc
+from uuid import uuid4
 
 from django.db import connection
 from django.db.models import Count, Q
@@ -76,15 +77,14 @@ WITH facts AS (
 ), chosen AS (
     SELECT DISTINCT ON (subject) subject, labels, rights
     FROM candidates ORDER BY subject, manual DESC, priority, id
-), tags AS (
-    SELECT subject, lower(trim(value)) AS label FROM chosen
-    CROSS JOIN LATERAL jsonb_array_elements_text(
-        CASE WHEN jsonb_typeof(labels) = 'array' THEN labels ELSE '[]'::jsonb END
-    ) AS tag(value)
-    WHERE rights <> 'withheld' AND trim(value) <> ''
+), buckets AS (
+    SELECT row_number() OVER () AS bucket, labels, count(*) AS weight
+    FROM chosen WHERE rights <> 'withheld' AND jsonb_typeof(labels) = 'array'
+    GROUP BY labels
 )
-SELECT label, count(DISTINCT subject) AS n FROM tags
-GROUP BY GROUPING SETS ((label), ()) ORDER BY n DESC, label NULLS FIRST
+SELECT bucket, weight, item.value #>> '{{}}'
+FROM buckets CROSS JOIN LATERAL jsonb_array_elements(labels) AS item(value)
+WHERE jsonb_typeof(item.value) = 'string'
 """
 GENRES = """
     SELECT t.id AS subject, t.id AS track_id, t.recording_id, t.edition_id, e.album_id,
@@ -106,19 +106,47 @@ def labels(field, entries, scopes):
     result = {'known': 0, 'rows': []}
     if not MetadataFact.objects.filter(selected=True, field=field).exists():
         return result
-    with connection.cursor() as cursor:
-        cursor.execute(sql, [field])
-        for name, count in cursor:
-            if name is None:
-                result['known'] = count
-                continue
-            try:
-                label = safe_text(name)
-            except ValueError:
-                continue
-            result['rows'].append([label, count])
-            if len(result['rows']) == 20:
-                break
+    # Keep Python's text acceptance and case folding. Spill distinct values
+    # to this connection's temporary schema, including duplicates within a
+    # single multi-valued fact. No vocabulary-sized collection in the worker.
+    table='mm_labels_'+uuid4().hex
+    with connection.cursor() as store:
+        store.execute(f'CREATE TEMP TABLE {table} (bucket bigint, weight bigint, label text COLLATE "C") '
+                      'ON COMMIT PRESERVE ROWS')
+        try:
+            with connection.chunked_cursor() as cursor:
+                cursor.execute(sql,[field])
+                while batch:=cursor.fetchmany(512):
+                    accepted=[]
+                    for bucket,weight,value in batch:
+                        try:
+                            name=safe_text(value).casefold()
+                        except ValueError:
+                            continue
+                        if name!='unknown':
+                            accepted.append((bucket,weight,name))
+                    if accepted:
+                        store.execute(f'INSERT INTO pg_temp.{table} SELECT * FROM '
+                                      'unnest(%s::bigint[],%s::bigint[],%s::text[])',
+                                      [list(column) for column in zip(*accepted)])
+            # One vote per normalized label per subject. Count each nonempty
+            # bucket's weight just once for the denominator, before LIMIT.
+            store.execute(f"""
+                WITH unique_labels AS (
+                    SELECT DISTINCT bucket,weight,label FROM pg_temp.{table}
+                ), votes AS (
+                    SELECT label,weight,row_number() OVER (PARTITION BY bucket) AS ordinal
+                    FROM unique_labels
+                )
+                SELECT label,sum(weight) AS total,
+                       sum(sum(weight) FILTER (WHERE ordinal=1)) OVER () AS known
+                FROM votes GROUP BY label ORDER BY total DESC,label LIMIT 20
+            """)
+            for name,count,known in store:
+                result['known']=int(known)
+                result['rows'].append([name,int(count)])
+        finally:
+            store.execute(f'DROP TABLE pg_temp.{table}')
     return result
 
 

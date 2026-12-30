@@ -7,7 +7,6 @@ import os
 from django.utils.dateparse import parse_datetime
 from io import BytesIO
 import shutil
-import tempfile
 from datetime import timedelta
 from pathlib import Path
 from django.contrib.auth.decorators import login_required
@@ -17,7 +16,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_POST
 from django.utils import timezone
 from django.db.models import Count,Q
-from .configuration import effective,ROLES
+from .configuration import effective
 from .models import AudioAsset, Control, Edition, Job, Location, MaintenanceEvent, ProviderCache, ProviderLimit, Review, FileOperation, Worker
 from . import archive_index, backups, database_page, database_storage, space, storage_budget
 from .logfiles import diagnostic, preview
@@ -32,6 +31,18 @@ def maintenance_error(exc):
 
 def staff(request):
     return request.user.is_staff
+
+
+def recovery_admitted(request,config=None):
+    """Recheck after waiting for discovery and Control. Release before media I/O."""
+    from .reviews import staff_current
+    if not staff_current(request.user,config):
+        return HttpResponseForbidden('Administrator access, settings or restore status changed.')
+    try:
+        signing.loads(request.POST.get('_approval',''),salt='native.action.approval',max_age=900)
+    except signing.BadSignature:
+        return confirmation_problem(request,'The confirmation expired. Review the current item again.')
+    return None
 
 @login_required
 @never_cache
@@ -65,7 +76,12 @@ def database(request):
     status.update(database_page.export_summary(history))
     attempt = status['latest_attempt']
     interval = config['BACKUP_INTERVAL_HOURS']
-    due = attempt.created_at + timedelta(hours=interval) if interval and attempt else None
+    status['schedule_warning'] = config.get('invalid_backup_interval', False)
+    try:
+        due = attempt.created_at + timedelta(hours=interval) if interval and attempt else None
+    except (OverflowError, ValueError, TypeError):
+        due = None
+        status['schedule_warning'] = True
     status.update(interval=interval, next_due=due if due and due > timezone.now() else None,
                   current_schema=backups.SCHEMA, reserve=config['MIN_FREE_SPACE_MIB'] * 1024 * 1024,
                   database_bytes=database_storage.live_bytes(), upload_budget=storage_budget.read().get('upload'))
@@ -103,21 +119,22 @@ def database(request):
 def rescan_backups(request):
     if not staff(request):return HttpResponseForbidden()
     if not archive_index.request(request.user.pk):
-        return HttpResponse('Another database operation is active',status=409)
+        return HttpResponse('Access changed or another database operation is active. Reload Database.',status=409)
     return redirect('database')
 
 @login_required
 @require_POST
 def backup(request):
     if not staff(request):return HttpResponseForbidden()
-    if backups.request_backup(effective()) is None:
-        return HttpResponse('Another database operation is active',status=409)
+    if backups.request_backup(effective(),actor=request.user.pk) is None:
+        return HttpResponse('Access, settings or database activity changed. Reload Database.',status=409)
     return redirect('database')
 
 @login_required
 def download(request,identifier,kind):
     if not staff(request):return HttpResponseForbidden()
     config=effective()
+    storage_budget.release_connection()
     try:
         if kind not in ('dump','manifest'):raise ValueError('Invalid download')
         stream,raw,data=backups.checked_archive(config,identifier)
@@ -178,7 +195,7 @@ def restore(request,identifier):
         import secrets,hashlib
         from django.conf import settings
         token=secrets.token_urlsafe(32)
-        backups.request_restore(identifier,identity,hashlib.sha256(token.encode()).hexdigest(),previous)
+        backups.request_restore(identifier,identity,hashlib.sha256(token.encode()).hexdigest(),previous,request.user.pk)
     except (OSError,ValueError,KeyError) as exc:
         return confirmation_problem(request, diagnostic(exc), uncertain=True)
     response=redirect('restore-progress')
@@ -189,18 +206,11 @@ def restore(request,identifier):
 @never_cache
 def system(request):
     if not staff(request):return HttpResponseForbidden()
+    from .system_page import capacity, overview
     config=effective()
-    disks=[]
+    storage_budget.release_connection()
     reserve=config['MIN_FREE_SPACE_MIB']*1024*1024
-    paths={role:Path(config[key]) for role,key in ROLES.items()}
-    paths['Conversion scratch']=Path(tempfile.gettempdir())
-    paths['Backups']=Path(config['BACKUP_DIRECTORY_PATH'])
-    for role,path in paths.items():
-        try:
-            info=shutil.disk_usage(path)
-            disks.append({'role':role,'path':str(path),'total':info.total,'free':info.free,'low':info.free<=reserve})
-        except OSError:
-            disks.append({'role':role,'path':str(path),'error':'Unavailable'})
+    disks=capacity(config,reserve)
     cutoff=timezone.now()-timedelta(seconds=LEASE_SECONDS)
     workers=Worker.objects.exclude(state='offline').aggregate(
         working=Count('pk',filter=Q(heartbeat__gte=cutoff,state='working')),
@@ -237,6 +247,8 @@ def system(request):
                 configured = 'Configured'
                 if role=='backup' and (not backup or backup==primary):
                     configured='Same as primary' if backup else 'Not configured'
+                if config.get('invalid_' + role + '_url'):
+                    configured='Invalid · correct in Settings'
                 endpoints.append({'role':role,'configured':configured,'status':label,'code':detail.get('http_status'),
                     'checked':parse_datetime(detail.get('checked_at') or ''),
                     'success':parse_datetime(detail.get('last_success') or ''),
@@ -249,7 +261,6 @@ def system(request):
             'wait_until':row.next_request if row and row.next_request>now else None})
     cache=[{**item,'next_expiry':parse_datetime(item.get('next_expiry') or '')} for item in stats.get('cache',[])]
     from . import recovery
-    from .system_page import overview
     summary = overview(request, config, workers, stale, disks, providers, storage)
     tab = summary['tab']
     if tab == 'cleanup':
@@ -304,6 +315,8 @@ def clean_hold(request,pk):
                 control=Control.objects.select_for_update().get(pk=1)
                 if not control.paused or Job.objects.filter(state='running').exists() or MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists():
                     return confirmation_problem(request, 'Pause and drain processing before hold cleanup')
+                refused=recovery_admitted(request,config)
+                if refused is not None:return refused
                 event=MaintenanceEvent.objects.create(kind='hold_cleanup',state='running',details={'location':str(loc.pk),'actor':request.user.pk})
             try:
                 cleanup.remove_hold(loc,config,request.user.pk)
@@ -318,12 +331,10 @@ def clean_hold(request,pk):
     return redirect('system')
 
 def recent_logs():
-    from .logfiles import DIRECTORY
-    path=DIRECTORY/'application.log'
+    from .logfiles import private_log_reader
+    storage_budget.release_connection()
     try:
-        if path.is_symlink() or not path.is_file():
-            return ''
-        with path.open('rb') as stream:
+        with private_log_reader() as stream:
             start=max(0,os.fstat(stream.fileno()).st_size-65536)
             stream.seek(start)
             data=stream.read(65536)
@@ -346,6 +357,8 @@ def clean_recovery(request,kind,identifier):
                 control=Control.objects.select_for_update().get(pk=1)
                 if not control.paused or Job.objects.filter(state='running').exists() or FileOperation.objects.filter(state__in=['pending','conflict']).exists() or MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists():
                     return confirmation_problem(request, 'Pause/drain processing and finish pending operations before cleanup')
+                refused=recovery_admitted(request)
+                if refused is not None:return refused
                 event=MaintenanceEvent.objects.create(kind='recovery_cleanup',state='running',details={'kind':kind,'identifier':identifier,'actor':request.user.pk})
             try:
                 if kind=='archive':
@@ -383,7 +396,8 @@ def import_local(request):
 @require_POST
 def cancel_operation(request,pk):
     if not staff(request):return HttpResponseForbidden()
-    if getattr(request, 'confirmed_action', None)!='CANCEL':
+    withdraw=request.POST.get('action')=='withdraw'
+    if getattr(request, 'confirmed_action', None)!=('WITHDRAW' if withdraw else 'CANCEL'):
         return HttpResponse('Confirm the action to confirm cancellation of the file intent',status=400)
     from . import retention,operation_recovery
     from django.db import transaction
@@ -393,10 +407,18 @@ def cancel_operation(request,pk):
                 control=Control.objects.select_for_update().get(pk=1)
                 if not control.paused or Job.objects.filter(state='running').exists() or MaintenanceEvent.objects.filter(state__in=['queued','running']).exclude(kind='permanent_reconcile').exists():
                     return confirmation_problem(request, 'Pause and drain processing and finish active maintenance first')
-                event=MaintenanceEvent.objects.create(kind='operation_recovery',state='running',details={'operation':str(pk),'actor':request.user.pk})
+                try:
+                    op=operation_recovery.reviewed_operation(request,pk,lock=True)
+                except ValueError as exc:
+                    return confirmation_problem(request,str(exc))
+                refused=recovery_admitted(request)
+                if refused is not None:return refused
+                event=MaintenanceEvent.objects.create(kind='operation_recovery',state='running',
+                    details={'operation':str(pk),'job':str(op.job_id),'actor':request.user.pk,
+                             'revision':op.updated_at.isoformat(),'state':op.state,'withdraw':withdraw})
             try:
-                op=get_object_or_404(FileOperation,pk=pk,state__in=['pending','conflict'])
-                operation_recovery.abandon(op,effective(),request.user.pk)
+                op=operation_recovery.reviewed_operation(request,pk)
+                operation_recovery.abandon(op,effective(),request.user.pk,withdraw=withdraw)
                 event.state='succeeded'
             except Exception:
                 event.state='failed'

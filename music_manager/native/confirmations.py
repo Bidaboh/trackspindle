@@ -26,6 +26,7 @@ ACTIONS = {
 # Presentation only. The action, signed payload and final checks stay independent.
 PROTECTIONS = {
     'CANCEL': 'Installed files and conflicting destinations remain protected.',
+    'WITHDRAW': 'The conflicting catalog entry stays unchanged. Both album versions are preserved.',
     'CANCEL JOB': 'Media, staged files and job history stay intact.',
     'DEFER': 'The existing file stays in place. Its identity remains unresolved.',
     'UPDATE': 'Adopted files stay read-only. Previous managed bytes remain available for recovery.',
@@ -52,6 +53,10 @@ def action_for(request):
     if name not in ACTIONS and name not in ('backup-restore', 'publish-album', 'metadata-facts', 'artwork-review'):
         return None
     action = request.POST.get('action')
+    if name == 'cancel-operation' and action == 'withdraw':
+        return ('WITHDRAW', 'Roll back unregistered album',
+                'Move the verified album back to its recorded staging folder and cancel this installation. '
+                'Restore the verified previous album if one was archived. The new version will no longer be visible in share.')
     if name == 'backup-restore' and action != 'review':
         return ('RESTORE', 'Replace database', 'Replace the current database with the reviewed signed backup after the safety backup and validation. Processing stays paused.')
     if name == 'publish-album' and request.POST.get('relocate') == '1':
@@ -148,6 +153,10 @@ class ConfirmationMiddleware:
                 return problem(request, 'This confirmation expired. Check the current record and review the action again.', status=400)
             except signing.BadSignature:
                 return problem(request, 'Confirmation expired or invalid. Review the action again.', status=400)
+            if code == 'UPDATE':
+                if not isinstance(approved, list) or len(approved) != len(state) + 1:
+                    return problem(request, 'Reopen the catalog and review the current selection.')
+                request.confirmed_revision = approved.pop()
             if approved != state:
                 return problem(request, 'The confirmation does not match this action. Review again.', status=400)
             request.confirmed_action = code
@@ -165,12 +174,30 @@ class ConfirmationMiddleware:
             display_subject = f"Edition {kwargs['pk']}"
             cancel_url = reverse('album', args=[kwargs['pk']])
         elif route == 'update-metadata':
+            from . import metadata_update
+            from .models import Location
+            try:
+                revision, details = metadata_update.preview(kwargs['pk'], request.POST.get('observation'))
+            except (Location.DoesNotExist, ValueError):
+                return problem(request, 'The selection changed or is unavailable. Reopen Audio Catalog after inventory finishes.')
+            state.append(revision)
+            visible.extend(details)
             display_subject = f"File location {kwargs['pk']}"
             cancel_url = reverse('file-detail', args=[kwargs['pk']])
         elif route == 'metadata-request-stop':
             display_subject = f"Metadata request {kwargs['pk']}"
         elif route == 'cancel-operation':
-            display_subject = f"File operation {kwargs['pk']}"
+            from .operation_recovery import reviewed_operation
+            try:
+                op = reviewed_operation(request, kwargs['pk'])
+            except ValueError as exc:
+                return problem(request, str(exc))
+            display_subject = op.destination
+            visible = [('File operation', str(op.pk)), ('State', op.state),
+                       ('Job', f'{op.job_id} · {op.job.kind} · {op.job.state}'),
+                       ('Expected SHA-256', op.expected_sha256)]
+            if op.details.get('old_directory'):
+                visible.append(('Previous directory', op.details['old_directory']))
             cancel_url = reverse('system') + '?tab=recovery'
         elif route in ('clean-hold', 'clean-recovery'):
             display_subject = 'Recovery item ' + str(kwargs.get('pk') or kwargs.get('identifier'))
@@ -326,11 +353,19 @@ class ConfirmationMiddleware:
             back = request.POST.get('back', '')
             if back:
                 cancel_url += '?' + urlencode({'back': history_return(back)})
+        if code == 'MERGE':
+            from .catalog_views import merge_revision
+            if kwargs.get('kind') not in ('artist','album'):
+                return problem(request, 'Choose a valid identity type.')
+            revision, counts = merge_revision(kwargs['kind'], source, target)
+            if revision != request.POST.get('merge_revision'):
+                return problem(request, 'The merge scope changed. Reopen the comparison and review both identities.')
+            visible.extend(counts)
         response = render(request, 'native/action_confirm.html', {
             'title': title, 'effect': effect, 'fields': fields, 'choices': visible,
             'status_url': status_url(request), 'protection': PROTECTIONS.get(code), 'restore_review': code == 'RESTORE',
             'prior_preview': code in ('RESTORE', 'RELOCATE'),
-            'danger': code in ('REMOVE', 'RESTORE', 'MERGE', 'CHANGE ACCESS'),
+            'danger': code in ('WITHDRAW', 'REMOVE', 'RESTORE', 'MERGE', 'CHANGE ACCESS'),
             'full_review': code in ('MERGE', 'RESTORE', 'RELOCATE', 'START REQUEST'),
             'action_label': 'Merge identities' if code == 'MERGE' else title,
             'destination': request.get_full_path(), 'subject': display_subject,

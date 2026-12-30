@@ -21,7 +21,8 @@
       <div class="col-auto"><button class="btn btn-primary btn-sm">Run comparison</button>
         <a class="ms-2" href="{% url 'identification-simulation' %}">Reset</a></div>
     </div>
-    <p class="detail-help mt-2 mb-0">Profile and engine filter recorded history. Unknown versions drop out when filtered. Dates refer to job creation. Proposed profile applies only to the saved final proposal.</p>
+    <p class="detail-help mt-2 mb-0">Profile and engine filter recorded history. Unknown versions drop out when filtered. Dates refer to job creation in the installation time zone. Proposed profile applies only to the saved final proposal.</p>
+    <p class="detail-help mb-0">Pending reviews and manual approvals cover incoming identity cases only. They exclude existing-library adoption, quality checks and reviews of unknown purpose. Choose first decisions or first automatic placements to include existing-library jobs.</p>
   </form>
   </details>
   <details class="detail-panel mb-3">
@@ -29,19 +30,23 @@
     <ul class="mt-2">
       <li>First decisions count jobs once. Pending reviews and approval events can overlap those jobs. Compare each population separately.</li>
       <li>Snapshot v1 rechecks the original profile before trying the proposed profile with the other settings unchanged. A new pass shows the old blocker. A new hold shows the proposed blocker. Custom uses the saved custom limits.</li>
-      <li>Partial results use legacy profile inputs with default settings. Original settings and checks outside the profile may be unknown. Earlier failures, changed releases and incomplete snapshots cannot establish a new automatic decision.</li>
+      <li>The profile check is unavailable when the original settings, decision stage or versioned inputs are missing or incompatible. We never fill gaps with current defaults. Other comparisons may still have enough evidence to report a result.</li>
       <li>Recording timing compares the 250 ms target limit and 1,000 ms advantage with your proposed values when rival recording codes are missing. Older observations require all saved hits. Missing timing stays unresolved.</li>
       <li>Combined evidence applies your timing and profile choices to an unresolved shared recording and its own saved position. A recheck still needs a fresh album assignment and all live safeguards. Manual comparisons use that same saved placement.</li>
-      <li>Without exceptions counts each recorded exception a first automatic decision relied on. One decision can use several. Older observations can lack these details. Removing an exception sends the original proposal back for review in this scenario.</li>
+      <li>Recorded exceptions and support counts flags saved with first automatic placements. One placement can have several flags. A flag alone cannot show whether removing an exception would change the outcome. Missing flags, unknown engines and unsupported observations leave dependencies uncertain.</li>
       <li>The score scenario deliberately ignores safeguards to expose risky choices. It estimates the highest distinct placement from retained suggestions, excluding manual searches and tied leaders. Approval comparisons use only the same review. Disagreement warrants inspection.</li>
       <li>For first automatic decisions, a separate scenario requires a completed AcoustID lookup even for exact audio. Completion alone says nothing about the correctness of a match.</li>
       <li>No provider searches, catalog rechecks, file access, quality changes or approvals occur. Processing may change the history between pages.</li>
     </ul>
   </details>
-  {% if page %}
+  {% if page.number %}
   <section class="detail-panel">
-    <h2>Results for this page</h2>
-    <p class="detail-help">{{ page.start_index }}–{{ page.end_index }} of {{ page.paginator.count }} matching records. Counts below cover only the displayed rows.</p>
+    <h2>Results for page {{ page.number }}</h2>
+    <p class="detail-help">{{ page|length }} records on this page. Comparison counts cover only these rows.
+      {% if matching != None %}{{ matching }} matching records across all pages at the time of the count. <a href="{{ recount_url }}">Refresh count</a>{% else %}<a href="{{ recount_url }}">Count all matching records</a>{% endif %}
+      {% if page.number > 1 %}<a href="{{ page.first_url }}">First page</a>{% endif %}
+    </p>
+    {% if not rows %}<p>{% if page.number > 1 %}This page no longer has matching records. Return to the first page to refresh the comparison.{% elif form.source.value == 'adopt' and ranked %}Existing-library reviews are outside this comparison. Select a first-decision population or change the source.{% else %}No matching records. Clear the engine and profile filters to include older history.{% endif %}</p>{% endif %}
     <div class="row g-3">
       {% for heading,counts in totals %}<div class="col-12 col-md-6 col-xl-3">
         <h3 class="h6">{{ heading }}</h3>
@@ -49,13 +54,14 @@
       </div>{% endfor %}
     </div>
   </section>
+  {% if rows %}
   <section class="detail-panel">
     <h2>Decision details</h2>
     <div class="table-responsive"><table class="table table-sm align-middle text-break">
       <thead><tr><th>Job and evidence</th><th>Original decision</th>{% if recommended %}<th>What to review</th>{% else %}<th>Profile check</th><th>Recording timing</th><th>Combined evidence</th>{% endif %}{% if ranked %}<th>Score scenario</th>{% endif %}{% if manual %}<th>Compared with approval</th>{% endif %}</tr></thead>
       <tbody>{% for row in rows %}<tr>
         <td><a href="{% url 'job' row.job %}">{{ row.job|stringformat:"s"|slice:":8" }}</a>
-          <small class="d-block">{{ row.date|date:"SHORT_DATETIME_FORMAT" }} · Engine {{ row.engine|default:"unknown" }}</small>{{ row.source }}</td>
+          <small class="d-block">{{ row.date|date:"SHORT_DATETIME_FORMAT" }} · Engine {{ row.engine|default:"unknown" }}</small>{% if row.adoption %}Existing library · {% endif %}{{ row.source }}</td>
         <td>{{ row.original }}{% if row.lookup %}<small class="d-block">{{ row.lookup }}</small>{% endif %}{% if row.revised %} · later revised{% endif %}{% if row.reason %}<small class="d-block">{{ row.reason|truncatechars:180 }}</small>{% endif %}</td>
         {% if not recommended %}<td><strong>{{ row.result }}</strong><small class="d-block">{{ row.detail|truncatechars:200 }}</small></td>
         <td>{{ row.timing }}</td>{% endif %}
@@ -64,15 +70,9 @@
         {% if manual %}<td>{% for item in row.matches %}<div>{{ item }}</div>{% endfor %}</td>{% endif %}
       </tr>{% endfor %}</tbody>
     </table></div>
-    <nav class="d-flex flex-wrap gap-3 align-items-center" aria-label="Simulation results">
-      {% if page.has_previous %}<a class="text-nowrap" href="{% querystring page=page.previous_page_number %}">Previous Page</a>{% endif %}
-      <form method="get">{% if recommended %}<input type="hidden" name="preset" value="recommended">{% else %}{% for field in form %}{{ field.as_hidden }}{% endfor %}{% endif %}
-        <label>Page <input type="number" name="page" min="1" max="{{ page.paginator.num_pages }}" value="{{ page.number }}"> of {{ page.paginator.num_pages }}</label>
-        <button class="dashboard-button dashboard-button-small">Go</button>
-      </form>
-      {% if page.has_next %}<a class="text-nowrap" href="{% querystring page=page.next_page_number %}">Next Page</a>{% endif %}
-    </nav>
+    {% include 'native/pager.html' with pager_label='Simulation results' %}
   </section>
-  {% elif not form.errors %}<p>No matching records. Clear the engine and profile filters to include older history.</p>{% endif %}
+  {% endif %}
+  {% endif %}
 </div>
 {% endblock %}

@@ -201,11 +201,11 @@ def collect(config, track, ids, job):
             if mid and mid not in works:works[mid]=lookup(config,'work',mid,notices,sources=sources)
     queue.checkpoint(job,'enrich_contributors',65,job.result)
     artists={}
-    for credit in (release.get('artist-credit'),entry.get('artist-credit'),
-                   facts.mapping(recording).get('artist-credit'),facts.mapping(group).get('artist-credit')):
-        for item in facts.credit_values(credit):
+    for origin,body in (('release',release),('track',entry),('recording',recording),('release-group',group)):
+        for item in facts.credit_values(facts.mapping(body).get('artist-credit')):
             mid=safe_id(item.get('artist_id'))
-            if mid and mid not in artists:artists[mid]=lookup(config,'artist',mid,notices,sources=sources)
+            if mid and mid not in artists:
+                artists[mid]=(origin,lookup(config,'artist',mid,notices,sources=sources))
     return release,group,medium,entry,recording,works,artists,notices,sources
 
 
@@ -229,30 +229,30 @@ def names(data,key):
     return facts.texts([facts.mapping(v).get('name') for v in facts.sequence(facts.mapping(data).get(key))])
 
 
-def save(subject,key,vals,mid,rights='allowed',precision=''):
-    return facts.optional(subject,key,vals,mid,precision,rights=rights)
+def save(subject,key,vals,mid,rights='allowed',precision='',*,select=True):
+    return facts.optional(subject,key,vals,mid,precision,rights=rights,select=select)
 
 
-def genres(subject,data,mid):
+def genres(subject,data,mid,*,select=True):
     # Genre assignments are user tags (supplementary CC BY-NC-SA data),
     # not the CC0 genre vocabulary itself. Store withheld from export.
     rows=[v for v in facts.sequence(facts.mapping(data).get('genres'))
           if isinstance(v,dict) and type(v.get('count')) is int and v['count']>0]
     rows.sort(key=lambda x:(-x['count'],str(x.get('name',''))))
-    save(subject,'genre',facts.texts([v.get('name') for v in rows]),mid,rights='withheld')
+    save(subject,'genre',facts.texts([v.get('name') for v in rows]),mid,rights='withheld',select=select)
 
 
-def official_links(subject,data,mid):
+def official_links(subject,data,mid,*,select=True):
     urls=[]
     for r in relations(data):
         if r.get('target-type')!='url' or r.get('type') not in ('official homepage','official site'):continue
         value=facts.mapping(r.get('url')).get('resource')
         try:urls.append(fields.safe_text(value,url=True))
         except ValueError:continue
-    save(subject,'website',urls,mid)
+    save(subject,'website',urls,mid,select=select)
 
 
-def entity(kind,data):
+def entity(kind,data,parent,parent_id,relationship,notices,*,lookup_response=False):
     """Only exact public IDs resolve internal targets, never name matching.
     Caller holds native-catalog-identity transaction lock.
     """
@@ -262,11 +262,28 @@ def entity(kind,data):
     if not mid:return None
     model=Artist if kind=='artist' else Work
     existing=list(ExternalIdentity.objects.filter(provider='musicbrainz',kind=kind,external_id=mid,
-                  entity_id__isnull=False).values_list('entity_id',flat=True).distinct()[:2])
-    if len(existing)>1:return None
-    if existing:return model.objects.filter(pk=existing[0]).first()
+                  entity_id__isnull=False).order_by('entity_id','pk').distinct('entity_id')
+                  .values_list('entity_id','evidence__source')[:2])
+    if len(existing)>1:
+        notices.add(kind.capitalize()+' mapping has multiple catalog owners. No target chosen.')
+        return None
+    if existing:
+        pk,source=existing[0]
+        current=model.objects.filter(pk=pk).first()
+        if not current or (kind=='artist' and current.merged_into_id):
+            notices.add(kind.capitalize()+' mapping has no current catalog owner.')
+            return None
+        # Older enrichment used the same label as release registration.
+        # Never rewrite the original claim based on a later observation.
+        if source=='validated release manifest' and (
+                kind=='work' or facts.mapping(current.provenance).get('source')!=source):
+            notices.add(kind.capitalize()+' mapping has an uncertain historical source.')
+        return current
     defaults={'name':name,'normalized_name':matching.normalize(name)[:512]} if kind=='artist' else {'title':name}
-    return identity.mapped(kind,mid,model,defaults)
+    evidence={'source':'musicbrainz enrichment','parent_scope':facts.scope_of(parent),
+              'parent_entity':str(parent.pk),'parent_external':parent_id,
+              'relationship':relationship,'target_lookup':lookup_response}
+    return identity.mapped(kind,mid,model,defaults,evidence=evidence)
 
 
 def clean_text(value):
@@ -287,14 +304,14 @@ def link(subject,mid,target,target_data,role,details):
         'source_entity':mid,'target_external':external,'details':details})
 
 
-def credit_links(subject,data,mid):
+def credit_links(subject,data,mid,notices):
     credit=facts.credit_values(data)
     if not credit:return
     try:credit=fields.normalize('artist_credit',facts.scope_of(subject),credit)
     except (ValueError,TypeError,KeyError):return
     for i,item in enumerate(credit):
         target_data={'id':item['artist_id'],'name':item['name']}
-        link(subject,mid,entity('artist',target_data),target_data,'artist credit',
+        link(subject,mid,entity('artist',target_data,subject,mid,'artist credit',notices),target_data,'artist credit',
              {'position':i,'credited_as':item['name'],'joinphrase':item['joinphrase']})
 
 
@@ -333,7 +350,7 @@ def relationship_details(relation):
     return d
 
 
-def relation_facts(subject,data,mid):
+def relation_facts(subject,data,mid,notices):
     collected={}
     for relation in relations(data):
         kind=relation.get('target-type')
@@ -345,7 +362,7 @@ def relation_facts(subject,data,mid):
                 if isinstance(subject,Recording) and role=='performance':pass
                 elif isinstance(subject,Work) and role in WORK_RELATIONS:pass
                 else:continue
-            target=entity(kind,target_data)
+            target=entity(kind,target_data,subject,mid,role,notices)
             if target is None or (isinstance(subject,Work) and kind=='work' and target.pk==subject.pk):continue
             details=relationship_details(relation)
             link(subject,mid,target,target_data,role,details)
@@ -404,9 +421,9 @@ def persist(track,ids,collected):
     save(med,'media',facts.texts([medium.get('format')]),med_source)
     count=medium.get('track-count')
     if type(count) is int:save(med,'mediumtrackcount',[count],med_source)
-    credit_links(edition,release.get('artist-credit'),ids['release'])
-    credit_links(track,entry.get('artist-credit'),ids['track'])
-    relation_facts(edition,release,ids['release'])
+    credit_links(edition,release.get('artist-credit'),ids['release'],notices)
+    credit_links(track,entry.get('artist-credit'),ids['track'],notices)
+    relation_facts(edition,release,ids['release'],notices)
     official_links(edition,release,ids['release'])
     if group:
         date_fact(edition.album,'originaldate',group.get('first-release-date'),ids['release-group'])
@@ -422,15 +439,15 @@ def persist(track,ids,collected):
                  if isinstance(row,dict) and row.get('type')!='Search hint'
                  and (name:=clean_text(row.get('name'))) and name!=recording.get('title')]
         save(rec,'alternatetitle',aliases,mid,rights='unreviewed')
-        credit_links(rec,recording.get('artist-credit'),mid)
-        relation_facts(rec,recording,mid)
+        credit_links(rec,recording.get('artist-credit'),mid,notices)
+        relation_facts(rec,recording,mid,notices)
         genres(rec,recording,mid)
         official_links(rec,recording,mid)
         # First release is not recording date.
         date_fact(rec,'originaldate',recording.get('first-release-date'),mid)
     for mid,data in works.items():
         if not data:continue
-        work=entity('work',data)
+        work=entity('work',data,rec,ids['recording'],'performance',notices,lookup_response=True)
         if not work:continue
         save(work,'worktitle',facts.texts([data.get('title')]),mid)
         save(work,'workalias',[name for row in facts.sequence(data.get('aliases'))
@@ -439,25 +456,34 @@ def persist(track,ids,collected):
         save(work,'worklanguage',values(data,'languages'),mid,rights='unreviewed')
         save(work,'worktype',facts.texts([data.get('type')]),mid,rights='unreviewed')
         save(work,'workiswc',values(data,'iswcs'),mid)
-        relation_facts(work,data,mid)
+        relation_facts(work,data,mid,notices)
         official_links(work,data,mid)
-    for mid,data in artists.items():
+    parents={'release':edition,'track':track,'recording':rec,'release-group':edition.album}
+    for mid,(origin,data) in artists.items():
         if not data:continue
-        artist=entity('artist',data)
+        artist=entity('artist',data,parents[origin],ids[origin],'artist credit',notices,lookup_response=True)
         if not artist:continue
-        persist_artist(artist,mid,data)
+        # A merge can give one canonical artist several MusicBrainz IDs
+        # even when each ID resolves to only one catalog owner.
+        try:
+            select=unique_id('artist',artist.pk)==mid
+        except ValueError:
+            select=False
+        if not select:
+            notices.add('Competing artist identities. Artist facts retained as alternatives without changing selection.')
+        persist_artist(artist,mid,data,select=select)
     return {'notices':sorted(notices),'sources':source_counts(sources),'lookups':lookup_summary(sources),'response_groups':coverage_summary(sources),
             'work_responses':sum(bool(v) for v in works.values()),
-            'artist_responses':sum(bool(v) for v in artists.values()),'works_looked_up':len(works),'artists_looked_up':len(artists)}
+            'artist_responses':sum(bool(v) for _,v in artists.values()),'works_looked_up':len(works),'artists_looked_up':len(artists)}
 
 
-def persist_artist(artist,mid,data):
-    save(artist,'artistsort',facts.texts([data.get('sort-name')]),mid)
-    save(artist,'artistalias',names(data,'aliases'),mid)
-    save(artist,'isni',values(data,'isnis'),mid)
-    save(artist,'ipi',values(data,'ipis'),mid)
-    genres(artist,data,mid)
-    official_links(artist,data,mid)
+def persist_artist(artist,mid,data,*,select):
+    save(artist,'artistsort',facts.texts([data.get('sort-name')]),mid,select=select)
+    save(artist,'artistalias',names(data,'aliases'),mid,select=select)
+    save(artist,'isni',values(data,'isnis'),mid,select=select)
+    save(artist,'ipi',values(data,'ipis'),mid,select=select)
+    genres(artist,data,mid,select=select)
+    official_links(artist,data,mid,select=select)
 
 
 @transaction.atomic
@@ -487,7 +513,11 @@ def process_artist(job,config):
         identity.lock_key('native-catalog-identity')
         current=Artist.objects.get(pk=artist.pk,merged_into__isnull=True)
         if unique_id('artist',current.pk)!=mid:raise ValueError('Accepted artist identity changed')
-        persist_artist(current,mid,data)
+        if (facts.mapping(current.provenance).get('source')!='validated release manifest'
+                and ExternalIdentity.objects.filter(provider='musicbrainz',kind='artist',
+                    entity_id=current.pk,external_id=mid,evidence__source='validated release manifest').exists()):
+            notices.add('Artist mapping has an uncertain historical source.')
+        persist_artist(current,mid,data,select=True)
         row.result={**row.result,'enrichment':{'notices':sorted(notices),'sources':source_counts(sources),'lookups':lookup_summary(sources),'response_groups':coverage_summary(sources),'artists_looked_up':1,'artist_responses':1}}
         row.progress=100;row.step='artist_catalog_enriched'
         queue.finish_locked(row,'succeeded')

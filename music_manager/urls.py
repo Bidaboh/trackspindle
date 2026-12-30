@@ -1,8 +1,7 @@
-from django.contrib.auth import views as auth
 from django.urls import path
 from music_manager.native import simulation_views, diagnostic_views, associations, bulk_retry, reconsider, live_counts
 from music_manager.native import first_setup, local_links, bulk_cleanup, playback_views, statistics_views, naming_views, operations
-from music_manager.native import local_editions
+from music_manager.native import local_editions, publication_inspection, stage_reset
 from music_manager.native import audio_inspection, discogs, permanent, artwork_review, views, reviews, album_views, maintenance_views, duplicates, catalog_views, accounts, file_details, cover_views, metadata_request_views, fact_views
 urlpatterns = [
     path('settings/associations/', associations.manage, name='associations'),
@@ -20,7 +19,7 @@ urlpatterns = [
     path('accounts/', accounts.index, name='accounts'),
     path('accounts/password/', accounts.ChangePassword.as_view(), name='change-password'),
     path('accounts/<int:pk>/access/', accounts.toggle, name='account-access'),
-    path('logout/', auth.LogoutView.as_view(), name='logout'),
+    path('logout/', accounts.SignOut.as_view(), name='logout'),
     path('healthz/', views.health),
     path('queue/', views.jobs, name='queue'),
     path('workers/', operations.manager, name='workers'),
@@ -40,6 +39,7 @@ urlpatterns = [
     path('queue/<uuid:pk>/defer-adoption/', views.defer_adoption, name='defer-adoption'),
     path('queue/<uuid:pk>/cancel/', views.cancel_job, name='cancel-job'),
     path('queue/<uuid:pk>/retry/', views.retry, name='retry'),
+    path('queue/<uuid:pk>/staged-copies/', stage_reset.review, name='review-staged-copies'),
     path('queue/<uuid:pk>/priority/', views.set_priority, name='job-priority'),
     path('metadata/facts/<str:scope>/<str:pk>/', fact_views.detail, name='metadata-facts'),
     path('metadata/requests/', metadata_request_views.index, name='metadata-requests'),
@@ -104,6 +104,7 @@ urlpatterns = [
     path('system/cleanup/', bulk_cleanup.review, name='system-bulk-cleanup'),
     path('system/hold/<uuid:pk>/cleanup/', maintenance_views.clean_hold, name='clean-hold'),
     path('system/recovery/<str:kind>/<str:identifier>/cleanup/', maintenance_views.clean_recovery, name='clean-recovery'),
+    path('system/operation/<uuid:pk>/inspect/', publication_inspection.inspect, name='inspect-publication'),
     path('system/operation/<uuid:pk>/cancel/', maintenance_views.cancel_operation, name='cancel-operation'),
     path('statistics/identification/', diagnostic_views.index, name='identification-diagnostics'),
     path('statistics/identification/simulation/', simulation_views.simulation, name='identification-simulation'),

@@ -162,11 +162,18 @@ def compare_tag(key, existing, expected):
     if key in ('artist','albumartist') and discovery_text(existing) and discovery_text(existing)==discovery_text(expected):
         return True
     if key == "date":
-        if existing==expected:
+        from .edition_date import valid_date
+        if not valid_date(existing) or not valid_date(expected):
+            return None
+        if existing == expected:
             return True
-        if not all(re.fullmatch(r'\d{4}(?:-\d\d(?:-\d\d)?)?',v) for v in (expected,existing)):
-            return False
         return expected.startswith(existing+'-') or existing.startswith(expected+'-')
+    if key == "releasecountry":
+        from .edition_date import valid_territory
+        if (not isinstance(existing, str) or not existing.isascii()
+                or not valid_territory(existing.upper()) or not valid_territory(expected)):
+            return None
+        return existing.upper() == expected
     if key in ("tracknumber", "discnumber", "tracktotal", "disctotal"):
         existing = existing.split("/")[0].strip() if key in ("tracknumber", "discnumber") else existing.strip()
         expected = expected.split("/")[0].strip() if key in ("tracknumber", "discnumber") else expected.strip()

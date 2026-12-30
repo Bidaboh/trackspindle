@@ -22,10 +22,12 @@
         <p class="detail-help">{{ row.folder|default:"Top level" }}</p>
         <p>{{ candidate.visible_text.albumartist }} · {{ candidate.visible_text.album }} · {{ candidate.visible_text.date }} {{ candidate.visible_text.releasecountry }}</p>
         <p><strong>Disc {{ candidate.evidence.disc }} · Track {{ candidate.evidence.position }}</strong> · {{ candidate.visible_text.artist }} — {{ candidate.visible_text.title }}</p>
+        <p class="detail-help">Original placement rank · {{ row.rank_label }}</p>
         {% if row.copies > 1 %}<p class="alert alert-warning">{{ row.copies }} selected files share this position. Confirm they are copies of the same track.</p>{% endif %}
         {% if candidate.acoustic_conflict %}<p class="text-warning-emphasis">AcoustID also points to a different recording. Check the audio.</p>{% endif %}
         {% if candidate.roster_conflict %}<p class="text-warning-emphasis">This recording or release track differs from the current cached tracklist. Check the release before approving.</p>{% endif %}
         {% include 'native/candidate_evidence.html' with candidate=candidate only %}
+        {% if row.acoustic_unknown %}<p class="detail-help">The saved AcoustID policy is unavailable. Scores are shown for reference only.</p>{% endif %}
         {% if candidate.evidence.filename_conflicts %}<p class="text-warning-emphasis">Filename differences · {{ candidate.evidence.filename_conflicts|join:", " }}</p>{% endif %}
         <small>Evidence #{{ candidate.pk }} · Release track {{ candidate.evidence.track_id }} · Recording {{ candidate.evidence.recording_id }}</small>
       </article>

@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% load static %}{% block page_title %}Queue · {% endblock %}
 {% block content %}
-<script defer src="{% static 'queue-waits.js' %}"></script>
-<script defer src="{% static 'queue-controls.js' %}?v=at6"></script>
+<script defer src="{% static 'queue-waits.js' %}?v=2"></script>
+<script defer src="{% static 'queue-controls.js' %}?v=p5d1"></script>
 <div class="detail-page processing-queue queue-center">
   <div class="dashboard-heading">
     <div><h1 class="page-heading">Queue</h1><p class="detail-help page-purpose">Find processing jobs, follow their progress and inspect attempts.</p></div>
@@ -57,7 +57,7 @@
   <section class="detail-panel queue-help">
     <details><summary>Queue states, processing estimates and scheduling</summary>
       <p>Progress is the last saved checkpoint, not elapsed time. Blocked jobs need a prerequisite, configuration change or existing-version resolution. Failed jobs encountered a processing failure; review jobs need a decision. Finished indicates a recorded attempt outcome, cancellation or supersession, not necessarily success.</p>
-      <p>Workers normally take higher priorities first. Every eighth pickup gives the oldest eligible job a turn if its availability time was at least 15 minutes ago. Pauses, initial adoption, retry delays and maintenance restrictions still apply. Sorting only changes the display.</p>
+      <p>Workers normally take higher priorities first. Every eighth pickup gives the oldest eligible job a turn if its availability time was at least 15 minutes ago. After skipping an excluded raw file, workers check the oldest ready job next. Pauses, initial adoption, retry delays and maintenance restrictions still apply. Sorting only changes the display.</p>
       <p>Counts are calculated on ordinary navigation and sampled independently of live rows. Nearby numbered links follow signed cursors; changes in processing may shift the results between pages. Select only after resolving the underlying cause of a failure or block. Preparing a bulk retry does not queue jobs; confirmation is required.</p>
     </details>
   </section>
