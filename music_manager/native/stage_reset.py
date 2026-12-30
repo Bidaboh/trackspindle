@@ -17,7 +17,7 @@ from django.views.decorators.http import require_http_methods
 from . import metadata, metadata_policy, processing, queue, restore_dispatch, retention, reviews, upgrades
 from .configuration import effective
 from .confirmations import problem
-from .discovery import checked_path, excluded_path, exclusion_patterns, observation_matches
+from .discovery import checked_path, excluded_path, exclusion_patterns, observation_matches, path_key
 from .group_approval import digest
 from .models import (AudioAsset, Control, Event, Evidence, FileOperation, Job, Location,
                      MaintenanceEvent, MetadataCopy, Review, Track)
@@ -32,6 +32,63 @@ STEPS = ('retaining', 'retention_disabled', 'existing_version_conflict', 'qualit
 
 class Unavailable(Exception):
     """A fixed, operator-facing refusal."""
+
+
+def _former_path(root, relative):
+    """An absent catalog entry alone cannot supersede an installed copy."""
+    path = root / relative
+    with retention.open_directory(root):
+        try:
+            with retention.open_directory(path.parent) as parent:
+                if retention.entry_info(parent, path.name) is not None:
+                    raise Unavailable('An earlier installation path is occupied. Inspect both locations.')
+        except FileNotFoundError:
+            # An old album directory may have disappeared with the track.
+            # The configured root itself must still be accessible.
+            with retention.open_directory(root):
+                pass
+
+
+def _current_receipts(rows, done, installed, original, track, copies, config):
+    """Match immutable history against one live installation per role."""
+    current = {}
+    if not done:
+        return current
+    ids = {op.details['asset'] for op in done}
+    lineage = {str(original.pk): original.sha256}
+    lineage.update((str(key), sha) for key, sha in rows(MetadataCopy).filter(
+        source=original, track=track, output_id__in=ids).values_list('output_id','output__sha256'))
+    for op in done:
+        d = op.details
+        role = d['role']
+        loc = installed.get(role)
+        root = retention.role_root(config, role)
+        relative = Path(d['relative'])
+        if (not loc or d.get('root') != str(root) or relative.is_absolute() or '..' in relative.parts
+                or not relative.parts or str(relative) != d['relative'] or str(root/relative) != op.destination
+                or op.resource_key != path_key(role,root,d['relative'])
+                or d.get('track') != str(track.pk) or lineage.get(d['asset']) != op.expected_sha256
+                or d.get('kind','hardlink') not in ('hardlink','track_upgrade')):
+            raise Unavailable('A completed operation lacks matching placement or audio lineage. Preserve all stages.')
+        if op.resource_key != loc.path_key:
+            _former_path(root, relative)
+            continue
+        if (loc.relative_path != d['relative'] or str(loc.asset_id) != d['asset']
+                or op.expected_sha256 != loc.asset.sha256
+                or d.get('placement', retention.placement(track)) != retention.placement(track)
+                or str(loc.asset_id) != copies.get(role, {}).get('asset', str(original.pk))):
+            continue
+        if d.get('kind') == 'track_upgrade':
+            if not loc.managed or not loc.portable_signature or d.get('file_install',{}).get('signature') != loc.portable_signature:
+                continue
+        elif d.get('manager_installed') is True and (not loc.managed or not (
+                d.get('installed_signature') == loc.signature or
+                (loc.portable_signature and d.get('installed_portable_signature') == loc.portable_signature))):
+            continue
+        current[role] = op
+    if set(current) != {op.details['role'] for op in done}:
+        raise Unavailable('An installed copy no longer matches its file operation. Preserve all stages.')
+    return current
 
 
 def selection(pk, config, *, lock=False):
@@ -77,26 +134,26 @@ def selection(pk, config, *, lock=False):
 
     # A completed operation may have committed before the job saved its
     # retained IDs. Also protect verified copies reused without a new move.
-    done = list(rows(FileOperation).filter(job=job, state='done', details__role__in=ROLES).order_by('pk')[:3])
+    done = list(rows(FileOperation).filter(job=job, state='done', details__role__in=ROLES).order_by('created_at','pk'))
     retained = set(result.get('retained', []))
-    preserved = Q(path_key__in=[o.resource_key for o in done]) | Q(pk__in=retained)
+    preserved = Q(role__in={o.details['role'] for o in done}) | Q(pk__in=retained)
     for role, record in copies.items():
         preserved |= Q(role=role, asset_id=record['asset'])
     locations = list(rows(Location).filter(track=track, present=True, role__in=ROLES).filter(
         preserved).select_related('asset').order_by('pk')[:3])
     installed = {loc.role:loc for loc in locations}
-    if (len(locations) != len(installed) or len(done) != len({o.details['role'] for o in done})
-            or retained.difference(str(loc.pk) for loc in locations)
+    if (len(locations) != len(installed)
             or any(not loc.asset_id or str(retention.role_root(config,loc.role)) != loc.root for loc in locations)):
         raise Unavailable('Permanent copies changed or have competing locations. Inspect Audio Locations.')
-    for op in done:
-        role = op.details['role']
-        loc = installed.get(role)
-        if (not loc or loc.path_key != op.resource_key or op.destination != str(Path(loc.root)/loc.relative_path)
-                or op.details.get('track') != str(track.pk) or op.details.get('asset') != str(loc.asset_id)
-                or op.expected_sha256 != loc.asset.sha256
-                or str(loc.asset_id) != copies.get(role, {}).get('asset', str(original.pk))):
-            raise Unavailable('An installed copy no longer matches its file operation. Preserve all stages.')
+    current = _current_receipts(rows, done, installed, original, track, copies, config)
+    former = retained.difference(str(loc.pk) for loc in locations)
+    if former:
+        previous = {(o.resource_key,o.details['asset']) for o in done if o != current[o.details['role']]}
+        for loc in rows(Location).filter(pk__in=former, track=track, present=False, role__in=current):
+            if (loc.path_key,str(loc.asset_id)) in previous:
+                former.discard(str(loc.pk))
+        if former:
+            raise Unavailable('A retained copy cannot be tied to the current installation. Inspect Audio Locations.')
 
     journals = {}
     for role, record in copies.items():
@@ -126,7 +183,8 @@ def selection(pk, config, *, lock=False):
         job.generation,job.signature,result,placement,track.title,track.edition.title,track.edition.date,
         config, [metadata_policy.for_output(role) for role in ROLES],
         [(key, metadata.screening_revision(asset)) for key,asset in assets.items()],
-        [(o.pk,o.details,o.destination,o.updated_at) for o in done],
+        [(o.pk,o.resource_key,o.expected_sha256,o.details,o.destination,o.updated_at) for o in done],
+        [(role, op.pk) for role, op in sorted(current.items())],
         [(loc.pk,reviews.source_record(loc),loc.asset.sha256) for loc in locations],
         [(role,j.state,j.updated_at) for role,j in sorted(journals.items())]])
     return SimpleNamespace(job=job, track=track, original=original, installed=installed,
@@ -159,7 +217,14 @@ def observe_files(plan, config, selected):
     for role in selected:
         journal = plan.journals[role]
         if journal.state == 'recorded':
-            observe(metadata.stage_path(config,journal.details), journal.details['sha256'])
+            from .cleanup import metadata_entry, confirm_metadata
+            path = metadata.stage_path(config, journal.details)
+            with retention.open_directory(path.parent) as parent:
+                info = metadata_entry(parent, path, journal.details)
+                if info is None:
+                    raise ValueError('Original stage missing')
+                observe(path, journal.details['sha256'])
+                confirm_metadata(parent, path, journal.details, info)
     for loc in plan.installed.values():
         observe(checked_path(loc,config), loc.asset.sha256, loc)
     return original, files

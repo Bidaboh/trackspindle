@@ -5,9 +5,9 @@ TrackSpindle uses Semantic Versioning 2.0.0
 series 0.1.0 and first private candidate version 0.1.0-alpha.1. The root
 VERSION file is the authoritative product version for the committed source;
 it is copied into the application image and displayed in About. Source
-version assignment does not create a Git tag or published image. The previous published prerelease was alpha.4. About matches the source
+version assignment does not create a Git tag or published image. The previous published prerelease was alpha.5. About matches the source
 version and exact recorded revision to a release. Development commits can
-still have the alpha.5 label. The applied schema is read separately from
+still have the alpha.6 label. The applied schema is read separately from
 the database. Assign a fresh version before requesting another release.
 
 ## Numbering

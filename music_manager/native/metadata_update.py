@@ -2,6 +2,7 @@
 from . import worker_runtime
 import os
 import uuid
+from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -149,7 +150,7 @@ def review_unchanged(job,track,specs,candidates,*,witness=None):
                     or not observation_matches(path.lstat(),loc.signature,loc.portable_signature)):
                 return role
             if witness is not None:
-                witness[role]=(mode,policy)
+                witness[spec['id']]=(mode,policy,path.lstat())
         except (Location.DoesNotExist,OSError,ValueError,KeyError,TypeError,RuntimeError,MutagenError):
             return role
     return ''
@@ -159,6 +160,106 @@ def changed_copy(job,role):
     return finish(job,'blocked','metadata_catalog_changed',metadata_error=(
         f'The unchanged {role} copy or its desired metadata could not be verified. '
         'Check the managed file and request a fresh correction.'))
+
+
+def completed_target(job, op, original, output, track, config, *, observations=None):
+    """Rebind a finished replacement to the exact selected location and move."""
+    from .discovery import observation_matches, portable_signature
+    d = op.details
+    specs = [item for item in job.result['targets'] if item['id'] == d.get('old_location')]
+    if len(specs) != 1:
+        raise ValueError('Completed replacement has no unique reviewed target')
+    spec = specs[0]
+    dest, old, stage, archive = upgrades.intent_paths(op, config)
+    upgrades.require_completed_moves(op, dest, old, stage, archive)
+    if (op.state != 'done' or op.job_id != job.pk or d.get('metadata_only') is not True
+            or d.get('metadata_request') != job.result['request_id']
+            or d.get('old_asset') != str(original.pk) or d.get('old_sha') != original.sha256
+            or d.get('old_generation') != spec['generation'] or d.get('placement') != retention.placement(track)
+            or d.get('track') != str(track.pk) or job.edition_id != track.edition_id
+            or d.get('asset') != str(output.pk) or op.expected_sha256 != output.sha256
+            or any(d.get(k) != spec[k] for k in ('role', 'root', 'relative'))):
+        raise ValueError('Completed metadata move differs from the selected target. Inspect before continuing.')
+    loc = managed(config).filter(pk=spec['id'], path_key=op.resource_key,
+        track=track, asset=output, generation=spec['generation'] + 1,
+        role=spec['role'], root=spec['root'], relative_path=spec['relative']).first()
+    if not loc or checked_path(loc, config) != dest:
+        raise ValueError('Completed metadata target is missing or no longer managed')
+    with retention.open_directory(dest.parent) as parent:
+        info = upgrades._verified_file(parent, dest.name, output.sha256)
+        if (not os.path.samestat(os.fstat(parent), dest.parent.lstat())
+                or not observation_matches(info, loc.signature, loc.portable_signature)
+                or portable_signature(info) != d['file_install']['signature']):
+            raise ValueError('Completed metadata installation changed. No further replacements authorized.')
+    if observations is not None:
+        observations[loc.pk] = (loc, dest, info)
+    return loc
+
+
+def verify_targets(job, track, original, ops, sources, untouched, witness):
+    """Verify every sibling outside transactions, then recheck the first after the last digest."""
+    from .configuration import effective
+    from .discovery import signature
+    from .naming import require_discoverable
+    config = effective()
+    if not config['MEDIA_WRITE_ENABLED']:
+        raise ValueError('Media writes disabled during metadata maintenance.')
+    observations = {}
+    for op in ops:
+        role = op.details['role']
+        require_discoverable(op.details['relative'], config)
+        completed_target(job, op, original, sources[role][0], track, config, observations=observations)
+    for spec in untouched:
+        loc, path = validate_target(spec, original, track, config, hash_file=False)
+        mode, policy, info = witness[spec['id']]
+        if mode != config['LOCAL_AUDIO_ANALYSIS'] or policy != metadata_policy.for_output(loc.role):
+            raise ValueError('Metadata policy changed during maintenance.')
+        observations[loc.pk] = (loc, path, info)
+    if len(observations) != len(job.result['targets']) or len(observations) != len(ops) + len(untouched):
+        raise ValueError('Reviewed target list changed.')
+    for loc, path, info in observations.values():
+        current = checked_path(loc, config).lstat()
+        if signature(info) != signature(current) or info.st_ctime_ns != current.st_ctime_ns:
+            raise ValueError('Permanent file changed during maintenance.')
+    return observations
+
+
+def confirm_targets(row, job, track, original, ops, observations):
+    """Short, locked catalog check. No hashing or media work while holding row locks."""
+    if (row.edition_id != track.edition_id
+            or any(row.result.get(k) != job.result.get(k) for k in ('request_id','targets','asset_id','track_id'))
+            or retention.placement(Track.objects.select_for_update().get(pk=track.pk)) != retention.placement(track)):
+        raise ValueError('Metadata request or placement changed.')
+    moves = FileOperation.objects.select_for_update().filter(
+        job=row, details__metadata_request=row.result['request_id']).order_by('pk')
+    expected = {op.pk: op for op in ops}
+    for current in moves:
+        op = expected.pop(current.pk, None)
+        if (op is None or current.state != 'done' or current.details != op.details
+                or current.resource_key != op.resource_key or current.expected_sha256 != op.expected_sha256
+                or current.destination != op.destination or current.source != op.source):
+            raise ValueError('Completed metadata receipt changed.')
+    rows = Location.objects.select_for_update().filter(pk__in=observations).order_by('pk')
+    current = {loc.pk: loc for loc in rows}
+    if expected or current.keys() != observations.keys():
+        raise ValueError('Metadata receipt or target missing.')
+    for key, (loc, _, _) in observations.items():
+        now = current[key]
+        if (not now.present or not now.managed or now.track_id != track.pk
+                or any(getattr(now, k) != getattr(loc, k) for k in (
+                    'asset_id','generation','root','relative_path','role','path_key','signature','portable_signature'))):
+            raise ValueError('Metadata target changed.')
+    assets = {original.pk: original.sha256}
+    assets.update({uuid.UUID(op.details['asset']): op.expected_sha256 for op in ops})
+    if dict(AudioAsset.objects.select_for_update().filter(pk__in=assets).order_by('pk').values_list('pk','sha256')) != assets:
+        raise ValueError('Metadata asset changed.')
+    # Row locks may have waited after the full media proofs.
+    from .discovery import signature
+    for _, path, info in observations.values():
+        with retention.open_directory(path.parent) as parent:
+            final = retention.entry_info(parent,path.name)
+            if not final or signature(final)!=signature(info) or final.st_ctime_ns!=info.st_ctime_ns:
+                raise ValueError('Metadata target changed during final admission.')
 
 
 @worker_runtime.decorate('Update managed metadata')
@@ -254,7 +355,8 @@ def process(job,config):
         # Every changed path was reserved before the first replacement.
         completed=[]
         sources={}
-        for op in ops:
+        # Never move a pending sibling before checking every completed receipt.
+        for op in sorted(ops, key=lambda item: item.state != 'done'):
             role=op.details['role']
             if role not in sources:
                 sources[role]=metadata.resolve(job,config,role)
@@ -262,9 +364,7 @@ def process(job,config):
             if output.sha256!=op.expected_sha256 or str(output.pk)!=op.details['asset']:
                 raise ValueError('Role metadata stage does not match recorded replacement')
             if op.state=='done':
-                loc=Location.objects.get(path_key=op.resource_key)
-                if not loc.managed or loc.asset_id!=output.pk or retention.digest(checked_path(loc,config))!=output.sha256:
-                    raise ValueError('Previously installed metadata copy changed; no further paths replaced')
+                loc=completed_target(job, op, original, output, track, config)
             else:
                 entry=op.details.get('album_measurements')
                 if entry:
@@ -294,24 +394,23 @@ def process(job,config):
         folder=None
         if any(spec['role']=='jellyfin' for spec in job.result['targets']):
             folder=artwork.folder_outcome(track.edition,config,cover_candidates,cover_status)
-        if ops:
+        # Stage removal can itself take time and change a linked file's ctime.
+        # Re-prove the complete selection after it before marking the job successful.
+        for final in ((False, True) if ops else (True,)):
+            try:
+                observations = verify_targets(job, track, original, ops, sources, untouched, witness)
+                with transaction.atomic():
+                    row = queue.owned(job)
+                    confirm_targets(row, job, track, original, ops, observations)
+                    if final:
+                        if not ops:
+                            return finish(job,'succeeded','metadata_already_correct',artwork=folder)
+                        return finish(job,'succeeded','metadata_updated',updated_locations=completed,artwork=folder)
+            except (ObjectDoesNotExist, OSError, KeyError, TypeError, ValueError):
+                return finish(job, 'blocked', 'metadata_catalog_changed', metadata_error=(
+                    'A selected file, placement or installation record changed. Inspect every target before retrying.'))
             metadata.release_stage(job,config)
-        if untouched:
-            # Cover handling and stage cleanup can take time. Check all
-            # observations again after the last long read, without rehashing.
-            from .configuration import effective
-            latest=effective()
-            for spec in untouched:
-                role=spec['role']
-                try:
-                    validate_target(spec,original,track,latest,hash_file=False)
-                    if witness[role]!=(latest['LOCAL_AUDIO_ANALYSIS'],metadata_policy.for_output(role)):
-                        return changed_copy(job,role)
-                except (Location.DoesNotExist,OSError,ValueError):
-                    return changed_copy(job,role)
-        if not ops:
-            return finish(job,'succeeded','metadata_already_correct',artwork=folder)
-        finish(job,'succeeded','metadata_updated',updated_locations=completed,artwork=folder)
+
 
 def schedule_album_requests(config):
     """One bounded expansion per maintenance tick. Restart resumes cursor.

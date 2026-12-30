@@ -15,7 +15,7 @@
     <div class="small">Generation {{ loc.generation }} · Observation since {{ loc.stable_since }}</div>
     {% if loc.last_change %}<div class="small">Last recorded change: {{ loc.last_change.created_at }}</div>{% endif %}
     {% if loc.track_id %}<a href="{% url 'album' loc.track.edition_id %}">{{ loc.track.title }}</a>{% else %}<div>No current track placement recorded.</div>{% endif %}
-    {% if loc.present %}<div>{% if loc.managed %}Manager ownership recorded{% else %}No ownership recorded{% endif %}</div>{% endif %}
+    {% if loc.present %}<div>Registration · {{ loc.ownership_label }}</div>{% endif %}
 </td>
 <td>
     {% if loc.byte_match %}<div><strong>Same previously verified file bytes</strong></div>

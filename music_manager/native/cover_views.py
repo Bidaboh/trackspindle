@@ -30,7 +30,7 @@ def cover(request,pk):
         config=effective()
         path=artwork.cover_path(edition,config)
         if path is None:return placeholder()
-        record=artwork.master_record(edition,config,path)
+        record=artwork.master_record(edition,config,path,display_only=True)
         # Render only recorded previously validated bytes, never arbitrary files.
         with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as source:
             st=os.fstat(source.fileno())

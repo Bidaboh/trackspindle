@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import stat
 import tempfile
 import uuid
@@ -19,7 +18,7 @@ from django.db import transaction,connections
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from . import conversion, retention, queue, artwork, upgrades, space, local_identity, metadata, portable_tags, output_metadata, metadata_policy, measurements
-from .discovery import checked_path,path_key,signature,portable_signature,observation_matches,excluded_path,exclusion_patterns
+from .discovery import checked_path,path_key,signature,portable_signature,observation_matches,excluded_path,exclusion_patterns,invalidate_external
 from .models import MetadataCopy, AudioAsset, Control, Edition, Event, ExternalIdentity, FileOperation, Job, Location, Profile, Publication, Track, MaintenanceEvent, MetadataRequestItem
 
 log=logging.getLogger(__name__)
@@ -235,7 +234,7 @@ def mark_visible_editions():
     ids=set()
     for _,path,edition in page:
         try:
-            if excluded_path(path,before) and not excluded_path(path,after):
+            if excluded_path(path,before) != excluded_path(path,after):
                 ids.add(edition)
         except ValueError:
             continue
@@ -244,6 +243,7 @@ def mark_visible_editions():
     if ids-locked:
         return True
     Edition.objects.filter(pk__in=locked,publication_dirty=False).update(publication_dirty=True)
+    invalidate_external(locked)
     if page:
         event.details={**info,'cursor':str(page[-1][0])}
     if len(page)<512:
@@ -287,15 +287,23 @@ def schedule(config):
     eligible=eligible_sources(config).filter(track_id=OuterRef('pk'))
     expected=Track.objects.filter(edition_id=OuterRef('pk'))
     missing=expected.annotate(has_source=Exists(eligible)).filter(has_source=False)
-    prior=Publication.objects.filter(edition_id=OuterRef('pk'),details__has_key='manifest')
+    # A read-only external observation has no active manifest. Keep it in
+    # scope even without an eligible source so the worker reports missing
+    # placements. Disabled profiles must not retain a stale positive result.
+    prior=Publication.objects.filter(edition_id=OuterRef('pk')).filter(
+        Q(details__has_key='manifest') | Q(profile__enabled=True, details__has_key='external_destination')
+        | Q(profile__enabled=True, state='external'))
     candidates=set(Edition.objects.filter(pk__in=[e.pk for e in editions]).annotate(
-        has_tracks=Exists(expected),has_missing=Exists(missing),has_manifest=Exists(prior)
-    ).filter(Q(has_manifest=True)|Q(has_tracks=True,has_missing=False)).values_list('pk',flat=True))
+        has_tracks=Exists(expected),has_missing=Exists(missing),has_history=Exists(prior)
+    ).filter(Q(has_history=True)|Q(has_tracks=True,has_missing=False)).values_list('pk',flat=True))
+    invalidate_external([e.pk for e in editions if e.publication_dirty])
     jobs=[]
     for edition in editions:
+        artwork_due_only = not edition.publication_dirty
         edition.publication_dirty=False
         if edition.pk in candidates:
-            jobs.append(Job(kind='publish',edition=edition,priority=-10,step='publication_queued'))
+            jobs.append(Job(kind='publish',edition=edition,priority=-10,step='artwork_check_queued' if artwork_due_only else 'publication_queued',
+                            result={'artwork_due_only': True} if artwork_due_only else {}))
             if edition.artwork_retry_at and edition.artwork_retry_at<=timezone.now():
                 edition.artwork_retry_at=timezone.now()+timedelta(days=1)
         else:
@@ -415,18 +423,24 @@ def install_directory(source, dest, *, op, manifest, phase='install', admission=
         _check_move_identity(op, phase, source, dest, manifest, evidence)
         if phase + '_evidence' in op.details and op.details[phase + '_evidence'] != evidence:
             raise ValueError('Recorded directory identity changed. Inspect the operation.')
-        if not check_directory(source, manifest):
-            raise ValueError('Directory differs from the intended manifest')
+        snapshot = _verified_album(source, manifest)
+        if phase in ('install', 'withdraw'):
+            _require_stage(op, snapshot)
+        @contextmanager
+        def guarded():
+            with admission():
+                _require_snapshot(source, snapshot)
+                yield
         _record_move(op, install_phase=phase + '_prepared', **{phase + '_evidence': evidence})
         # The prepared proof must commit independently of the rename. Even
         # a disconnect during the final decision leaves that proof durable.
-        with admission():
+        with guarded():
             if (not os.path.samestat(os.fstat(parent), dest.parent.lstat())
                     or not os.path.samestat(original, source.lstat()) or _identity(source.lstat()) != _identity(original)):
                 raise ValueError('Publication source or parent changed before move')
             code = _rename_exclusive(parent, source.name, parent, dest.name)
         if code in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
-            _install_reserved(parent, source, dest, original, op, phase, admission)
+            _install_reserved(parent, source, dest, original, op, phase, guarded)
         elif code:
             raise OSError(code, os.strerror(code), str(dest))
         os.fsync(parent)
@@ -470,11 +484,15 @@ def move_evidence(op, phase, source, dest, manifest):
 
 def _verify_move(op, phase, source, dest, manifest):
     evidence = move_evidence(op, phase, source, dest, manifest)
-    before = _identity(dest.lstat())
+    snapshot = _verified_album(dest, manifest)
+    before = _identity(snapshot[1])
     if (any(evidence[key] != value for key, value in before.items())
-            or not check_directory(dest, manifest) or _identity(dest.lstat()) != before):
+            or _identity(dest.lstat()) != before):
         raise ValueError('Directory no longer matches the recorded move and manifest.')
+    if phase in ('install','withdraw'):
+        _require_stage(op, snapshot)
     sync(dest.parent, True)
+    return snapshot
 
 
 def present(path):
@@ -494,6 +512,52 @@ def stored_manifest(manifest):
     with connections['default'].cursor() as cursor:
         cursor.execute('SELECT CAST(%s AS jsonb)::text',[encoded])
         return json.loads(cursor.fetchone()[0])
+
+
+def _album_snapshot(directory):
+    """Short-lived no-follow observations. Never persist device IDs across mounts."""
+    with retention.open_directory(directory.parent) as parent, retention.open_directory(directory) as fd:
+        folder = os.fstat(fd)
+        entries = {}
+        for name in os.listdir(fd):
+            info = retention.entry_info(fd, name)
+            if not info or not stat.S_ISREG(info.st_mode):
+                raise ValueError('Unexpected album entry. Inspect the directory.')
+            entries[name] = info
+        if not os.path.samestat(folder, directory.lstat()) or not os.path.samestat(os.fstat(parent), directory.parent.lstat()):
+            raise ValueError('Album path changed during inspection.')
+        return os.fstat(parent), folder, entries
+
+
+def _receipt(snapshot):
+    parent, folder, files = snapshot
+    return {'parent': parent.st_ino, 'inode': folder.st_ino,
+            'files': {name: portable_signature(info) for name, info in files.items()}}
+
+
+def _require_snapshot(directory, snapshot):
+    parent, folder, files = _album_snapshot(directory)
+    same = lambda a,b: signature(a) == signature(b) and a.st_ctime_ns == b.st_ctime_ns
+    if (not os.path.samestat(parent, snapshot[0]) or not same(folder, snapshot[1])
+            or files.keys() != snapshot[2].keys()
+            or any(not same(info, snapshot[2][name]) for name, info in files.items())):
+        raise ValueError('Album changed after verification. Preserve the operation for inspection.')
+
+
+def _require_stage(op, snapshot):
+    records = list(MaintenanceEvent.objects.filter(kind='publication_stage', state='recorded',
+        details__job=str(op.job_id), details__stage=op.details['stage'],
+        details__manifest=op.details['manifest']).values_list('details__stage_receipt', flat=True)[:2])
+    if records != [_receipt(snapshot)]:
+        raise ValueError('Original stage or file identities unavailable or changed. Inspect before proceeding.')
+
+
+def _verified_album(directory, manifest):
+    snapshot = _album_snapshot(directory)
+    if not check_directory(directory, manifest):
+        raise ValueError('Directory differs from the intended manifest')
+    _require_snapshot(directory, snapshot)
+    return snapshot
 
 
 def check_directory(directory, manifest):
@@ -528,7 +592,7 @@ def check_directory(directory, manifest):
 def state(pub,value,**details):
     pub.state=value
     # Evaluation messages are transient; manifests and ownership evidence are not.
-    pub.details={**pub.details,'missing':[],'conflicts':[],'source_issues':{},'error':'',**details}
+    pub.details={**pub.details,'missing':[],'conflicts':[],'source_issues':{},'error':'','external_counts':{},**details}
     with retention.claim_guard():
         pub.save(update_fields=['state','details','updated_at'])
 
@@ -633,6 +697,33 @@ def ownership_issue(pub,root,old,manifest,verify_legacy_bytes=True):
     return ''
 
 
+def _prior_cover(pub, root, old, manifest):
+    """Only a proven installation can redistribute an earlier Share cover."""
+    if pub.details.get('directory') != str(old) or pub.details.get('manifest') != manifest:
+        raise ValueError('Previous cover placement changed.')
+    snapshot = _album_snapshot(old)
+    receipt = _receipt(snapshot)
+    candidates = FileOperation.objects.filter(
+        resource_key=publication_resource_key(root, old), state='done',
+        job__kind='publish', job__edition_id=pub.edition_id, destination=str(old),
+        expected_sha256=manifest_hash(manifest), details__profile=pub.profile_id,
+        details__edition=str(pub.edition_id), details__manifest=manifest,
+        details__manager_installed=True, details__install_phase='registration',
+        details__install_evidence__inode=receipt['inode'])
+    for op in candidates.order_by('-created_at').iterator():
+        stage = Path(op.source)
+        if (stage.parent != old.parent or str(stage) != op.details.get('stage')
+                or not stage.name.startswith('.mm-publish-'+str(op.job_id)+'-')):
+            continue
+        move_evidence(op, 'install', stage, old, manifest)
+        if MaintenanceEvent.objects.filter(kind='publication_stage', state='installed',
+                details__job=str(op.job_id), details__stage=str(stage), details__manifest=manifest,
+                details__stage_receipt=receipt).exists() and 'cover.jpg' in snapshot[2]:
+            _require_snapshot(old, snapshot)
+            return snapshot[2]['cover.jpg']
+    raise ValueError('Previous Share cover lacks installation proof. Existing album preserved.')
+
+
 def prior_owned(pub,root,old,manifest,verify_legacy_bytes=True):
     return not ownership_issue(pub,root,old,manifest,verify_legacy_bytes=verify_legacy_bytes)
 
@@ -697,11 +788,13 @@ def check_unmoved_stage(op, stage):
     """A v0 stage still needs the independent matching staging journal above."""
     if not present(stage):
         raise ValueError('Prepared album is missing. Inspect the destination and preserve the operation.')
-    before = _identity(stage.lstat())
+    snapshot = _verified_album(stage, op.details["manifest"])
+    _require_stage(op, snapshot)
+    before = _identity(snapshot[1])
     if ((_album_move_version(op.details) and op.details.get('stage_identity') != before)
             or ('install_evidence' in op.details and any(
                 op.details['install_evidence'][key] != value for key, value in before.items()))
-            or not check_directory(stage, op.details['manifest']) or _identity(stage.lstat()) != before):
+            or _identity(stage.lstat()) != before):
         raise ValueError('Prepared album is missing or changed. Preserve the operation.')
 
 
@@ -735,13 +828,16 @@ def check_registration(root, dest, manifest):
 
 
 @transaction.atomic
-def register(job,pub,op,dest,config):
+def register(job,pub,op,dest,config,snapshot):
     from .association_guard import fence
     fence()
     retention.require_claim(job, operation=op)
     manifest=op.details['manifest']
     root=retention.role_root(config,'share')
     check_registration(root,dest,manifest)
+    if prior_external_busy(pub, operation=op.pk) or publication_path_intents(root, dest, Path(op.details.get('old_directory',str(dest)))).exclude(pk=op.pk).exists():
+        raise ValueError('Another operation requires destination review before registration')
+    _require_snapshot(dest, snapshot)
     if op.details.get('manager_installed') is not True:
         raise ValueError('Publication lacks verified installation evidence')
     for v in manifest:
@@ -752,7 +848,7 @@ def register(job,pub,op,dest,config):
             'quality':{'publication_derivative':True,'lossless':{'album_eligible':False},'source_asset':v['source_asset'],
                        'source_lossless':v.get('source_lossless',{}),'lossless_check':v.get('lossless_check')}})
         if v.get('measurements'):measurements.persist(asset,v['measurements'])
-        info=file.stat()
+        info=snapshot[2][v['name']]
         sig=signature(info);portable=portable_signature(info)
         row,created=Location.objects.select_for_update().get_or_create(path_key=key,defaults={'role':'share','root':str(root),
             'relative_path':relative,'signature':sig,'portable_signature':portable,'stable_since':timezone.now(),'last_scan':uuid.uuid4()})
@@ -792,6 +888,7 @@ def register(job,pub,op,dest,config):
     stage=Path(op.details['stage'])
     MaintenanceEvent.objects.filter(kind='publication_stage',state='recorded',details__stage=str(stage)).update(state='abandoned' if os.path.lexists(stage) else 'installed')
     Event.objects.create(job=job,kind='profile_published',message=pub.profile_id,data={'publication':pub.pk})
+    _require_snapshot(dest, snapshot)
 
 def complete_intent(job,pub,op,dest,config):
     details=op.details
@@ -843,10 +940,17 @@ def complete_intent(job,pub,op,dest,config):
             # Proven managed, byte-identical prior publication. No filesystem move.
             if phase == 'archive_prepared':
                 raise ValueError('Prepared archive conflicts with an unchanged album.')
+            snapshot = _verified_album(dest, manifest)
+            proof = _receipt(snapshot)
+            if phase == 'verified_no_change' and details.get('unchanged_receipt') != proof:
+                raise ValueError('Cannot confirm original unchanged album. Preserve for inspection.')
+            if issue := ownership_issue(pub, root, old, old_manifest):
+                raise ValueError(issue)
             sync(dest.parent, True)
             with admission():
-                _record_move(op, manager_installed=True, install_phase='verified_no_change')
-            register(job,pub,op,dest,config)
+                _require_snapshot(dest, snapshot)
+                _record_move(op, manager_installed=True, install_phase='verified_no_change', unchanged_receipt=proof)
+            register(job,pub,op,dest,config,snapshot)
             return True
         if phase == 'verified_no_change':
             raise ValueError('Previously verified album changed. Preserve the operation.')
@@ -871,13 +975,13 @@ def complete_intent(job,pub,op,dest,config):
         install_directory(stage,dest,op=op,manifest=manifest,admission=admission)
     if present(stage):
         raise ValueError('Both stage and destination exist. Inspect ownership before proceeding.')
-    _verify_move(op,'install',stage,dest,manifest)
+    snapshot = _verify_move(op,'install',stage,dest,manifest)
     if archived:
         _verify_move(op,'archive',old,archive,old_manifest)
         if relocated and present(old):
             raise ValueError('Former publication location occupied')
     _record_move(op, manager_installed=True, install_phase='registration')
-    register(job,pub,op,dest,config)
+    register(job,pub,op,dest,config,snapshot)
     return True
 
 
@@ -965,6 +1069,23 @@ def compare_manifest(edition,pid,tracks,page):
         change,reason=prior_source_decision(new,old,item,equivalent)
         row.update(change=change,change_reason=reason,previous=old)
     return ''
+
+
+def quality_history(pub):
+    """Historical installations constrain quality even when they confer no authority."""
+    if pub.details.get('manifest'):
+        return pub.details['manifest']
+    if 'previous_install' in pub.details:
+        history = pub.details['previous_install'].get('manifest')
+        if not history:
+            raise ValueError('Historical installation evidence incomplete. Inspect before publication.')
+        return history
+    return []
+
+
+def quality_revision(pub, assets):
+    return {'manifest': manifest_hash(quality_history(pub)),
+            'assets': {str(a.pk): _asset_revision(a) for a in assets.values()}}
 
 
 def prior_issue(pid,tracks,selected,manifest,assets,refresh_only,directory):
@@ -1216,6 +1337,12 @@ def recheck_unmoved(job,pub,op,config):
                 raise ValueError('Relocation no longer matches the approved paths and previous manifest.')
         if issue:=prior_issue(pid,tracks,selected,history,prior_assets,refresh,old if previous else None):
             raise ValueError(issue)
+    elif quality_history(pub):
+        if issue:=prior_issue(pid,tracks,selected,quality_history(pub),prior_assets,refresh,None):
+            raise ValueError(issue)
+    quality = quality_revision(pub, prior_assets)
+    if 'prior_quality' in d and quality != d['prior_quality']:
+        raise ValueError('Previous source quality changed since staging. Review the operation.')
     entries=[item for item in d['manifest'] if item.get('track')]
     staged={item['track']:item for item in entries}
     if len(entries)!=len(tracks) or set(staged)!={str(t.pk) for t in tracks}:
@@ -1255,6 +1382,11 @@ def recheck_unmoved(job,pub,op,config):
                         or metadata_policy.for_output(pid)!=policy):
                     raise ValueError('Publication settings changed. Staged album preserved.')
                 locked=_lock_sources(edition.pk,current,prior,observations)
+                current_pub = Publication.objects.select_for_update().get(pk=pub.pk)
+                if (current_pub.updated_at != pub.updated_at or quality_revision(current_pub, prior_assets) != quality
+                        or publication_path_intents(root,dest,Path(d.get('old_directory',str(dest)))).exclude(pk=op.pk).exists()):
+                    raise ValueError('Previous publication or destination changed during admission.')
+                _require_copy_review(job, current_pub, locked, current, op)
                 roster,choices,missing,conflicts,_=source_map(locked,current)
                 if (not roster or missing or conflicts or _input_revision(roster,choices,current,policy)!=revision
                         or _catalog_revision(locked,roster,choices)!=catalog):
@@ -1268,14 +1400,188 @@ def recheck_unmoved(job,pub,op,config):
                     info=checked_path(loc,current).lstat()
                     if observations[loc.pk][-2:]!=(signature(info),info.st_ctime_ns):
                         raise ValueError('Source changed after verification. Staged album preserved.')
+                _require_stage(op, _album_snapshot(stage))
                 if _identity(stage.lstat())!=stage_identity:
                     raise ValueError('Staged album changed during publication checks.')
                 yield
     return admission
 
 
+def prior_external_busy(pub, *, operation=None):
+    prior = pub.details.get('external_destination')
+    if not prior or pub.details.get('manifest'):
+        return False
+    root = Path(prior['root'])
+    return publication_path_intents(root, root / prior['relative']).exclude(pk=operation).exists()
+
+
+def observe_external(job, pub, tracks, selected, config, root, dest):
+    """A successful observation records audio satisfaction only, never installation."""
+    from . import external_publication as ext
+    from .configuration import effective
+    import subprocess
+
+    pid = pub.profile_id
+    report = {}
+    proofs = {}
+    observations = {}
+    previous = pub.details.get('external_proofs') or {}
+    if not isinstance(previous, dict):
+        previous = {}
+    def placements(items):
+        return [(t.pk, t.disc, t.position, t.recording_id) for t in items]
+    reason = 'Destination could not be inspected safely'
+    try:
+        history = quality_history(pub)
+        prior_assets = {}
+        if history and (issue := prior_issue(pid, tracks, selected, history, prior_assets, False, None)):
+            state(pub, 'upgrade_pending', error=issue)
+            return
+        prior = {a.pk: _asset_revision(a) for a in prior_assets.values()}
+        inventory = ext.inspect(root, dest, tracks, config, history=history)
+        report = {**inventory.counts, **inventory.issues}
+        if inventory.issues:
+            reason = 'Existing album needs review: ' + ', '.join(sorted(inventory.issues))
+            raise ValueError()
+        if prior_external_busy(pub) or publication_path_intents(root, dest).exists():
+            reason = 'Unresolved destination operation'
+            raise ValueError()
+        for track in tracks:
+            retention.require_claim(job)
+            reason = track_label(track) + ' — source or existing audio could not be verified'
+            loc, source = _verified_source(track, selected, config, observations=observations)
+            path, row = inventory.audio[track.pk]
+            key = str(track.pk)
+            proofs[key] = ext.verify_track(pid, source, loc, path, row,
+                inventory.snapshot[path.name], config, previous.get(key))
+
+        reason = 'Catalog, source or destination changed during verification'
+        if ext.revision(ext.snapshot(dest)) != inventory.snapshot:
+            raise ValueError()
+        with transaction.atomic():
+            Control.objects.select_for_update().get(pk=1)
+            with retention.claim_guard(job):
+                current = effective()
+                if (any(current[k] != config[k] for k in PUBLICATION_SETTINGS)
+                        or not Profile.objects.select_for_update().filter(pk=pid, enabled=True).exists()):
+                    raise ValueError()
+                from .association_guard import fence
+                fence(decision=True)
+                locked = _lock_sources(job.edition_id, current, prior, observations)
+                roster, choices, missing, conflicts, _ = source_map(locked, current)
+                if (missing or conflicts or placements(roster) != placements(tracks)
+                        or any(_asset_revision(choices[t.pk].asset) != _asset_revision(selected[t.pk].asset)
+                               for t in roster)
+                        or root / album_relative(locked, pid, current) != dest
+                        or prior_external_busy(pub) or publication_path_intents(root, dest).exists()
+                        or ext.registration_revision(ext.registrations(root, dest, lock=True)) != inventory.registrations
+                        or not Publication.objects.select_for_update().filter(pk=pub.pk, updated_at=pub.updated_at).exists()):
+                    raise ValueError()
+                for loc in selected.values():
+                    info = checked_path(loc, current).lstat()
+                    if observations[loc.pk][-2:] != (signature(info), info.st_ctime_ns):
+                        raise ValueError()
+                if (ext.stamp(dest.lstat()) != inventory.snapshot['']
+                        or any(ext.stamp(path.lstat()) != inventory.snapshot[path.name]
+                               for path, _ in inventory.audio.values())):
+                    raise ValueError()
+                if pub.details.get('manifest'):
+                    # Retain the original evidence outside the active write contract.
+                    previous_install = {k: pub.details[k] for k in (
+                        'manifest','directory','source_signature','metadata_summary') if k in pub.details}
+                    pub.details = {k:v for k,v in pub.details.items() if k not in previous_install}
+                    pub.details['previous_install'] = previous_install
+                    Event.objects.create(job=job, kind='publication_ownership_changed',
+                        message='Earlier installation retained as read-only history',
+                        data={'profile': pid, 'publication': pub.pk, 'previous_install': previous_install})
+                from . import naming
+                observation = {
+                    'root': str(root), 'relative': str(dest.relative_to(root)), 'profile': pid,
+                    'edition': str(locked.pk), 'naming': naming.policy(current,'share'),
+                    'verified_at': timezone.now().isoformat(),
+                    'registrations': dict(Counter('managed' if row.managed else 'adopted'
+                                                  for _, row in inventory.audio.values())),
+                    'placements': [{'track': str(t.pk), 'disc': t.disc, 'position': t.position,
+                                    'recording': str(t.recording_id),
+                                    'relative': inventory.audio[t.pk][1].relative_path,
+                                    'generation': inventory.audio[t.pk][1].generation}
+                                   for t in roster],
+                }
+                prior = pub.details.get('external_destination')
+                if prior and (prior['root'], prior['relative']) != (observation['root'], observation['relative']):
+                    Event.objects.create(job=job, kind='previous_external_destination',
+                        message='Another external destination verified. Previous destination remains unmodified.',
+                        data={'previous': prior, 'current': str(dest)})
+                from .ownership import Ownership
+                state(pub, Ownership.EXTERNAL.value, external_counts=report, external_proofs=proofs,
+                      external_destination=observation)
+                return
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        if isinstance(exc, ext.AudioMismatch):
+            reason = track_label(track) + ' — ' + str(exc)
+        elif isinstance(exc, subprocess.SubprocessError):
+            reason += '. Audio tool could not complete the comparison'
+        elif isinstance(exc, OSError) and exc.errno:
+            reason += f' (file access error {exc.errno})'
+        with retention.claim_guard(job):
+            latest = Publication.objects.select_for_update().get(pk=pub.pk)
+            if latest.updated_at != pub.updated_at:
+                pub.details = latest.details
+                reason = 'Publication changed during the check. Review current evidence'
+            state(pub, 'conflict', error=reason + '. Existing files preserved.',
+                  external_counts=report)
+
+
+def external_copy_proposal(pub, edition, config, *, operation=None):
+    """Describe a separate new installation. Never open or authorize the old path."""
+    from . import naming
+    prior = pub.details.get('external_destination')
+    if (not isinstance(prior,dict) or not all(isinstance(prior.get(k),str) and prior[k] for k in ('root','relative'))
+            or pub.details.get('manifest') or pub.details.get('directory')
+            or prior.get('edition') != str(edition.pk) or prior.get('profile') != pub.profile_id
+            or not config['MEDIA_WRITE_ENABLED'] or edition.local_state == 'draft'):
+        return None
+    root = retention.role_root(config, 'share')
+    dest = retention.safe_path(root, album_relative(edition, pub.profile_id, config))
+    previous_root = Path(prior['root'])
+    old = previous_root / prior['relative']
+    if (not previous_root.is_absolute() or Path(prior['relative']).is_absolute()
+            or '..' in old.parts or old == dest or dest in old.parents or old in dest.parents):
+        return None
+    try:
+        info = dest.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        # Only the fallback rename's own pinned reservation may exist.
+        # A pre-existing empty directory never qualifies as a free path.
+        if (not operation or operation.details.get('install_phase')!='install_reserved'
+                or operation.details.get('install_reservation')!={**_identity(info),'path':str(dest)}):
+            return None
+        with retention.open_directory(dest) as fd:
+            if not os.path.samestat(info,os.fstat(fd)) or os.listdir(fd):
+                return None
+    if (Location.objects.filter(role='share', root=str(root), present=True,
+            **retention.folder_prefix(str(dest.relative_to(root))+'/')).exists()
+            or publication_path_intents(previous_root, old).exists()
+            or publication_path_intents(root, dest).exclude(pk=operation.pk if operation else None).exists()):
+        return None
+    return {'old': str(old), 'new': str(dest), 'naming': naming.policy(config, 'share'),
+            'observation': manifest_hash(prior)}
+
+
+def _require_copy_review(job, pub, edition, config, op):
+    prior = pub.details.get('external_destination')
+    expected = op.details.get('external_copy')
+    if prior and not pub.details.get('manifest') and str(Path(prior['root'])/prior['relative']) != op.destination and not expected:
+        raise ValueError('New external copy requires staff review.')
+    if expected and ((job.result.get('external_copy') or {}).get(pub.profile_id) != expected or
+            external_copy_proposal(pub, edition, config, operation=op) != expected):
+        raise ValueError('Reviewed external copy changed. Preserve the stage and inspect both paths.')
+
+
 @worker_runtime.decorate('Build and verify publication profile')
-def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
+def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destinations):
     root=retention.role_root(config,'share')
     if bool(pub.details.get('manifest'))!=bool(pub.details.get('directory')):
         state(pub,'upgrade_pending',error='Previous publication evidence is incomplete. Review before rebuilding.')
@@ -1285,6 +1591,25 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
     naming_rule=naming.policy(config,'share')
     destination=retention.safe_path(root,relative)
     old=recorded_directory(root,pub.details['directory'],pub.profile_id) if pub.details.get('manifest') else destination
+    destinations[pub.profile_id] = str(old)
+    prior_external = pub.details.get('external_destination')
+    changed_external = (prior_external and not pub.details.get('manifest') and not refresh_only
+                        and (prior_external.get('root'), prior_external.get('relative')) != (str(root), str(relative)))
+    approval = job.result.get('external_copy', {}).get(pub.profile_id)
+    if changed_external:
+        paths = {'old': str(Path(prior_external['root']) / prior_external['relative']), 'new': str(destination)}
+        pub.details = {**pub.details, 'external_paths': paths}
+        if not approval:
+            destinations[pub.profile_id] = paths['old']
+    if prior_external_busy(pub):
+        state(pub, 'conflict', error='Previous external destination has an unresolved operation.')
+        return
+    if approval and external_copy_proposal(pub, job.edition, config) != approval:
+        state(pub, 'upgrade_pending', error='Separate copy review changed. Inspect both locations again.')
+        return
+    if changed_external and not approval and not os.path.lexists(destination):
+        state(pub, 'upgrade_pending', error='External album path changed. Review the last verified location and current naming before creating another copy.')
+        return
     relocated=old!=destination
     relocation=job.result.get('relocation',{})
     # Reject drift before even creating destination parents. A relocation
@@ -1311,18 +1636,44 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
     retention.require_claim(job)
     dest=retention.safe_path(root,str(Path(relative).parent/'placeholder'),create=not refresh_only).parent/Path(relative).name
     destination_key=publication_resource_key(root,dest)
-    with destination_locks(dest,old):
-        # Refuse a known different edition even if names happen to collide.
-        if not catalog_destination_free(root,dest,job.edition):
-            state(pub,'conflict',error='Directory belongs to another edition')
+    with destination_locks(dest,old,Path(paths['old']) if changed_external else old):
+        if approval and external_copy_proposal(pub, job.edition, config) != approval:
+            state(pub, 'conflict', error='Reviewed copy destination changed. Both locations preserved.')
+            return
+        # Occupied ordinary targets go through the same inventory as staff preview.
+        ordinary = not refresh_only and not relocated and not approval
+        occupied = present(dest) if ordinary else False
+        if not (ordinary and occupied) and not catalog_destination_free(root,dest,job.edition):
+            state(pub,'conflict',error='Another or unresolved catalog placement requires inspection')
             return
         pending=FileOperation.objects.filter(job=job,destination=str(dest),details__profile=pub.profile_id,state='pending').first()
         if pending:
             complete_intent(job,pub,pending,dest,config)
             return
+        if publication_path_intents(root, dest, old).exists():
+            state(pub, 'conflict', error='Another operation requires destination review')
+            return
+
+        def unchanged(message=''):
+            with retention.claim_guard(job):
+                if publication_path_intents(root, dest, old).exists():
+                    state(pub,'conflict',error='Another operation requires destination review')
+                else:
+                    state(pub,'published',error=message)
+
         prior_assets={}
         if refresh_only and (relocated or not pub.details.get('manifest') or not os.path.lexists(old)):
             state(pub,'upgrade_pending',error='Metadata refresh requires the existing unchanged manager-owned album directory')
+            return
+        if ordinary and occupied:
+            history = pub.details.get('manifest')
+            if (not history or ownership_issue(pub, root, dest, history)
+                    or not check_directory(dest, history)):
+                destinations[pub.profile_id] = str(dest)
+                observe_external(job, pub, tracks, selected, config, root, dest)
+                return
+        if changed_external and not approval:
+            state(pub, 'upgrade_pending', error='External destination unavailable. Review previous location.')
             return
         # Snapshot the same desired text used by conversion and the read-back
         # check. Per-profile category/inheritance changes affect this signature.
@@ -1348,14 +1699,14 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                 return
             if not relocated and pub.details.get('source_signature')==sig:
                 if not cover or any(v['name']=='cover.jpg' and v['sha256']==retention.digest(cover) for v in old_manifest):
-                    state(pub,'published',error='')
+                    unchanged()
                     return
                 artwork_only=True
         if (relocated or refresh_only) and not old_manifest:
             state(pub,'conflict',error='Previous publication missing. Cannot relocate or refresh.')
             return
-        if old_manifest is None and pub.details.get('manifest'):
-            if issue:=prior_issue(pub.profile_id,tracks,selected,pub.details['manifest'],{},False,None):
+        if old_manifest is None and quality_history(pub):
+            if issue:=prior_issue(pub.profile_id,tracks,selected,quality_history(pub),prior_assets,False,None):
                 state(pub,'upgrade_pending',error=issue)
                 return
         if publication_path_intents(root,dest,old).exists():
@@ -1370,6 +1721,16 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
             with retention.claim_guard(job):
                 journal.save(update_fields=[*fields,'updated_at'])
         stage.mkdir(mode=0o755)
+        receipt = {'parent': stage.parent.lstat().st_ino, 'inode': _identity(stage.lstat())['inode'], 'files': {}}
+        journal.details['stage_receipt'] = receipt
+        save_stage('details')
+
+        def remember(path):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('Unexpected staging entry')
+            receipt['files'][path.name] = portable_signature(info)
+
         manifest=[]
         used_names=set()
         try:
@@ -1382,6 +1743,7 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                         raise ValueError('Existing publication changed during artwork staging')
                     retention.require_claim(job)
                     os.link(source,out,follow_symlinks=False)
+                    remember(out)
                     manifest.append(item)
                     journal.details={**journal.details,'manifest':manifest}
                     save_stage('details')
@@ -1398,6 +1760,7 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                 connections.close_all()
                 prior=old_tracks.get(str(track.pk))
                 prior_asset=prior_assets.get(prior['source_asset']) if prior else None
+                edited = None
                 if prior and prior_asset and metadata.equivalent(loc.asset,prior_asset,track.pk):
                     # Source audio is unchanged. Copy existing derivative to a
                     # private stage and edit only tags; do not encode MP3 again.
@@ -1420,8 +1783,10 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                         os.link(previous,out,follow_symlinks=False)
                     else:
                         with space.reserve(config,path=stage,media=previous.stat().st_size+sum(len(p['data']) for p in tag_plan['pictures'])+2*1024*1024):
-                            with previous.open('rb') as inp,out.open('xb') as stream:shutil.copyfileobj(inp,stream,1024*1024)
-                            output_metadata.write(out,tag_plan)
+                            created = output_metadata.private_copy(previous, out, receipt['inode'])
+                            with output_metadata.private_edit(out, created, receipt['inode']) as pinned:
+                                output_metadata.write(pinned, tag_plan)
+                                edited = pinned.stat()
                     if metadata.proof(out)!=before or retention.digest(previous)!=prior['sha256'] or not output_metadata.matches(out,tag_plan):
                         raise ValueError('Share text correction changed derivative audio or failed read-back')
                     result={k:v for k,v in prior.items() if k not in ('name','sha256','size','track','source_asset','omitted_source_tags')}
@@ -1434,10 +1799,14 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                     artwork_bytes=sum(len(p['data']) for p in tag_plan['pictures'])
                     with space.conversion(stage,loc.asset,config,artwork_bytes):
                         with tempfile.TemporaryDirectory(prefix='mm-pcm-') as work:
-                            result=conversion.build(source,out,loc.asset.technical,pub.profile_id,tag_plan,Path(work),policy,analysis_mode)
+                            result, edited = conversion.build(source,out,loc.asset.technical,pub.profile_id,tag_plan,Path(work),policy,analysis_mode,
+                                                              stage_inode=receipt['inode'], independent=bool(approval))
                 if retention.digest(source)!=loc.asset.sha256:
                     raise ValueError('Source changed during conversion')
                 sync(out)
+                remember(out)
+                if edited is not None:
+                    output_metadata.check_private(out, edited, receipt['inode'])
                 manifest.append({'name':name,'sha256':retention.digest(out),'size':out.stat().st_size,
                                  'track':str(track.pk),'source_asset':str(loc.asset_id),**result,
                                  'lossless_check':lossless_marker(loc.asset,pub.profile_id),
@@ -1467,13 +1836,22 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                         with space.reserve(config,path=stage,media=out.stat().st_size+2*1024*1024):
                             before=metadata.proof(out)
                             temp=stage/('.mm-album-tags-'+uuid.uuid4().hex+out.suffix)
-                            with out.open('rb') as inp,temp.open('xb') as stream:shutil.copyfileobj(inp,stream,1024*1024)
-                            portable_tags.write(temp,tags)
+                            created = output_metadata.private_copy(out, temp, receipt['inode'])
+                            with output_metadata.private_edit(temp, created, receipt['inode']) as pinned:
+                                portable_tags.write(pinned, tags)
+                                edited = pinned.stat()
                             if metadata.proof(temp)!=before or not portable_tags.matches(portable_tags.read(temp),tags):
                                 raise ValueError('Album measurement tags changed audio or failed read-back')
                             sync(temp)
                             retention.require_claim(job)
-                            os.replace(temp,out)
+                            with retention.open_directory(stage) as parent:
+                                if (os.fstat(parent).st_ino != receipt['inode']
+                                        or portable_signature(os.stat(out.name, dir_fd=parent, follow_symlinks=False)) != receipt['files'][out.name]):
+                                    raise ValueError('Publication staging file changed before tag replacement')
+                                output_metadata.check_private(temp, edited, receipt['inode'])
+                                os.replace(temp.name, out.name, src_dir_fd=parent, dst_dir_fd=parent)
+                            remember(out)
+                            output_metadata.check_private(out, edited, receipt['inode'], after_edit=True)
                             sync(out)
                             item['sha256']=retention.digest(out);item['size']=out.stat().st_size
                     item['metadata_signature']=manifest_hash({'base':item['metadata_signature'],'album':album,'measured':item['measurements']})
@@ -1486,20 +1864,30 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
             if picture:
                 retention.require_claim(job)
                 out=stage/'cover.jpg';os.link(cover,out,follow_symlinks=False)
+                artwork.master_record(job.edition, config, cover)
+                if not os.path.samestat(cover.lstat(), out.lstat()):
+                    raise ValueError('Cover link differs from the recorded Jellyfin installation')
                 if out.is_symlink() or retention.digest(out)!=hashlib.sha256(picture['data']).hexdigest():raise ValueError('Jellyfin cover changed during staging')
+                remember(out)
                 manifest.append({'name':'cover.jpg','sha256':hashlib.sha256(picture['data']).hexdigest(),'size':len(picture['data'])})
             elif old_manifest and any(v['name']=='cover.jpg' for v in old_manifest):
                 prior_cover=next(v for v in old_manifest if v['name']=='cover.jpg')
                 previous=old/'cover.jpg'
-                if previous.is_symlink() or retention.digest(previous)!=prior_cover['sha256']:
-                    raise ValueError('Previous cover changed during publication')
-                pic=artwork.read_cover(previous)
-                if pic and hashlib.sha256(pic['data']).hexdigest()==prior_cover['sha256']:
+                original = _prior_cover(pub, root, old, old_manifest)
+                pic=artwork.read_cover(previous, prior_cover['sha256'])
+                if pic and pic['mime']=='image/jpeg' and hashlib.sha256(pic['data']).hexdigest()==prior_cover['sha256']:
                     retention.require_claim(job)
-                    os.link(previous,stage/'cover.jpg',follow_symlinks=False)
                     linked=stage/'cover.jpg'
-                    if linked.is_symlink() or retention.digest(linked)!=prior_cover['sha256']:
+                    with retention.open_directory(old) as src, retention.open_directory(stage) as dst:
+                        if (not os.path.samestat(original, retention.entry_info(src, previous.name))
+                                or os.fstat(dst).st_ino != receipt['inode']):
+                            raise ValueError('Cover or publication stage changed before linking.')
+                        os.link(previous.name, linked.name, src_dir_fd=src, dst_dir_fd=dst, follow_symlinks=False)
+                    if (not os.path.samestat(original, linked.lstat()) or
+                            not os.path.samestat(original, _prior_cover(pub, root, old, old_manifest))
+                            or retention.digest(linked)!=prior_cover['sha256']):
                         raise ValueError('Previous cover changed during staging')
+                    remember(linked)
                     manifest.append(prior_cover)
                 else:raise ValueError('Previous folder cover cannot be safely preserved. Existing publication left untouched.')
             if artwork_only and not any(v['name']=='cover.jpg' for v in manifest):
@@ -1507,13 +1895,17 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                 # published album merely because optional cover retrieval failed.
                 journal.state='abandoned'
                 save_stage('state')
-                state(pub,'published',error='Optional folder cover unavailable; previous publication preserved')
+                unchanged('Optional folder cover unavailable; previous publication preserved')
                 return
             manifest=stored_manifest(manifest)
             journal.details={**journal.details,'manifest':manifest}
             save_stage('details')
             sync(stage,True);sync(stage.parent,True)
             stage_identity=_identity(stage.lstat())
+            if (receipt['parent'] != stage.parent.lstat().st_ino or receipt['inode'] != stage_identity['inode']
+                    or set(receipt['files']) != {item['name'] for item in manifest}
+                    or any(portable_signature((stage/name).lstat()) != sig for name,sig in receipt['files'].items())):
+                raise ValueError('Publication stage identity changed. Preserve all copies.')
             with retention.claim_guard(job):
                 row=queue.owned(job)
                 if publication_path_intents(root,dest,old).exists():
@@ -1523,7 +1915,8 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                     expected_sha256=manifest_hash(manifest),details={'edition':str(job.edition_id),'profile':pub.profile_id,
                         'stage':str(stage),'stage_identity':stage_identity,'album_move_version':1,
                         'manifest':manifest,'manifest_hash_version':2,'source_signature':sig,'input_revision':input_revision,
-                        'old_manifest':old_manifest,
+                        'old_manifest':old_manifest,'prior_quality':quality_revision(pub,prior_assets),
+                        'external_copy':approval,
                         'old_directory':str(old) if old_manifest else str(dest),'relocation_approved':relocated,
                         'archive':str(old.parent/('.mm-previous-'+str(uid))) if old_manifest else None})
                 journal.state='recorded';journal.save(update_fields=['state','updated_at'])
@@ -1535,6 +1928,158 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False):
                 save_stage('state')
             # Unknown or partial unrecorded outputs are not removed automatically.
             raise
+
+def scoped_result(result):
+    return bool(result.get('relocation') or result.get('external_copy')
+                or 'refresh_profiles' in result or result.get('metadata_request_id'))
+
+
+def profile_blocker(value, scoped=False):
+    return value != 'published' if scoped else value in ('conflict', 'upgrade_pending', 'failed')
+
+
+def review_jobs():
+    return Job.objects.filter(kind='publish').filter(
+        Q(state='blocked') | Q(result__has_key='open_publication_history') | Q(result__unresolved_destinations__0__isnull=False))
+
+
+def destination_history(job, *, retry=False, result=None):
+    """Carry forward each attempt separately. Missing legacy paths stay unknown."""
+    result = job.result if result is None else result
+    history = [dict(item) for item in result.get('destination_history', [])]
+    if 'destination_history' not in result:
+        previous = dict(result.get('previous_blocks') or {})
+        for pid in result.get('unresolved_destinations') or []:
+            previous.setdefault(pid, None)
+        for pid, path in previous.items():
+            history.append(dict(attempt=None, profile=pid, path=path, outcome='previous block',
+                                message='Earlier publication attempt', status='open'))
+    attempt = result.get('profile_attempt', job.attempts - int(retry))
+    known = {(entry['attempt'],entry['profile']) for entry in history}
+    for pid, outcome in (result.get('profiles') or {}).items():
+        if (attempt,pid) in known or not profile_blocker(outcome, scoped_result(result)):
+            continue
+        history.append(dict(attempt=attempt, profile=pid, path=(result.get('profile_destinations') or {}).get(pid),
+                            outcome=outcome, message=(result.get('profile_errors') or {}).get(pid,''),
+                            status='open'))
+    return history
+
+
+def save_history(job, history, *, result=None):
+    result = job.result if result is None else result
+    result['destination_history'] = history
+    result.pop('previous_blocks', None)
+    opened = {e['profile'] for e in history if e['status']=='open'}
+    result['unresolved_destinations'] = sorted(opened)
+    result['resolved_destinations'] = sorted({e['profile'] for e in history if e['status']=='resolved'} - opened)
+    if opened:
+        result['open_publication_history'] = True
+    else:
+        result.pop('open_publication_history', None)
+
+
+def _satisfied_paths(row):
+    """Recheck live eligibility and both job and path intents before resolving history."""
+    from .configuration import effective
+    if FileOperation.objects.filter(job=row, state__in=('pending','conflict')).exists():
+        return {}
+    edition = Edition.objects.select_for_update().only('local_state','publication_dirty').get(pk=row.edition_id)
+    if edition.local_state=='draft' or edition.publication_dirty:
+        return {}
+    paths = row.result.get('profile_destinations') or {}
+    outcomes = row.result.get('profiles') or {}
+    config = effective()
+    root = retention.role_root(config,'share')
+    verified = {}
+    pubs = Publication.objects.filter(edition_id=row.edition_id, profile__enabled=True,
+                                      profile_id__in=paths).select_for_update(of=('self','profile')).select_related('profile')
+    for pub in pubs.order_by('profile_id'):
+        pid = pub.profile_id
+        if row.finished_at and pub.updated_at > row.finished_at:
+            continue
+        if pub.state not in ('published','external') or pub.state != outcomes.get(pid):
+            continue
+        if pub.state == 'published':
+            path = pub.details.get('directory') if pub.details.get('manifest') else None
+        else:
+            prior = pub.details.get('external_destination') or {}
+            if (prior.get('root') != str(root) or prior.get('profile') != pid
+                    or prior.get('edition') != str(row.edition_id) or not prior.get('relative')):
+                continue
+            path = str(root / prior['relative'])
+        if (path and path == paths[pid] and Path(path).is_relative_to(root)
+                and '..' not in Path(path).parts and not publication_path_intents(root,Path(path)).exists()):
+            verified[pid] = path
+    return verified
+
+
+def _resolve(history, successor, paths):
+    for entry in history:
+        if entry['status']=='open' and entry['path'] and entry['path']==paths.get(entry['profile']):
+            entry.update(status='resolved', resolved_by=str(successor.pk), resolved_attempt=successor.attempts)
+
+
+def reconcile_blocks(row, outcomes):
+    """Completion records a continuation, never locks the full publication history."""
+    if (scoped_result(row.result) or not any(v in ('published','external') for v in outcomes.values())
+            or not review_jobs().filter(edition_id=row.edition_id).exclude(pk=row.pk).exists()):
+        return
+    MaintenanceEvent.objects.create(kind='publication_history', state='pending',
+        details={'job':str(row.pk),'attempt':row.attempts})
+
+
+@transaction.atomic
+def reconcile_batch():
+    """One keyset page. A locked row is revisited even if no later job succeeds."""
+    task = MaintenanceEvent.objects.select_for_update(skip_locked=True).filter(
+        kind='publication_history',state='pending').order_by('updated_at','pk').first()
+    if not task:
+        return False
+    data = task.details
+    row = Job.objects.select_for_update(skip_locked=True).filter(pk=data['job']).first()
+    if not row:
+        task.save(update_fields=['updated_at'])
+        return True
+    task.state = 'done'
+    if (row.state=='succeeded' and row.attempts==data['attempt'] and row.finished_at
+            and not scoped_result(row.result) and (paths := _satisfied_paths(row))):
+        candidates = review_jobs().filter(edition_id=row.edition_id, finished_at__lte=row.finished_at,
+            state__in=['blocked','succeeded','failed']).exclude(pk=row.pk)
+        if data.get('cursor'):
+            candidates = candidates.filter(pk__gt=data['cursor'])
+        page = list(candidates.order_by('pk').values_list('pk',flat=True)[:25])
+        locked = {j.pk:j for j in candidates.filter(pk__in=page).select_for_update(skip_locked=True).order_by('pk')}
+        pending = set(FileOperation.objects.filter(job_id__in=locked, state__in=['pending','conflict'])
+                      .values_list('job_id',flat=True))
+        for key in page:
+            older = locked.get(key)
+            if older is None:
+                task.state = 'pending'
+                continue
+            if task.state != 'pending':
+                data['cursor'] = str(key)
+            if (key in pending or scoped_result(older.result)
+                    or older.state=='blocked' and older.step!='publication_blocked'):
+                continue
+            history = destination_history(older)
+            if not history:
+                continue
+            before = manifest_hash(older.result)
+            _resolve(history, row, paths)
+            save_history(older, history)
+            if older.state=='blocked' and all(e['status']=='resolved' for e in history):
+                older.state='superseded'
+            elif manifest_hash(older.result)==before:
+                continue
+            older.save(update_fields=['state','result','updated_at'])
+            Event.objects.create(job=older, kind='superseded' if older.state=='superseded' else 'destination_review',
+                message='Compared historical destinations with a later publication',
+                data={'replacement':str(row.pk),'unresolved':older.result['unresolved_destinations']})
+        if len(page)==25:
+            task.state='pending'
+    task.save(update_fields=['details','state','updated_at'])
+    return True
+
 
 @worker_runtime.decorate('Publish eligible edition')
 def process(job,config):
@@ -1549,8 +2094,14 @@ def process(job,config):
     relocation=job.result.get('relocation',{})
     if not isinstance(relocation,dict) or (relocation and refresh_only):
         raise ValueError('Invalid share relocation scope')
-    scoped=refresh_only or bool(relocation)
-    request_context={k:job.result[k] for k in ('refresh_profiles','metadata_request_id') if k in job.result}
+    copies=job.result.get('external_copy', {})
+    if (not isinstance(copies,dict) or copies and (len(copies)!=1 or refresh_only or relocation
+            or any(k not in conversion.PROFILES or not isinstance(v,dict) or not v for k,v in copies.items()))):
+        raise ValueError('Invalid independent copy scope')
+    if job.result.get('metadata_request_id') and not refresh_only:
+        raise ValueError('Metadata publication request is missing its profile scope')
+    scoped=scoped_result(job.result)
+    request_context={k:job.result[k] for k in ('refresh_profiles','metadata_request_id','external_copy') if k in job.result}
     edition=Edition.objects.select_related('album_artist','album').get(pk=job.edition_id)
     job.edition=edition
     with retention.resource_lock('native-edition:'+str(edition.pk)):
@@ -1568,7 +2119,10 @@ def process(job,config):
         # A fresh job consumes notifications accumulated while waiting in the queue.
         # Do this before reading sources; later changes set dirty again. Retries
         # may be recovering older intents, so never consume their follow-up flag.
-        if not scoped and job.attempts==1 and not FileOperation.objects.filter(job=job).exists():
+        fresh = not scoped and job.attempts == 1 and not FileOperation.objects.filter(job=job).exists()
+        scheduled_art = not scoped and job.result.get('artwork_due_only') is True
+        artwork_only = scheduled_art and not edition.publication_dirty and not job.result.get('artwork_expanded')
+        if fresh and not scheduled_art:
             Edition.objects.filter(pk=edition.pk).update(publication_dirty=False)
         tracks,selected,missing,conflicts,issues=source_map(edition,config)
         request_context.update(track_count=len(tracks),missing=missing,conflicts=conflicts,source_issues=issues)
@@ -1578,11 +2132,27 @@ def process(job,config):
         # Existing intents retain independent recovery authority. For new
         # work a signed move authorizes only the named published profiles.
         eligible=Q(enabled=True)
-        if relocation:
-            eligible &= Q(name__in=list(relocation))
+        if relocation or copies:
+            eligible &= Q(name__in=list(relocation or copies))
         profiles=Profile.objects.filter(eligible|Q(name__in=pending_names))
         if refresh_only:profiles=profiles.filter(name__in=refresh_profiles)
         profiles=list(profiles.order_by('name'))
+        if scheduled_art:
+            # Persist the decision before cover retrieval, including on the first
+            # attempt. A resumed full evaluation must never shrink to a timer miss.
+            revision = None
+            if artwork_only and tracks and not missing and not conflicts and not pending_names:
+                revision = manifest_hash([
+                    _catalog_revision(edition, tracks, selected),
+                    [[str(loc.pk),loc.generation,loc.relative_path,loc.signature,loc.portable_signature]
+                     for loc in (selected[t.pk] for t in tracks)],
+                    _input_revision(tracks, selected, config, [
+                        [profile.name, profile.options, metadata_policy.for_output(profile.name)]
+                        for profile in profiles])])
+            artwork_only = bool(revision and job.result.get('artwork_revision',revision)==revision)
+            request_context.update(artwork_due_only=True,artwork_revision=revision,
+                                   artwork_expanded=not artwork_only)
+            queue.checkpoint(job, 'artwork_checking', 0, {**job.result, **request_context})
         cover=None
         art_result={'status':'not evaluated','message':'Complete eligible sources are required.'}
         if tracks and not missing and not conflicts:
@@ -1605,18 +2175,44 @@ def process(job,config):
                 log.warning('Cover unavailable for %s (%s)',edition.pk,type(exc).__name__)
                 Event.objects.create(job=job,kind='artwork_unavailable',message=art_result['message'])
         if not scoped:Edition.objects.filter(pk=edition.pk).update(artwork_retry_at=(timezone.now()+timedelta(days=1)) if not edition.local_state and tracks and not missing and not conflicts and not cover and art_result['status']=='unavailable' else None)
+        # A daily cover miss cannot clear or repeat an unchanged publication block.
+        # Leave concurrent dirty notifications for the normal scheduler.
+        if artwork_only and not cover and tracks and not missing and not conflicts:
+            with transaction.atomic():
+                row = queue.owned(job)
+                row.step = 'artwork_checked'
+                row.progress = 100
+                row.result = {**request_context, 'artwork': art_result, 'artwork_only': True}
+                queue.finish_locked(row, 'succeeded')
+            return
+        if scheduled_art and artwork_only:
+            request_context['artwork_expanded'] = True
+            queue.checkpoint(job, 'artwork_available', 0, {**job.result, **request_context})
         # A checkpoint for an earlier profile must not erase the check for
         # another profile whose recorded operation still needs recovery.
         checks={name:{**check,'basis':'recorded_before_recovery'}
                 for name,check in job.result.get('profile_checks',{}).items()
                 if name in pending_names and check}
         outcomes={}
+        request_context['destination_counts'] = {}
+        destinations = {}
+        request_context['profile_destinations'] = destinations
+        history = destination_history(job, retry=True)
+        request_context['profile_attempt'] = job.attempts
+        if history:
+            request_context.update(destination_history=history,
+                unresolved_destinations=sorted({e['profile'] for e in history if e['status']=='open'}))
+            if request_context['unresolved_destinations']:
+                request_context['open_publication_history'] = True
         profile_errors={name:error for name,error in job.result.get('profile_errors',{}).items()
                         if name in pending_names and error}
         def checkpoint(profile,progress):
-            queue.checkpoint(job,'publishing_'+profile.name,progress,
-                {**request_context,'profiles':outcomes,'profile_errors':profile_errors,
-                 'profile_checks':checks,'relocation':relocation,'artwork':art_result})
+            result = {**request_context,'profiles':dict(outcomes),'profile_errors':dict(profile_errors),
+                      'profile_checks':checks,'relocation':relocation,'artwork':art_result}
+            if any(profile_blocker(value,scoped) for value in outcomes.values()):
+                # Early failure can terminate this attempt before the final summary.
+                save_history(job, destination_history(job, result=result), result=result)
+            queue.checkpoint(job,'publishing_'+profile.name,progress,result)
         for i,profile in enumerate(profiles):
             if scoped:
                 pub=Publication.objects.filter(edition=edition,profile=profile).first()
@@ -1628,6 +2224,24 @@ def process(job,config):
             progress=round(100*i/max(1,len(profiles)))
             operations=FileOperation.objects.filter(job=job,details__profile=profile.name)
             pending=operations.filter(state='pending').first()
+            if (copies and not pending and profile.name in copies and not operations.filter(state='conflict').exists()
+                    and (completed := operations.filter(state='done', details__external_copy=copies[profile.name]).first())):
+                # Completed copy recovery must never reissue a changed-path request.
+                destination = copies[profile.name]['new']
+                prior = pub.details.get('external_destination') or {}
+                root = retention.role_root(config,'share')
+                if (pub.details.get('directory') == completed.destination == destination and pub.state == 'published'
+                        and pub.details.get('manifest') and pub.details['manifest']==completed.details.get('manifest')
+                        and completed.details.get('manager_installed') is True and Path(destination).is_relative_to(root)
+                        and manifest_hash(prior)==copies[profile.name]['observation']
+                        and not publication_path_intents(Path(prior['root']), Path(copies[profile.name]['old'])).exists()
+                        and not publication_path_intents(root,Path(destination)).exists()):
+                    outcomes[profile.name]='published'
+                    destinations[profile.name]=destination
+                else:
+                    outcomes[profile.name]='unavailable'
+                    profile_errors[profile.name]='Independent copy changed after installation'
+                continue
             if relocation and not pending and not operations.filter(state='conflict').exists():
                 if profile.name not in relocation:
                     continue
@@ -1637,7 +2251,9 @@ def process(job,config):
                 if completed:
                     if (pub.details.get('directory')==completed.destination and
                             pub.details.get('manifest')==completed.details.get('manifest') and
-                            completed.destination==relocation[profile.name].get('new')):
+                            completed.destination==relocation[profile.name].get('new') and
+                            not publication_path_intents(retention.role_root(config,'share'),
+                                Path(completed.destination), Path(completed.details['old_directory'])).exists()):
                         outcomes[profile.name]='published'
                         if pub.details.get('profile_check'):
                             checks[profile.name]=pub.details['profile_check']
@@ -1662,6 +2278,7 @@ def process(job,config):
                     if not recorded.is_absolute() or not recorded.is_relative_to(root):
                         raise ValueError('Recorded publication is outside configured share root')
                     dest=recorded_directory(root,str(recorded),profile.name)
+                    destinations[profile.name] = str(dest)
                     previous=recorded_directory(root,pending.details.get('old_directory',str(dest)),profile.name)
                     with destination_locks(dest,previous):
                         complete_intent(job,pub,pending,dest,config)
@@ -1677,7 +2294,7 @@ def process(job,config):
                     state(pub,'incompatible',error=check['error'])
                 else:
                     phase='profile preparation'
-                    profile_run(job,pub,tracks,selected,config,cover,refresh_only=refresh_only)
+                    profile_run(job,pub,tracks,selected,config,cover,refresh_only=refresh_only,destinations=destinations)
             except Exception as exc:
                 from .logfiles import diagnostic
                 with transaction.atomic():
@@ -1707,17 +2324,36 @@ def process(job,config):
                     checkpoint(profile,progress)
                 raise
             outcomes[profile.name]=pub.state
+            if pub.details.get('external_counts'):
+                request_context['destination_counts'][profile.name] = pub.details['external_counts']
             if pub.details.get('error'):profile_errors[profile.name]=pub.details['error']
             else:profile_errors.pop(profile.name,None)
+            # Preserve the last evaluated profile even if the next claim is interrupted.
+            checkpoint(profile, progress)
         with transaction.atomic():
             row=queue.owned(job)
             if scoped:
-                for name in relocation or refresh_profiles:
+                for name in relocation or copies or refresh_profiles:
                     if name not in outcomes:
                         outcomes[name]='not_enabled';profile_errors[name]='Profile is no longer enabled'
-            blocked=any(v in ('conflict','upgrade_pending','failed') for v in outcomes.values()) or (scoped and any(v!='published' for v in outcomes.values()))
+            blocked=any(profile_blocker(v,scoped) for v in outcomes.values())
             row.step='publication_blocked' if blocked else 'publication_incomplete' if not tracks or missing or conflicts else 'publication_complete' if 'published' in outcomes.values() else 'publication_evaluated'
+            if not blocked and not scoped and 'external' in outcomes.values():
+                row.step = 'publication_external'
             if refresh_only:row.step='share_metadata_blocked' if blocked else 'share_metadata_updated'
             row.progress=100
             row.result={**request_context,'profiles':outcomes,'profile_errors':profile_errors,'profile_checks':checks,'relocation':relocation,'artwork':art_result}
+            history = destination_history(row)
+            if history or row.attempts > 1:
+                Event.objects.create(job=row, kind='publication_observation',
+                    message='Publication attempt destinations and outcomes',
+                    data={'attempt':row.attempts,'destinations':destinations,'profiles':outcomes,
+                          'profile_errors':profile_errors})
+            if history:
+                if not scoped:
+                    _resolve(history, row, _satisfied_paths(row))
+                save_history(row, history)
+            if (not scoped and not blocked and tracks and not missing and not conflicts
+                    and not FileOperation.objects.filter(job=row,state__in=['pending','conflict']).exists()):
+                reconcile_blocks(row, outcomes)
             queue.finish_locked(row,'blocked' if blocked else 'succeeded')

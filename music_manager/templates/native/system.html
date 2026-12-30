@@ -63,13 +63,13 @@
 <input type="hidden" name="tab" value="{{ tab }}">
 {% if kind %}<input type="hidden" name="kind" value="{{ kind }}">{% endif %}
 <label>Search path <input type="search" name="q" maxlength="160" value="{{ q }}"></label>
-{% if kind == 'metadata' %}<label>Record eligibility <select name="eligibility"><option value="">All</option><option value="candidate" {% if eligibility == 'candidate' %}selected{% endif %}>Candidates</option><option value="inspect" {% if eligibility == 'inspect' %}selected{% endif %}>Inspection only</option></select></label>{% endif %}
+{% if kind == 'metadata' or kind == 'stage' or kind == 'archive' %}<label>Record eligibility <select name="eligibility"><option value="">All</option><option value="candidate" {% if eligibility == 'candidate' %}selected{% endif %}>Candidates</option><option value="inspect" {% if eligibility == 'inspect' %}selected{% endif %}>Inspection only</option></select></label>{% endif %}
 <label>Rows per page<select name="size">{% for n in sizes %}<option {% if n == size %}selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
 <button class="dashboard-button dashboard-button-primary">Apply filters</button></form>
 {% if tab == 'cleanup' %}
 {% if kind == 'hold' %}{% include 'native/recovery_cleanup_group.html' with rows=page kind='hold' heading='Resolved review holds' explanation='Held audio is released only after a verified permanent successor is found.' %}{% endif %}
 {% if kind == 'archive' %}{% include 'native/recovery_cleanup_group.html' with rows=page kind='archive' heading='Managed recovery copies' explanation='Previous versions are released only after the current non-downgrading successor is verified.' %}{% endif %}
-{% if kind == 'stage' %}{% include 'native/recovery_cleanup_group.html' with rows=page kind='stage' heading='Abandoned publication staging' explanation='Only journaled contents matching recorded hashes can be released. Unknown or changed files are preserved.' %}{% endif %}
+{% if kind == 'stage' %}{% include 'native/recovery_cleanup_group.html' with rows=page kind='stage' heading='Abandoned publication staging' explanation='Only the original stage and verified entries can be released. Empty stages require original directory evidence. Unknown or changed files are preserved.' %}{% endif %}
 {% if kind == 'metadata' %}{% include 'native/recovery_cleanup_group.html' with rows=page kind='metadata' heading='Metadata staging' explanation='Verified redundant stages or abandoned byte-identical original copies with a separate verified original may be released. Partial or unknown stages remain protected.' %}{% endif %}
 {% else %}
 <section class="detail-panel"><h2>Pending and conflicting file operations</h2>

@@ -9,6 +9,8 @@ from django.urls import reverse
 from django.utils.cache import add_never_cache_headers
 
 ACTIONS = {
+    'acknowledge-destination': ('ACKNOWLEDGE', 'Acknowledge destination',
+        'Record a staff review for this attempt and path. Remove this entry from unresolved history without marking it verified.'),
     'cancel-operation': ('CANCEL', 'Cancel file intent', 'Release only an unused or safely rolled-back intent. Installed or conflicting bytes remain protected.'),
     'cancel-job': ('CANCEL JOB', 'Cancel job', 'Cancel this inactive job so it will no longer run.'),
     'defer-adoption': ('DEFER', 'Defer adoption', 'Leave this existing file untouched and unresolved so processing can continue.'),
@@ -25,6 +27,7 @@ ACTIONS = {
 
 # Presentation only. The action, signed payload and final checks stay independent.
 PROTECTIONS = {
+    'ACKNOWLEDGE': 'The execution result, files and ownership remain unchanged. No job will be queued.',
     'CANCEL': 'Installed files and conflicting destinations remain protected.',
     'WITHDRAW': 'The conflicting catalog entry stays unchanged. Both album versions are preserved.',
     'CANCEL JOB': 'Media, staged files and job history stay intact.',
@@ -38,6 +41,7 @@ PROTECTIONS = {
     'REMOVE': 'Unsafe or changed files remain protected.',
     'PROFILE': 'Existing publications stay in place. Processing pause settings still apply.',
     'RESTORE': 'Audio and artwork stay on disk. Processing stays paused after replacement.',
+    'COPY PROFILE': 'The previous directory stays read-only. Existing files will not be moved or claimed.',
     'RELOCATE': 'Pre-share, Jellyfin and adopted media stay in place.',
     'SAVE METADATA': 'Existing media files stay unchanged by this catalog decision.',
     'CLOSE': 'Files stay in place.',
@@ -59,6 +63,10 @@ def action_for(request):
                 'Restore the verified previous album if one was archived. The new version will no longer be visible in share.')
     if name == 'backup-restore' and action != 'review':
         return ('RESTORE', 'Replace database', 'Replace the current database with the reviewed signed backup after the safety backup and validation. Processing stays paused.')
+    if name == 'publish-album' and 'external_copy_ticket' in request.POST:
+        return ('COPY PROFILE', 'Queue independent share copy',
+                'Create a new managed copy of this profile from eligible permanent sources. '
+                'The worker will recheck the new path and stop if it is occupied or uncertain.')
     if name == 'publish-album' and request.POST.get('relocate') == '1':
         return ('RELOCATE', 'Queue share relocation', 'Move only verified managed share albums to approved new destinations; keep recovery copies. Pre-share, Jellyfin and adopted media do not move.')
     if name == 'metadata-facts' and action != 'credits_preview':
@@ -79,6 +87,8 @@ def status_url(request):
     """A safe GET destination, independent of submitted action fields."""
     route = request.resolver_match.url_name
     kwargs = request.resolver_match.kwargs
+    if route == 'acknowledge-destination':
+        return reverse('job', args=[kwargs['pk']]) + '#job-results'
     if route in ('cancel-job', 'defer-adoption'):
         from .queue_browse import detail_return_url
         return detail_return_url(kwargs['pk'], request.POST.get('queue_return') or request.POST.get('detail_return', ''))
@@ -233,6 +243,31 @@ class ConfirmationMiddleware:
             visible = [('After restart', 'Sign in with restored credentials. Check inventory in Database and conflicts in System.')]
             effect = ('Replace accounts, passwords, settings, catalog, jobs and history with the reviewed backup. '
                       'Changes since that backup may be lost. A safety backup and validation precede replacement.')
+        if code == 'ACKNOWLEDGE':
+            from .models import Job
+            from .views import review_destination
+            from .logfiles import diagnostic
+            from django.shortcuts import get_object_or_404
+            job = get_object_or_404(Job, pk=kwargs['pk'], kind='publish')
+            try:
+                history, index = review_destination(request, job)
+            except ValueError as exc:
+                return problem(request, str(exc))
+            entry = history[index]
+            display_subject = f'Job {job.pk}'
+            visible = [('Attempt', entry.get('attempt') or 'Unknown'), ('Profile', entry['profile']),
+                       ('Destination', entry.get('path') or 'Unknown · original path was not recorded'),
+                       ('Outcome', entry['outcome']), ('Reason', diagnostic(entry.get('message')) or 'No message recorded')]
+            cancel_url = status_url(request)
+        if code == 'COPY PROFILE':
+            from .album_views import reviewed_copy
+            try:
+                preview = reviewed_copy(request, kwargs['pk'])
+            except signing.BadSignature:
+                return problem(request, 'This copy preview expired or is invalid. Review one profile again.')
+            profile, change = next(iter(preview.items()))
+            visible = [('Profile', profile), ('Leave untouched', change['old']), ('Create in', change['new'])]
+            cancel_url += '?tab=publication#album-publication'
         if code == 'RELOCATE':
             # Show only paths from the signed preview. The view still recomputes
             # the complete manifest and naming policy under its own locks.
@@ -364,9 +399,9 @@ class ConfirmationMiddleware:
         response = render(request, 'native/action_confirm.html', {
             'title': title, 'effect': effect, 'fields': fields, 'choices': visible,
             'status_url': status_url(request), 'protection': PROTECTIONS.get(code), 'restore_review': code == 'RESTORE',
-            'prior_preview': code in ('RESTORE', 'RELOCATE'),
+            'prior_preview': code in ('RESTORE', 'RELOCATE', 'COPY PROFILE', 'ACKNOWLEDGE'),
             'danger': code in ('WITHDRAW', 'REMOVE', 'RESTORE', 'MERGE', 'CHANGE ACCESS'),
-            'full_review': code in ('MERGE', 'RESTORE', 'RELOCATE', 'START REQUEST'),
+            'full_review': code in ('MERGE', 'RESTORE', 'RELOCATE', 'COPY PROFILE', 'START REQUEST'),
             'action_label': 'Merge identities' if code == 'MERGE' else title,
             'destination': request.get_full_path(), 'subject': display_subject,
             'ticket': signing.dumps(state, salt='native.action.approval'),

@@ -37,7 +37,7 @@ LABELS={
 log=logging.getLogger(__name__)
 
 
-def candidates(kind):
+def candidates(kind, *, include_protected=False):
     if kind=='hold':
         return Location.objects.filter(role='hold',present=True,review__state='resolved').exclude(
             review__state__in=['pending','preparing','approved','retrying','dismissed']).distinct()
@@ -53,14 +53,81 @@ def candidates(kind):
                   details__restore_evidence__isnull=True, details__withdraw_evidence__isnull=True)
         track &= Q(details__file_move_version__isnull=True) | Q(details__file_move_version=1)
         album &= Q(details__album_move_version__isnull=True) | Q(details__album_move_version=1)
-        return FileOperation.objects.filter(state='done').filter(track | album).filter(
-            Q(details__archive_cleaned__isnull=True) | Q(details__archive_cleaned=False))
-    if kind=='stage':
-        return MaintenanceEvent.objects.filter(kind='publication_stage',state__in=['staging','abandoned'])
-    if kind=='metadata':
-        return MaintenanceEvent.objects.filter(kind='metadata_stage',state__in=['recorded','abandoned'],
-            details__source_asset__isnull=False).filter(Q(details__sha256__isnull=False)|Q(state='abandoned'))
+        from django.db.models import Exists, OuterRef, Subquery, Value, TextField
+        from django.db.models.functions import Concat
+        from django.db.models.fields.json import KeyTextTransform
+        from .models import Publication
+        # Only offer a Share archive with a matching managed successor in
+        # the catalog. Disk identity, content and quality are checked at execution.
+        installation = FileOperation.objects.filter(
+            job__edition_id=OuterRef('edition_id'), job__kind='publish', state='done',
+            details__manager_installed=True, destination=OuterRef('installed_path'),
+            details__manifest=OuterRef('details__manifest')).annotate(
+                installed_profile=KeyTextTransform('profile','details')).filter(
+                    installed_profile=OuterRef('profile_id'))
+        registered = Location.objects.filter(role='share', managed=True, present=True, asset__isnull=False,
+            track__edition_id=OuterRef('edition_id')).alias(
+                absolute_path=Concat('root',Value('/'),'relative_path',output_field=TextField())).filter(
+                    absolute_path__startswith=Concat(OuterRef('installed_path'),Value('/'),output_field=TextField()))
+        successor = Publication.objects.filter(edition_id=OuterRef('job__edition_id'),
+            profile_id=OuterRef('recorded_profile'), state='published',
+            details__manifest__0__isnull=False).annotate(
+                installed_path=KeyTextTransform('directory','details')).filter(Exists(installation),Exists(registered))
+        rows = FileOperation.objects.filter(state='done').filter(track | album).filter(
+            Q(details__archive_cleaned__isnull=True) | Q(details__archive_cleaned=False)).annotate(
+                recorded_profile=KeyTextTransform('profile','details'),
+                successor_revision=Subquery(successor.values('updated_at')[:1]))
+        return rows if include_protected else rows.filter(track | Q(successor_revision__isnull=False))
+    if kind in ('stage', 'metadata'):
+        return stage_candidates(kind)
     raise ValueError('Unknown cleanup category')
+
+
+def stage_candidates(kind):
+    """Project required receipts and detached jobs. Execution still proves the actual bytes."""
+    from django.db.models import Case, When, UUIDField, Exists, OuterRef, Value, TextField
+    from django.db.models.fields.json import KeyTextTransform
+    from django.db.models.functions import Cast, Coalesce, Concat
+
+    # Do not cast unchecked historical JSON or cast the indexed Job primary key.
+    uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    job_key = Case(When(details__job__regex=uuid_pattern,
+                        then=Cast(KeyTextTransform('job', 'details'), UUIDField())))
+    jobs = Job.objects.filter(pk=OuterRef('stage_job'))
+    intents = FileOperation.objects.filter(state__in=['pending', 'conflict'])
+    stages = MaintenanceEvent.objects.alias(stage_job=job_key)
+    if kind == 'stage':
+        rows = stages.filter(kind='publication_stage', state__in=['staging','abandoned'],
+            details__stage__isnull=False, details__manifest__isnull=False,
+            details__stage_receipt__parent__gt=0, details__stage_receipt__inode__gt=0,
+            details__stage_receipt__files__isnull=False).alias(stage_path=KeyTextTransform('stage','details'))
+        active = intents.filter(Q(source=OuterRef('stage_path')) | Q(destination=OuterRef('stage_path'))
+                                | Q(details__stage=OuterRef('details__stage')))
+        return rows.filter(Exists(jobs.filter(kind='publish').exclude(state__in=['running','queued'])), ~Exists(active))
+
+    rows = stages.filter(kind='metadata_stage', details__source_asset__regex=uuid_pattern,
+        details__track__regex=uuid_pattern, details__role__in=['pre-share', 'jellyfin'],
+        details__relative__startswith='.mm-metadata-', details__root__isnull=False,
+        details__stage_parent__gt=0, details__stage_signature__regex='^[0-9a-f]{64}$').alias(
+            stage_path=Concat(Coalesce(KeyTextTransform('workspace','details'), KeyTextTransform('root','details')),
+                              Value('/'), KeyTextTransform('relative','details'), output_field=TextField()))
+    active = intents.alias(staged_path=KeyTextTransform('staged','details')).filter(Q(job_id=OuterRef('stage_job')) | Q(source=OuterRef('stage_path'))
+                            | Q(destination=OuterRef('stage_path'))
+                            | Q(staged_path=OuterRef('stage_path')))
+    referenced = jobs.filter(Q(result__metadata_copy__relative=OuterRef('details__relative'))
+        | Q(**{'result__metadata_copies__pre-share__relative':OuterRef('details__relative')})
+        | Q(result__metadata_copies__jellyfin__relative=OuterRef('details__relative')))
+    terminal = jobs.filter(state__in=['succeeded','cancelled','superseded'])
+    matching = jobs.filter(result__asset_id=OuterRef('details__source_asset'),
+                           result__track_id=OuterRef('details__track'))
+    verified = Q(state__in=['recorded','abandoned'], details__sha256__regex='^[0-9a-f]{64}$',
+                 details__asset__regex=uuid_pattern) & Exists(terminal)
+    abandoned = Q(state='abandoned') & Exists(matching.filter(kind='raw',state='succeeded'))
+    interrupted = Q(state='staging') & Exists(matching.filter(kind__in=['raw','metadata_update'],
+        state__in=['succeeded','cancelled','superseded','failed','blocked']))
+    original = (Q(details__sha256__isnull=True, details__asset__isnull=True)
+                & ~Exists(referenced) & (abandoned | interrupted))
+    return rows.filter(verified | original, ~Exists(active))
 
 
 def ids_for(kind,values):
@@ -79,7 +146,7 @@ def item(kind,row):
     else:
         detail=[row.state,row.details]
         if kind=='archive':
-            detail.extend([row.destination,row.expected_sha256])
+            detail.extend([row.destination,row.expected_sha256,getattr(row,'successor_revision',None)])
             label=row.details.get('archived') or row.details.get('archive') or row.destination
         elif kind=='stage':label=row.details['stage']
         else:

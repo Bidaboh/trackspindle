@@ -219,7 +219,7 @@
       <p class="detail-help">One saved state per edition and profile, including history for disabled profiles. An edition can appear in several rows. Check Publication profiles for current settings.</p>
       {% if publication %}
         <div class="table-responsive"><table class="table se-table" aria-label="Edition counts by profile">
-          <thead><tr><th scope="col">Profile</th><th scope="col">Published</th><th scope="col">Incompatible</th><th scope="col">Incomplete</th><th scope="col">Other states</th></tr></thead>
+          <thead><tr><th scope="col">Profile</th><th scope="col">Published</th><th scope="col">Satisfied externally</th><th scope="col">Incompatible</th><th scope="col">Incomplete</th><th scope="col">Other states</th></tr></thead>
           <tbody>{% for row in publication.rows %}<tr><th scope="row">{{ row.label }}</th>{% for count in row.main %}<td>{{ count }}</td>{% endfor %}<td>{{ row.other }}</td></tr>{% endfor %}</tbody>
         </table></div>
         <details><summary>Other states by profile</summary>

@@ -7,7 +7,7 @@
     <div><h1 class="page-heading">Queue</h1><p class="detail-help page-purpose">Find processing jobs, follow their progress and inspect attempts.</p></div>
     <div class="dashboard-actions">
       <a class="dashboard-button dashboard-button-small" href="{% url 'workers' %}">Worker Manager</a>
-      {% if user.is_staff %}<a class="dashboard-button dashboard-button-small" href="{% url 'queue-retry-history' %}">Bulk retry history</a>{% endif %}
+      {% if user.is_staff %}<a class="dashboard-button dashboard-button-small" href="{% url 'publication-blocks' %}">Publication blocks</a><a class="dashboard-button dashboard-button-small" href="{% url 'queue-retry-history' %}">Bulk retry history</a>{% endif %}
     </div>
   </div>
   {% if notice.pk %}

@@ -266,7 +266,91 @@ def folder_prefix(prefix, *, relation=''):
     return {field+'__istartswith':prefix, field+'__startswith':prefix}
 
 
-def check_target(root,role,path,track,layout,*,previous=None):
+def _pending_siblings(root, role, folder, track, operation, unknown):
+    """Only registration of links already made may tolerate other proven pending links."""
+    from .upgrades import _verified_file
+    paths = {**unknown, Path(operation.destination): operation.resource_key}
+    ops = list(FileOperation.objects.filter(resource_key__in=paths.values(),state__in=['pending','conflict']))
+    pending = {op.resource_key:op for op in ops}
+    if (len(ops)!=len(paths) or set(pending)!=set(paths.values())
+            or pending[operation.resource_key].pk!=operation.pk
+            or Location.objects.filter(path_key__in=unknown.values(),present=True).exists()):
+        raise DestinationConflict('Unverified sibling audio. Inspect pending links and reconcile the folder.')
+    tracks = {str(t.pk): t for t in Track.objects.filter(edition_id=track.edition_id,
+              pk__in=[op.details.get('track') for op in ops])}
+    assets = {str(a.pk):a.sha256 for a in AudioAsset.objects.filter(
+              pk__in=[op.details.get('asset') for op in ops]).only('sha256')}
+    positions = set()
+    with open_directory(folder) as fd:
+        observations = {}
+        for path,key in paths.items():
+            op = pending[key]
+            d = op.details
+            sibling = tracks.get(d.get('track'))
+            if (op.state!='pending' or d.get('kind')!='hardlink' or d.get('manager_installed') is not True
+                    or d.get('role')!=role or d.get('root')!=str(root) or op.destination!=str(path)
+                    or d.get('relative')!=str(path.relative_to(root)) or path.parent!=folder
+                    or not sibling or d.get('placement')!=placement(sibling)
+                    or (sibling.disc,sibling.position) in positions
+                    or assets.get(d.get('asset'))!=op.expected_sha256):
+                raise DestinationConflict('Pending album links lack distinct verified placements. Inspect both operations.')
+            positions.add((sibling.disc,sibling.position))
+            info = _verified_file(fd, path.name, op.expected_sha256)
+            if not observation_matches(info,d.get('installed_signature'),d.get('installed_portable_signature')):
+                raise DestinationConflict('Pending sibling link identity changed. Inspect the original operation.')
+            observations[path.name]=info
+        if not os.path.samestat(os.fstat(fd), folder.lstat()):
+            raise DestinationConflict('Album folder changed during registration.')
+        return observations
+
+
+def check_album_folder(root, role, folder, track, allowed, *, recovery=None, config=None, collision=None):
+    """Inspect each entry once per decision. No directory decision survives a later hash."""
+    from .discovery import AUDIO_SUFFIXES, excluded_path, exclusion_patterns
+    from .configuration import effective
+    prefix = str(folder.relative_to(root)) + '/'
+    members = Location.objects.filter(role=role, root=str(root), present=True, **folder_prefix(prefix))
+    known = {}
+    for key, edition, asset, sig, portable in members.values_list(
+            'relative_path','track__edition_id','asset_id','signature','portable_signature'):
+        if edition != track.edition_id:
+            raise DestinationConflict('Output folder contains another or unresolved edition')
+        if asset:
+            known[key] = (sig, portable)
+    unknown = {}
+    if folder.is_dir():
+        directory = folder.lstat()
+        if not stat.S_ISDIR(directory.st_mode):
+            raise DestinationConflict('Album folder changed or is unsafe.')
+        patterns = exclusion_patterns((config or effective())['DISCOVERY_EXCLUDE_GLOBS'])
+        for entry in folder.iterdir():
+            if entry in allowed:
+                continue
+            audio = entry.suffix.casefold() in AUDIO_SUFFIXES
+            key = str(entry.relative_to(root))
+            if audio and excluded_path(key,patterns):
+                raise DestinationConflict('Excluded album audio. Review discovery exclusions or hidden names before rescanning.')
+            if collision and collision(entry):
+                raise DestinationConflict('Output filename or track number collides with an existing file')
+            if not audio:
+                continue
+            observation = known.get(key)
+            info = entry.lstat()
+            if not stat.S_ISREG(info.st_mode) or not observation or not observation_matches(info, *observation):
+                if not recovery or observation or not stat.S_ISREG(info.st_mode):
+                    raise DestinationConflict('Unverified album audio. Reconcile the folder before adding tracks.')
+                unknown[entry] = path_key(role,root,key)
+        observations = _pending_siblings(root,role,folder,track,recovery,unknown) if unknown else {}
+        current = folder.lstat()
+        if signature(directory)!=signature(current) or directory.st_ctime_ns!=current.st_ctime_ns:
+            raise DestinationConflict('Album folder changed during inspection.')
+        if observations:
+            observations[''] = current
+        return observations
+    return {}
+
+
+def check_target(root,role,path,track,layout,*,previous=None,config=None):
     """Check an actual destination while holding its album-folder lock."""
     folder=path.parent
     allowed={path}
@@ -282,32 +366,29 @@ def check_target(root,role,path,track,layout,*,previous=None):
     else:
         # A longer replacement extension can exceed the custom component limit.
         naming.part(path.name)
-        prefix=str(folder.relative_to(root))+'/'
-        if Location.objects.filter(role=role,root=str(root),present=True,
-                **folder_prefix(prefix)).exclude(track__edition_id=track.edition_id).exists():
-            raise DestinationConflict('Output folder contains another or unresolved edition')
         for parent in folder.parents:
             if parent==root:break
             if parent.is_dir() and any(p.is_file() for p in parent.iterdir()):
                 raise DestinationConflict('Parent folder contains existing files. Choose a non-overlapping layout.')
-    if folder.is_dir():
-        stem=path.stem.casefold()
-        for sibling in folder.iterdir():
-            if sibling not in allowed and (sibling.stem.casefold()==stem or sibling.name.startswith(prefixes)):
-                raise DestinationConflict('Output filename or track number collides with an existing file')
+    stem=path.stem.casefold()
+    check_album_folder(root, role, folder, track, allowed, config=config,
+        collision=lambda sibling: sibling.stem.casefold()==stem or sibling.name.startswith(prefixes))
 
 
 def role_root(config,role):
     return Path(config[ROLES['pre-share' if role=='hold' else role]])
 
 
-def authorize_install(root,role,relative):
+def authorize_install(root,role,relative,*,previous=None):
     """A long metadata or digest pass may outlive a settings change."""
     from .configuration import effective
     current=effective()
     if not current['MEDIA_WRITE_ENABLED'] or role_root(current,role)!=root:
         raise ValueError('Retention settings changed before installation')
     naming.require_discoverable(relative,current)
+    if previous is not None and previous != relative:
+        naming.require_discoverable(previous,current)
+    return current
 
 
 def workspace_root(config, *, create=False):
@@ -349,7 +430,11 @@ def plan(job,source,role,relative,asset,config,track=None):
     root=role_root(config,role)
     key=path_key(role,root,relative)
     existing=FileOperation.objects.filter(job=row,resource_key=key).order_by('-created_at').first()
-    if existing and existing.expected_sha256==asset.sha256 and existing.state in ('pending','done'):
+    if existing and existing.expected_sha256==asset.sha256 and existing.state=='pending':
+        if (existing.details.get('kind','hardlink') != 'hardlink'
+                or existing.details.get('asset') != str(asset.pk)
+                or existing.details.get('track') != (str(track.pk) if track else None)):
+            raise ValueError('Pending hardlink belongs to a different placement or operation')
         return existing
     if FileOperation.objects.filter(resource_key=key,state__in=['pending','conflict']).exists():
         raise ValueError('Another job has a pending operation for this destination')
@@ -357,6 +442,9 @@ def plan(job,source,role,relative,asset,config,track=None):
     if loc and loc.track_id and track and loc.track_id!=track.pk:
         raise ValueError('Destination belongs to another track')
     details={'kind':'hardlink','role':role,'relative':relative,'root':str(root),'asset':str(asset.pk),'track':str(track.pk) if track else None}
+    if (existing and existing.state == 'done' and existing.expected_sha256 == asset.sha256
+            and all(existing.details.get(k) == details[k] for k in ('role','root','relative','asset','track'))):
+        details['supersedes'] = str(existing.pk)
     if track:
         naming.require_discoverable(relative,config)
         details.update(layout=naming.policy(config,role)['preset'],placement=placement(track))
@@ -364,7 +452,7 @@ def plan(job,source,role,relative,asset,config,track=None):
         details=details)
 
 def execute(job,op,config,source_override=None):
-    if op.job_id != job.pk or op.state not in ('pending','done'):
+    if op.job_id != job.pk or op.state != 'pending' or op.details.get('kind','hardlink') != 'hardlink':
         raise ValueError('Hardlink does not belong to this job')
     details=op.details
     root=role_root(config,details['role'])
@@ -373,7 +461,12 @@ def execute(job,op,config,source_override=None):
     path=safe_path(root,details['relative'])
     if str(path)!=op.destination or op.resource_key!=path_key(details['role'],root,details['relative']):
         raise ValueError('Destination record mismatch')
-    present=path.exists()
+    try:
+        path.lstat()
+        present=True
+    except FileNotFoundError:
+        present=False
+    siblings={}
     if details['track']:
         track=Track.objects.get(pk=details['track'])
         if 'placement' in details and details['placement']!=placement(track):
@@ -384,48 +477,77 @@ def execute(job,op,config,source_override=None):
             # Registration after an interrupted link must respect the original
             # placement without applying a new naming policy or exclusions.
             check_position(root,details['role'],track,{path})
+            siblings=check_album_folder(root,details['role'],path.parent,track,{path},recovery=op,config=config)
         else:
             naming.require_discoverable(details['relative'],config)
             layout=recorded_layout(track,details['relative'],details)
-            check_target(root,details['role'],path,track,layout)
     if not present:
         source=Path(source_override) if source_override is not None else Path(op.source)
         allowed=[Path(config[k]) for k in ROLES.values()]
         parent=next((r for r in allowed if source.is_relative_to(r)),None)
         if parent is None or safe_path(parent,str(source.relative_to(parent)))!=source:
             raise ValueError('Invalid operation source')
-        if not stat.S_ISREG(source.lstat().st_mode) or digest(source)!=op.expected_sha256:
-            raise ValueError('Source missing or changed before retention')
         if details['track']:
             authorize_install(root,details['role'],details['relative'])
         require_claim(job, operation=op)
         safe_path(root,details['relative'],create=True)
-        try:
-            os.link(source,path,follow_symlinks=False)
-            # Ownership requires a successful no-replace installation by this
-            # manager. A crash before recording this flag errs toward read-only.
-            info=path.stat()
-            details={**details,'manager_installed':True,'installed_signature':signature(info),'installed_portable_signature':portable_signature(info)}
-            with claim_guard(job, operation=op):
-                if op.state=='pending' and not FileOperation.objects.filter(
-                        pk=op.pk,job=job,state='pending').update(details=details,updated_at=timezone.now()):
-                    raise ValueError('Hardlink intent changed during installation')
-        except FileExistsError:
-            pass
-    if not stat.S_ISREG(path.lstat().st_mode) or digest(path)!=op.expected_sha256:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with open_directory(source.parent) as src, open_directory(path.parent) as dst, os.fdopen(
+                os.open(source.name, flags, dir_fd=src), 'rb') as stream:
+            original = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(original.st_mode)
+                    or hashlib.file_digest(stream, 'sha256').hexdigest() != op.expected_sha256
+                    or signature(os.fstat(stream.fileno())) != signature(original)):
+                raise ValueError('Source missing or changed before retention')
+            if details['track']:
+                current=authorize_install(root,details['role'],details['relative'])
+                check_target(root,details['role'],path,track,layout,config=current)
+            require_claim(job, operation=op)
+            from .metadata import require_stage_source
+            require_stage_source(job, op, config, source, original)
+            if (os.fstat(stream.fileno()).st_ctime_ns != original.st_ctime_ns
+                    or not os.path.samestat(os.fstat(dst), path.parent.lstat())
+                    or not os.path.samestat(os.fstat(src), source.parent.lstat())
+                    or signature(source.lstat()) != signature(original)):
+                raise ValueError('Source or destination changed before link')
+            try:
+                os.link(source.name, path.name, src_dir_fd=src, dst_dir_fd=dst, follow_symlinks=False)
+            except FileExistsError:
+                pass  # Compare as an existing file. No new installation receipt.
+            else:
+                info = entry_info(dst, path.name)
+                if (info is None or not os.path.samestat(original, info)
+                        or signature(info) != signature(original)
+                        or not os.path.samestat(info, path.lstat())):
+                    raise ValueError('Cannot establish hardlink identity. Preserve the operation.')
+                details = {**details, 'manager_installed': True, 'installed_signature': signature(info),
+                           'installed_portable_signature': portable_signature(info)}
+                with claim_guard(job, operation=op):
+                    if not FileOperation.objects.filter(pk=op.pk, job=job, state='pending',
+                            details=op.details).update(details=details, updated_at=timezone.now()):
+                        raise ValueError('Hardlink intent changed during installation')
+                op.details = details
+    observed = path.lstat()
+    if not stat.S_ISREG(observed.st_mode) or digest(path)!=op.expected_sha256:
         # Release the reservation for known incompatible destinations, not ambiguous IO failures.
         with claim_guard(job, operation=op):
             FileOperation.objects.filter(pk=op.pk,job=job,state='pending').update(state='conflict',updated_at=timezone.now())
         raise ValueError('Destination occupied by different audio; no overwrite performed')
     # Recovery may follow a successful link and interrupted parent sync.
     with open_directory(path.parent) as parent_fd:
+        for name, before in siblings.items():
+            after=entry_info(parent_fd,name) if name else os.fstat(parent_fd)
+            if not after or signature(after)!=signature(before) or after.st_ctime_ns!=before.st_ctime_ns:
+                raise DestinationConflict('Pending album links changed before registration.')
         os.fsync(parent_fd)
     with claim_guard(job, operation=op):
         from .association_guard import fence
         fence()
-        asset=AudioAsset.objects.get(pk=details['asset'])
+        asset=AudioAsset.objects.get(pk=details['asset'], sha256=op.expected_sha256)
         now=timezone.now()
-        info=path.stat()
+        info=path.lstat()
+        if signature(info) != signature(observed) or info.st_ctime_ns != observed.st_ctime_ns:
+            raise ValueError('Destination changed during hardlink registration')
         sig=signature(info)
         portable=portable_signature(info)
         loc,created=Location.objects.select_for_update().get_or_create(path_key=op.resource_key,defaults={'role':details['role'],'root':str(root),
@@ -443,10 +565,10 @@ def execute(job,op,config,source_override=None):
         elif job.result.get('asset_id')==str(asset.pk):loc.observed_tags=(job.result.get('analysis') or {}).get('tags',{})
         loc.track_id=details['track']
         loc.present=True
-        if op.state=='pending' and details.get('manager_installed') and observation_matches(info,details.get('installed_signature'),details.get('installed_portable_signature','')) and details['role'] in ('pre-share','jellyfin'):
+        if details.get('manager_installed') is True and observation_matches(info,details.get('installed_signature'),details.get('installed_portable_signature','')) and details['role'] in ('pre-share','jellyfin'):
             loc.managed=True
         loc.save()
-        if not FileOperation.objects.filter(pk=op.pk,job=job,state=op.state).update(state='done',updated_at=now):
+        if not FileOperation.objects.filter(pk=op.pk,job=job,state='pending',details=details).update(state='done',updated_at=now):
             raise ValueError('Hardlink intent changed before registration')
         if details['track']:
             from .identity_progress import permanent_audio
@@ -461,7 +583,7 @@ def retain(job,source,role,relative,asset,config,track=None):
         destination=safe_path(root,relative)
         with resource_lock('native-album-folder:'+str(destination.parent)),resource_lock('native-destination:'+str(destination)):
             naming.require_discoverable(relative,config)
-            check_target(root,role,destination,track,naming.policy(config,role)['preset'])
+            check_target(root,role,destination,track,naming.policy(config,role)['preset'],config=config)
             return execute(job,plan(job,source,role,relative,asset,config,track),config,source_override=source)
     with resource_lock('native-destination:'+str(root/relative)):
         return execute(job,plan(job,source,role,relative,asset,config,track),config,source_override=source)

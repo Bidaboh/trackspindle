@@ -9,7 +9,7 @@ from django.db import transaction,connections
 from django.utils import timezone
 from . import catalog_agreement, album_consensus, identification_wait, identification_stats, disc_evidence, album_context, identification_policy, identifiers
 from . import measurement_cache, provider_slots, identity_progress, catalog_search, section_audio, audio, acoustic, pcm, identity, queue, retention, local_identity, acoustid, upgrades, metadata, worker_runtime
-from .discovery import checked_path, observation_matches, signature
+from .discovery import checked_path, invalidate_external, observation_matches, signature
 from .models import Control, MaintenanceEvent, AudioAsset, Evidence, Location, Review, ReviewCandidate, FileOperation, Track, Edition, Event
 
 log = logging.getLogger(__name__)
@@ -137,6 +137,7 @@ def persist_analysis(job,data,source):
         # edition reevaluation; do not rewrite files or force publication.
         editions=Location.objects.filter(asset=asset,role='pre-share',present=True,track__isnull=False).values('track__edition_id')
         Edition.objects.filter(pk__in=editions).update(publication_dirty=True)
+        invalidate_external(editions)
     if preserve:
         data['retention_quality_basis']={'reason':'previously eligible identical bytes',
                                          'lossless':dict(asset.quality['lossless'])}

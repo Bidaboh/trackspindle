@@ -456,6 +456,22 @@ def _job_detail_flags(request, job, errors, track_id, *, staff, metadata_error=N
     }
 
 
+def publication_scope(result):
+    from .publication import scoped_result
+    if not scoped_result(result):
+        return ''
+    if result.get('external_copy'):
+        return 'Independent share copy'
+    if result.get('relocation'):
+        return 'Share relocation'
+    return 'Share metadata refresh'
+
+
+def profile_outcome_label(outcome):
+    return {'not_enabled': 'Disabled', 'upgrade_pending': 'Upgrade pending',
+            'unavailable': 'Unavailable'}.get(outcome, outcome)
+
+
 @login_required
 @require_safe
 @never_cache
@@ -526,12 +542,21 @@ def job_detail(request, pk):
     profile_errors=result.get('profile_errors',{})
     if not isinstance(profile_errors,dict):profile_errors={}
     checks=result.get('profile_checks') or {}
-    profile_rows=[{'name':name,'check':checks.get(name),'outcome':outcome,'error':diagnostic(profile_errors.get(name))}
+    counts = result.get('destination_counts') or {}
+    from .publication import profile_blocker
+    scope = publication_scope(result) if job.kind == 'publish' else ''
+    context['publication_scope'] = scope
+    profile_rows=[{'name':name,'counts':counts.get(name),'check':checks.get(name),'outcome':outcome,
+                   'blocker':profile_blocker(outcome, bool(scope)), 'label': profile_outcome_label(outcome),
+                   'error':diagnostic(profile_errors.get(name))}
                   for name,outcome in (result.get('profiles') or {}).items()]
     context['published_profiles'] = sum(row['outcome'] == 'published' for row in profile_rows)
-    context['other_profiles'] = len(profile_rows) - context['published_profiles']
+    context['external_profiles'] = sum(row['outcome'] == 'external' for row in profile_rows)
+    context['other_profiles'] = sum(row['blocker'] for row in profile_rows)
     context['profile_warning'] = any(row['error'] for row in profile_rows if row['outcome'] == 'published')
     context.update(_job_detail_flags(request,job,errors,result.get('track_id'),staff=request.user.is_staff,metadata_error=raw_metadata_error))
+    if job.kind == 'publish' and request.user.is_staff:
+        context.update(destination_review_page(request, job, context))
     job.result=result
     job.error=diagnostic(job.error)
     events=Event.objects.filter(job=job).only('id','created_at','kind','message')
@@ -814,6 +839,13 @@ def retry_locked(job,actor,batch=None):
         resume_retry(job,actor,batch)
     if job.kind=='adopt' and job.step=='adoption_deferred':
         job.step='adoption_retry'
+    if job.kind=='publish':
+        from . import publication
+        history = publication.destination_history(job)
+        if history:
+            publication.save_history(job, history)
+            job.result['profile_attempt'] = job.attempts
+            job.save(update_fields=['result'])
     job.state='queued'
     job.finished_at=None
     job.retry_baseline=job.attempts
@@ -822,6 +854,9 @@ def retry_locked(job,actor,batch=None):
     job.save(update_fields=['state','step','finished_at','retry_baseline','error','available_at','updated_at'])
     data={'actor':actor,'rearmed_conflicts':len(conflicts)}
     if batch:data['batch']=batch
+    if job.kind == 'publish' and job.step == 'publication_blocked':
+        data['prior_publication'] = {key: job.result.get(key) for key in
+            ('profiles', 'profile_errors', 'destination_counts', 'profile_destinations', 'unresolved_destinations')}
     Event.objects.create(job=job,kind='retry',message='Manual retry',data=data)
 
 
@@ -969,3 +1004,155 @@ def set_priority(request,pk):
     return job_action_redirect(request, pk, 'Priority saved' if priority != before else 'Priority unchanged',
                                'The scheduler still checks worker availability and eligibility.',
                                'success' if priority != before else 'info')
+
+
+def _reviewable_job(job):
+    return job.kind == 'publish' and job.state in ('blocked', 'failed', 'cancelled', 'succeeded', 'superseded')
+
+
+def _review_salt(request, pk):
+    return f'native.destination-review.{request.user.pk}.{request.session.session_key}.{pk}'
+
+
+def _review_revision(job, index, entry):
+    from .publication import manifest_hash
+    return [index, job.state, job.attempts, job.updated_at.isoformat(), manifest_hash(entry)]
+
+
+def _destination_conflicts(paths):
+    """Include older roots by exact paths and current roots by resource key."""
+    from .models import FileOperation
+    from . import publication, retention
+    from django.db.models import Q
+    if not paths:
+        return set()
+    root = retention.role_root(effective(), 'share')
+    keys = {publication.publication_resource_key(root, Path(p)): p for p in paths
+            if Path(p).is_relative_to(root)}
+    rows = FileOperation.objects.filter(state__in=['pending','conflict']).filter(
+        Q(resource_key__in=keys) | Q(destination__in=paths) | Q(details__old_directory__in=paths))
+    occupied = set()
+    for key, dest, old in rows.values_list('resource_key', 'destination', 'details__old_directory').iterator():
+        occupied.update((keys.get(key), dest))
+        if isinstance(old, str):
+            occupied.add(old)
+    return occupied.intersection(paths)
+
+
+def destination_review_page(request, job, flags):
+    """Expose signed controls only for this page of the original job's history."""
+    from django.core import signing
+    from .publication import destination_history
+    history = destination_history(job)
+    if not history:
+        return {}
+    page = Paginator(history, 20).get_page(request.GET.get('destinations'))
+    allowed = (_reviewable_job(job) and not flags['restore_active']
+               and not flags['has_pending'] and not flags['has_conflict'])
+    occupied = _destination_conflicts({h['path'] for h in page if h.get('path')
+                                      and h['status'] == 'open'}) if allowed else set()
+    rows = []
+    for index, entry in enumerate(page, page.start_index() - 1):
+        ticket = ''
+        if allowed and entry['status'] == 'open' and entry.get('path') not in occupied:
+            ticket = signing.dumps(_review_revision(job, index, entry), salt=_review_salt(request, job.pk))
+        rows.append((entry, ticket))
+    def link(number):
+        query = request.GET.copy()
+        query['destinations'] = str(number)
+        return '?' + query.urlencode()
+    page.previous_url = link(page.previous_page_number()) if page.has_previous() else ''
+    page.next_url = link(page.next_page_number()) if page.has_next() else ''
+    return {'destination_page': page, 'destination_entries': rows,
+            'destination_open': sum(item['status'] == 'open' for item in history)}
+
+
+def review_destination(request, job):
+    from django.core import signing
+    from .confirmations import payload
+    from .models import FileOperation
+    from .publication import destination_history
+    fields = payload(request)
+    if len(fields) != 1 or fields[0][0] != 'entry' or len(fields[0][1]) != 1:
+        raise ValueError('Review one destination at a time.')
+    try:
+        ticket = signing.loads(fields[0][1][0], salt=_review_salt(request, job.pk), max_age=900)
+    except signing.BadSignature:
+        raise ValueError('The selection expired or changed. Review the job again.') from None
+    history = destination_history(job)
+    index = ticket[0]
+    if (not _reviewable_job(job) or type(index) is not int or not 0 <= index < len(history)
+            or _review_revision(job, index, history[index]) != ticket or history[index]['status'] != 'open'):
+        raise ValueError('The job or destination changed. Reload its history.')
+    path = history[index].get('path')
+    if (FileOperation.objects.filter(job=job, state__in=['pending', 'conflict']).exists()
+            or (path and _destination_conflicts({path}))):
+        raise ValueError('Resolve the outstanding file operations before acknowledging this destination.')
+    return history, index
+
+
+@login_required
+@require_POST
+def acknowledge_destination(request, pk):
+    """Record review only. Never change execution state or authorize a file operation."""
+    from .publication import save_history
+    from .restore_dispatch import staff_allowed
+    if not request.user.is_staff or getattr(request, 'confirmed_action', None) != 'ACKNOWLEDGE':
+        return HttpResponseForbidden()
+    with transaction.atomic():
+        Control.objects.select_for_update().get(pk=1)
+        if not staff_allowed(request.user.pk, reconciled=True):
+            return confirmation_problem(request, 'Access or inventory status changed. Review the job again.')
+        job = get_object_or_404(Job.objects.select_for_update(), pk=pk, kind='publish')
+        try:
+            history, index = review_destination(request, job)
+        except ValueError as exc:
+            return confirmation_problem(request, str(exc))
+        entry = history[index]
+        history[index] = {**entry, 'status': 'acknowledged', 'acknowledged_by': request.user.pk,
+                          'acknowledged_at': timezone.now().isoformat()}
+        save_history(job, history)
+        job.save(update_fields=['result','updated_at'])
+        Event.objects.create(job=job, kind='destination_acknowledged',
+            message='Staff acknowledged a publication destination without verifying resolution.',
+            data={'actor': request.user.pk, 'index': index, 'entry': entry, 'state': job.state})
+    return job_action_redirect(request, pk, 'Destination acknowledged',
+        'The original result and files are unchanged. Acknowledgment does not verify resolution.', 'info')
+
+
+@login_required
+@require_safe
+@never_cache
+def publication_blocks(request):
+    """Review historical reasons without querying media or mutating queue state."""
+    from .logfiles import diagnostic
+    from .conversion import PROFILES
+    from django.db.models import F, Q
+    if not request.user.is_staff:
+        return HttpResponseForbidden()
+    from . import publication
+    rows = (publication.review_jobs()
+            .select_related('edition').only('id', 'edition__title', 'step', 'state')
+            .annotate(outcomes=F('result__profiles'), messages=F('result__profile_errors'),
+                      unresolved=F('result__unresolved_destinations'),
+                      profile_paths=F('result__profile_destinations'),
+                      refresh=Q(result__has_key='refresh_profiles'), relocation=F('result__relocation'),
+                      external_copy=F('result__external_copy'), metadata_request=F('result__metadata_request_id')))
+    page = keyset_page(rows, request, ('pk',))
+    for job in page:
+        errors = job.messages if isinstance(job.messages, dict) else {}
+        outcomes = job.outcomes if isinstance(job.outcomes, dict) else {}
+        scope = {'relocation': job.relocation, 'external_copy': job.external_copy,
+                 'metadata_request_id': job.metadata_request}
+        if job.refresh:
+            scope['refresh_profiles'] = True
+        job.publication_scope = publication_scope(scope)
+        paths = job.profile_paths if isinstance(job.profile_paths, dict) else {}
+        job.blockers = []
+        for pid, outcome in outcomes.items():
+            if not publication.profile_blocker(outcome, bool(job.publication_scope)):
+                continue
+            detail = diagnostic(errors.get(pid)) or 'No profile message recorded'
+            ownership = detail == 'Existing album not owned by this publication; no overwrite'
+            job.blockers.append((pid, profile_outcome_label(outcome), detail, ownership, paths.get(pid), pid in PROFILES))
+    return render(request, 'native/publication_blocks.html', {'section': 'queue', 'page': page})

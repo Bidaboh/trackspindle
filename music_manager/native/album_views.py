@@ -143,6 +143,41 @@ def page_reviews(rows,config):
     return latest
 
 
+def copy_salt(request, edition_id):
+    return f'native.external-copy.{request.user.pk}.{request.session.session_key}.{edition_id}'
+
+
+def reviewed_copy(request, edition_id):
+    """Accept only one server-generated proposal, never a user-supplied destination."""
+    from .confirmations import payload
+    fields = payload(request)
+    if len(fields) != 1 or fields[0][0] != 'external_copy_ticket' or len(fields[0][1]) != 1:
+        raise signing.BadSignature('Invalid copy selection')
+    reviewed = signing.loads(fields[0][1][0], salt=copy_salt(request, edition_id), max_age=900)
+    if not isinstance(reviewed, dict) or len(reviewed) != 1 or next(iter(reviewed)) not in conversion.PROFILES:
+        raise signing.BadSignature('Invalid copy scope')
+    return reviewed
+
+
+def destination_preview(request, edition, pid, config, history):
+    """One staff-selected profile. No probes, mutation or ownership inference."""
+    from . import external_publication as ext, retention
+    root = retention.role_root(config, 'share')
+    preview = {'profile': pid}
+    try:
+        dest = retention.safe_path(root, publication.album_relative(edition, pid, config))
+        preview['pending'] = publication.publication_path_intents(root, dest).exists()
+        tracks = Track.objects.filter(edition=edition).only('pk')
+        inventory = ext.inspect(root, dest, tracks, config, history=history)
+        preview['counts'] = {**inventory.counts, **inventory.issues}
+        preview['files'] = Paginator(sorted(inventory.entries.items()), 50).get_page(request.GET.get('files'))
+    except FileNotFoundError:
+        preview['warning'] = 'Directory or entry missing. Check configured paths and rescan before making a decision.'
+    except (OSError, ValueError):
+        preview['warning'] = 'Cannot safely inspect the current directory. Check access, names and symbolic links.'
+    return preview
+
+
 @login_required
 @require_safe
 @never_cache
@@ -233,6 +268,7 @@ def detail(request,pk):
     pub_states = dict(Publication.objects.filter(edition=edition).values_list('profile_id','state'))
     context['enabled_count'] = sum(profile.enabled for profile in profile_rows)
     context['published_count'] = sum(profile.enabled and pub_states.get(profile.pk)=='published' for profile in profile_rows)
+    context['external_count'] = sum(profile.enabled and pub_states.get(profile.pk)=='external' for profile in profile_rows)
     context['publication_issues'] = sum(profile.enabled and pub_states.get(profile.pk) in ISSUES for profile in profile_rows)
     context['publication_url'] = '?' + urlencode({**track_params, 'tab':'publication'}) + '#album-publication'
     if tab == 'tracks':
@@ -278,6 +314,11 @@ def detail(request,pk):
         publications = list(Publication.objects.filter(edition=edition).select_related('profile').order_by('profile_id'))
         records = {pub.profile_id:pub for pub in publications}
         context['profile_rows'] = [(profile, records.get(profile.pk)) for profile in profile_rows]
+        pid = request.GET.get('inspect')
+        if request.user.is_staff and pid in records and pid in conversion.PROFILES and (not records[pid].details.get('manifest') or records[pid].state in ('conflict', 'upgrade_pending')):
+            details = records[pid].details
+            history = details.get('manifest') or details.get('previous_install', {}).get('manifest', [])
+            context['inspection'] = destination_preview(request, edition, pid, config, history)
         relocation_preview={}
         naming_errors=[]
         if request.user.is_staff and config['MEDIA_WRITE_ENABLED'] and edition.local_state!='draft':
@@ -286,7 +327,19 @@ def detail(request,pk):
             rule=naming.policy(config,'share')
             placements=Track.objects.filter(edition=edition).select_related('edition__album_artist','recording__artist')
             for pub in publications:
-                if not pub.profile.enabled or not pub.details.get('manifest') or not pub.details.get('directory'):continue
+                if not pub.profile.enabled:
+                    continue
+                if (pub.profile_id in conversion.PROFILES and pub.details.get('external_destination')
+                        and not pub.details.get('manifest')):
+                    try:
+                        proposal = publication.external_copy_proposal(pub, edition, config)
+                    except (ValueError, OSError):
+                        pub.copy_problem = 'Check both paths, pending file operations and current library findings before requesting a new copy.'
+                    else:
+                        if proposal:
+                            pub.copy_preview = proposal
+                            pub.copy_ticket = signing.dumps({pub.profile_id: proposal}, salt=copy_salt(request, edition.pk))
+                if not pub.details.get('manifest') or not pub.details.get('directory'):continue
                 try:
                     old=pub.details['directory']
                     new=str(root/publication.album_relative(edition,pub.profile_id,config))
@@ -432,6 +485,11 @@ def request_publication(request,pk):
     if not config['MEDIA_WRITE_ENABLED']:
         return confirmation_problem(request, 'Media writes are disabled')
     relocating=request.POST.get('relocate')=='1'
+    copying='external_copy_ticket' in request.POST
+    if copying and (relocating or getattr(request, 'confirmed_action', None) != 'COPY PROFILE'):
+        return confirmation_problem(request, 'Review one independent copy before submitting.', status=400)
+    if not copying and not relocating and ('_approval' in request.POST or 'relocation_ticket' in request.POST):
+        return confirmation_problem(request, 'The publication request changed. Review the album again.', status=400)
     if relocating and getattr(request, 'confirmed_action', None)!='RELOCATE':
         return HttpResponse('Confirm the action to approve changed share album directories',status=400)
     with transaction.atomic():
@@ -451,6 +509,22 @@ def request_publication(request,pk):
         pending=FileOperation.objects.filter(job__edition=edition,job__kind__in=['publish','metadata_update'],state__in=['pending','conflict']).select_related('job').first()
         if pending:
             return redirect('job',pk=pending.job_id)
+        if copying:
+            try:
+                reviewed = reviewed_copy(request, pk)
+                pid = next(iter(reviewed))
+                pub = (Publication.objects.select_for_update().select_related('profile')
+                       .get(edition=edition, profile_id=pid, profile__enabled=True))
+                current = publication.external_copy_proposal(pub, edition, config)
+            except (signing.BadSignature, Publication.DoesNotExist, ValueError, OSError):
+                return confirmation_problem(request, 'The paths or approval are unavailable. Reopen the album and review this profile again.')
+            if not current or current != reviewed[pid]:
+                return confirmation_problem(request, 'The destination or prior verification changed. Review this profile again.')
+            job = Job.objects.create(kind='publish', edition=edition, step='publication_queued',
+                                     result={'external_copy': reviewed})
+            Event.objects.create(job=job, kind='manual_publication', message='Independent share copy requested',
+                                 data={'actor': request.user.pk, 'external_copy': reviewed})
+            return redirect('job', pk=job.pk)
         relocation={}
         if relocating:
             from . import retention
@@ -501,7 +575,7 @@ def profile_records():
 
 def recorded_outcomes(name):
     labels = {
-        'published': 'Published', 'incompatible': 'Incompatible', 'incomplete': 'Incomplete',
+        'published': 'Published', 'external': 'Satisfied externally', 'incompatible': 'Incompatible', 'incomplete': 'Incomplete',
         'upgrade_pending': 'Upgrade pending', 'conflict': 'Conflict', 'failed': 'Failed',
         'pending': 'Pending', 'installing': 'Installing',
     }

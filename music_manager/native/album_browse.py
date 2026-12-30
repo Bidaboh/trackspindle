@@ -16,7 +16,7 @@ from .library_browse import library_page, page_size
 from .models import Album, Artwork, Edition, ExternalIdentity, Profile, Publication, Track
 from . import publication
 
-ISSUES = ('failed', 'conflict', 'incomplete', 'incompatible', 'upgrade_pending')
+ISSUES = ('failed', 'conflict', 'incomplete', 'upgrade_pending')
 
 # Public filter keys, display labels and natural initial direction. Never
 # pass arbitrary GET values into ORM ordering or annotation names.
@@ -47,7 +47,7 @@ def edition_filters(data):
     return {'q': data.get('q', '').strip()[:512],
             'origin': choice(data, 'origin', ('provider', 'draft', 'confirmed')),
             'completion': choice(data, 'completion', ('complete', 'incomplete', 'nearly', 'draft', 'empty')),
-            'publication': choice(data, 'publication', ('published', 'issues', 'not_evaluated')),
+            'publication': choice(data, 'publication', ('published', 'external', 'incompatible', 'issues', 'not_evaluated')),
             'size': page_size(data), 'sort': sort, 'direction': direction}
 
 
@@ -110,8 +110,8 @@ def edition_directory(config, filters, group=None):
     pub = filters['publication']
     if pub:
         recorded = Publication.objects.filter(edition_id=OuterRef('pk'), profile__enabled=True)
-        if pub == 'published':
-            qs = qs.filter(Exists(recorded.filter(state='published')))
+        if pub in ('published', 'external', 'incompatible'):
+            qs = qs.filter(Exists(recorded.filter(state=pub)))
         elif pub == 'issues':
             qs = qs.filter(Exists(recorded.filter(state__in=ISSUES)))
         else:
@@ -183,6 +183,7 @@ def edition_summaries(rows, config, back, *, from_group=False, enabled=None):
         total=Count('id'), retained=Count('id', filter=Exists(eligible)))}
     pubs = {v['edition_id']: v for v in Publication.objects.filter(edition_id__in=ids, profile__enabled=True).values('edition_id').annotate(
         evaluated=Count('pk'), published=Count('pk', filter=Q(state='published')),
+        external=Count('pk', filter=Q(state='external')),
         issues=Count('pk', filter=Q(state__in=ISSUES)))}
     for row in rows:
         row.total = counts.get(row.pk, {}).get('total', 0)
@@ -191,6 +192,7 @@ def edition_summaries(rows, config, back, *, from_group=False, enabled=None):
         row.complete = bool(row.local_state != 'draft' and row.total and row.retained == row.total)
         row.enabled_count = enabled
         row.published_count = pubs.get(row.pk, {}).get('published', 0)
+        row.external_count = pubs.get(row.pk, {}).get('external', 0)
         row.issue_count = pubs.get(row.pk, {}).get('issues', 0)
         row.evaluated_count = pubs.get(row.pk, {}).get('evaluated', 0)
         params = {'back': back, 'from_group': '1' if from_group else ''}

@@ -140,6 +140,11 @@ class AudioAsset(models.Model):
 
 
 class Location(models.Model):
+    @property
+    def ownership_label(self):
+        from .ownership import location_state
+        return location_state(self).label
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     role = models.CharField(max_length=16)
     root = models.TextField(default='', blank=True)
@@ -245,6 +250,10 @@ class Job(models.Model):
             models.Index(fields=['id'],condition=models.Q(state__in=['queued','failed']),name='native_stale_cursor'),
             models.Index(fields=['id'],condition=models.Q(kind='adopt',state='review'),name='native_adopt_review_cursor'),
             models.Index(fields=['edition'],condition=models.Q(kind__in=['publish','metadata_update'],state__in=['queued','running']),name='native_edition_work'),
+            models.Index(fields=['edition','id'], name='native_pub_history_edition',
+                         condition=models.Q(kind='publish') & (models.Q(state='blocked') | models.Q(result__has_key='open_publication_history') | models.Q(result__unresolved_destinations__0__isnull=False))),
+            models.Index(fields=['id'], name='native_pub_history_cursor',
+                         condition=models.Q(kind='publish') & (models.Q(state='blocked') | models.Q(result__has_key='open_publication_history') | models.Q(result__unresolved_destinations__0__isnull=False))),
             models.Index(KeyTransform('track_id','result'),KeyTransform('asset_id','result'),condition=models.Q(kind='metadata_update',state__in=['queued','running','failed','blocked']),name='native_meta_active_group'), models.Index(fields=['-finished_at', '-created_at', 'id'],name='native_job_finished_order'), models.Index(fields=['state', '-finished_at', '-created_at', 'id'],name='native_job_state_finished'), models.Index(fields=['-created_at','id'],name='native_job_order'), models.Index(fields=['state','-created_at','id'],name='native_job_state_order'), models.Index(fields=['-priority','created_at','id'],condition=models.Q(state='queued'),name='native_job_ready_order'), models.Index(fields=["state","kind","priority","created_at"], name='native_job_claim'), models.Index(fields=["state","lease_until"], name='native_job_lease'), models.Index(fields=['state','id'],condition=models.Q(kind='adopt',blocking_adoption=True),name='native_initial_adopt')]
 
 
@@ -347,6 +356,11 @@ class Profile(models.Model):
 
 
 class Publication(models.Model):
+    @property
+    def ownership_label(self):
+        from .ownership import publication_state
+        return publication_state(self).label
+
     edition = models.ForeignKey('native.edition', on_delete=models.PROTECT)
     profile = models.ForeignKey('native.profile', on_delete=models.PROTECT)
     state = models.CharField(max_length=24, default='pending')

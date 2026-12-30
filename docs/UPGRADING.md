@@ -10,6 +10,13 @@ The supplied Compose files allow ten minutes of startup grace. Wait up to
 15 minutes and inspect private logs if readiness is delayed. Older Compose
 files may report unhealthy earlier. Do not restart a migration on a timer.
 
+## From alpha.5 to alpha.6
+
+1. Pause processing, drain jobs and finish maintenance. Back up PostgreSQL, configuration, keys and media. Preserve the old image digest.
+2. Use the published 0.1.0-alpha.6 manifest digest. Replace only the application image. Startup advances the native database from 0054 through 0055. Allow time and space for migrations.
+3. Check readiness, schema, saved pause, media permissions, pending operations and live updates before resuming. See [changes](ALPHA-6.md).
+4. If startup fails, stay paused and inspect the database. Do not automatically downgrade a migrated database.
+
 ## From alpha.4 to alpha.5
 
 1. Pause processing, drain jobs and finish maintenance. Back up PostgreSQL, configuration, keys and media. Preserve the old image digest.

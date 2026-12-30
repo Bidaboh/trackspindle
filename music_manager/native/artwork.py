@@ -173,17 +173,37 @@ def read_cover(path,expected=None):
         return None
 
 
-def master_record(edition,config,path):
+def master_record(edition,config,path,*,display_only=False):
     root=retention.role_root(config,'jellyfin')
     relative=str(path.relative_to(root))
     rows=Artwork.objects.filter(edition=edition,relative_path=relative,source__kind=MASTER_KIND)
     record=next((row for row in rows.order_by('-pk').iterator()
-                 if row.source.get('root',str(root))==str(root)),None)
+                 if row.source.get('root')==str(root)),None)
     if not record or not re.fullmatch('[0-9a-f]{64}',record.sha256):
         raise ProtectedCover('Existing Jellyfin cover has no matching installation record. Left untouched and excluded from distribution.')
     decision=edition.provenance.get('artwork_review',{})
     if decision.get('choice')=='upload' and decision.get('sha256')!=record.sha256:
         raise ProtectedCover('The installed cover differs from the selected upload. Review artwork before distribution.')
+    if not display_only:
+        installation = record.source.get('installation')
+        # Older staff closures changed even recorded attempts to "closed".
+        # Require both directions of the installation link and the original
+        # on-disk identity. Closing an uninstalled attempt proves neither.
+        receipt = (MaintenanceEvent.objects.filter(pk=installation, kind='cover_install',
+                   state__in=['recorded','done','closed']).values_list('details',flat=True).first()
+                   if type(installation) is int else None)
+        if not isinstance(receipt, dict) or any(type(receipt.get(k)) is not type(v) or receipt[k] != v for k,v in {
+                'root': str(root), 'relative': relative, 'record': record.pk,
+                'edition': str(edition.pk), 'sha256': record.sha256}.items()):
+            raise ProtectedCover('Cover content recorded without a matching installation. Distribution withheld.')
+        with retention.open_directory(path.parent) as folder:
+            info = retention.entry_info(folder, path.name)
+            folder_inode = os.fstat(folder).st_ino
+        if (not info or not stat.S_ISREG(info.st_mode) or type(receipt.get('inode')) is not int
+                or info.st_ino != receipt['inode'] or type(receipt.get('modified')) is not int
+                or info.st_mtime_ns != receipt.get('modified')
+                or ('folder_inode' in receipt and receipt['folder_inode'] != folder_inode)):
+            raise ProtectedCover('Cover or folder identity changed. Distribution withheld.')
     return record
 
 
@@ -191,6 +211,8 @@ def managed_picture(edition,config,path):
     if path is None or not os.path.lexists(path):return None
     record=master_record(edition,config,path)
     pic=read_cover(path,record.sha256)
+    if master_record(edition,config,path).pk != record.pk:
+        raise ProtectedCover('Cover installation changed while reading.')
     if not pic or pic['mime']!='image/jpeg' or hashlib.sha256(pic['data']).hexdigest()!=record.sha256:
         raise ProtectedCover('Recorded Jellyfin cover changed or needs privacy cleanup. Existing file left untouched.')
     return pic
@@ -411,7 +433,8 @@ def sync_folder(folder):
 
 
 def open_installs(edition=None):
-    rows=MaintenanceEvent.objects.filter(kind='cover_install',state__in=('staging','ready','recorded'))
+    rows=MaintenanceEvent.objects.filter(kind='cover_install',state__in=('staging','ready','recorded')).exclude(
+        state='recorded', details__has_key='cleanup_closed_by')
     if edition is not None:rows=rows.filter(details__edition=str(edition.pk))
     return rows.order_by('pk')
 
@@ -440,9 +463,13 @@ def complete_install(row,edition,config,path):
         raise ProtectedCover('The recorded cover destination is unavailable or changed. Review the album placement.')
     stage=(retention.workspace_file(config,d['workspace'],d['stage']) if d.get('workspace')
            else retention.safe_path(root,str(path.with_name(d['stage']).relative_to(root))))
+    if 'folder_inode' in d and path.parent.lstat().st_ino != d['folder_inode']:
+        raise ProtectedCover('The original cover folder changed. Preserve the installation.')
     if row.state=='staging':
         raise ProtectedCover('Staging did not finish. Close this attempt in Review artwork before trying again.')
     if row.state=='recorded':
+        if not open_installs(edition).filter(pk=row.pk,state='recorded',details=d).exists():
+            raise ProtectedCover('Cover cleanup was closed or changed. Temporary file preserved.')
         if not Artwork.objects.filter(pk=d.get('record'),edition=edition,relative_path=d['relative'],
                 sha256=d['sha256'],source__installation=row.pk,source__root=str(root)).exists():
             raise ProtectedCover('The ownership record for this installation is unavailable. Temporary file preserved.')
@@ -476,6 +503,8 @@ def complete_install(row,edition,config,path):
     # from an independently created file with identical image bytes.
     if not os.path.samestat(info,path.lstat()) or not os.path.samestat(info,stage.lstat()):
         raise ProtectedCover('A different folder cover exists. It cannot be claimed, replaced or distributed.')
+    if 'folder_inode' in d and path.parent.lstat().st_ino != d['folder_inode']:
+        raise ProtectedCover('Cover directory changed during installation.')
     if row.state=='ready':
         sync_folder(path.parent)
         with os.fdopen(os.open(stage,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as source:
@@ -607,6 +636,7 @@ def stage_install(edition,config,path,data,*,reviewed_target=None):
     root=retention.role_root(config,'jellyfin')
     details={
         'edition':str(edition.pk),'root':str(root),'relative':str(path.relative_to(root)),
+        'folder_inode':path.parent.lstat().st_ino,
         'stage':'.mm-art-'+uuid.uuid4().hex+'.tmp','sha256':digest,
         'workspace':str(retention.workspace_root(config)),
         'release':install_reference(edition),'decision':edition.provenance.get('artwork_review',{})}

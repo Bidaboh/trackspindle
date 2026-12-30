@@ -12,7 +12,7 @@
       <label>Role<select name="role"><option value="">All roles</option>{% for key,label in roles.items %}<option value="{{ key }}"{% if role == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
       <label>Recorded presence<select name="present"><option value="">Any</option><option value="yes"{% if present == 'yes' %} selected{% endif %}>Present</option><option value="no"{% if present == 'no' %} selected{% endif %}>Unavailable</option></select></label>
       <label>Directory<select name="directory"><option value="">Any</option><option value="current"{% if directory == 'current' %} selected{% endif %}>Current</option><option value="previous"{% if directory == 'previous' %} selected{% endif %}>Previous</option></select></label>
-      <label>Recorded ownership<select name="ownership"><option value="">Any</option><option value="managed"{% if ownership == 'managed' %} selected{% endif %}>Manager owned</option><option value="unmanaged"{% if ownership == 'unmanaged' %} selected{% endif %}>No ownership recorded</option></select></label>
+      <label>File registration<select name="ownership"><option value="">Any</option><option value="managed"{% if ownership == 'managed' %} selected{% endif %}>Manager owned</option><option value="unmanaged"{% if ownership == 'unmanaged' %} selected{% endif %}>No ownership recorded</option></select></label>
       <label>Rows per page<select name="size">{% for n in sizes %}<option value="{{ n }}"{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
       <button class="dashboard-button dashboard-button-primary">Apply filters</button><a class="dashboard-button" href="{% url 'catalog' %}">Clear filters</a>
     </form>

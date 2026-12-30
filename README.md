@@ -4,7 +4,7 @@
 
 **Your music library, thoughtfully organized.** Self-hosted audio discovery, identity matching, quality assessment, review, library adoption and album preparation. Built for local music collections, not music downloads or streaming.
 
-[Installation](docs/INSTALL.md) · [How files are identified](docs/FILE_IDENTIFICATION.md) · [Alpha.5 changes](docs/ALPHA-5.md) · [Alpha.4 changes](docs/ALPHA-4.md) · [Alpha.3 changes](docs/ALPHA-3.md) · [Alpha.2 changes](docs/ALPHA-2.md) · [Upgrade guide](docs/UPGRADING.md) · [First public prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) · [Report an issue](https://github.com/Bidaboh/trackspindle/issues)
+[Installation](docs/INSTALL.md) · [How files are identified](docs/FILE_IDENTIFICATION.md) · [Alpha.6 changes](docs/ALPHA-6.md) · [Alpha.5 changes](docs/ALPHA-5.md) · [Alpha.4 changes](docs/ALPHA-4.md) · [Alpha.3 changes](docs/ALPHA-3.md) · [Alpha.2 changes](docs/ALPHA-2.md) · [Upgrade guide](docs/UPGRADING.md) · [First public prerelease](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.1) · [Report an issue](https://github.com/Bidaboh/trackspindle/issues)
 
 ## What it does
 
@@ -98,5 +98,5 @@ For ordinary support and bug reports, use the
 [issue tracker](https://github.com/Bidaboh/trackspindle/issues).
 Do not include private library data. Follow [security guidance](SECURITY.md) for vulnerabilities rather than using public issues.
 
-For Linux amd64, use the image digest from the matching prerelease manifest. See [published releases](https://github.com/Bidaboh/trackspindle/releases) for available versions. Alpha.5 source includes Engine 71 and requires database migrations through 0054. Read the upgrade guide before changing images. The project is alpha software, not a stable release. See [versioning](docs/VERSIONING.md) and
+For Linux amd64, use the image digest from the matching prerelease manifest. See [published releases](https://github.com/Bidaboh/trackspindle/releases) for available versions. Alpha.6 source includes Engine 71 and requires database migrations through 0055. Read the upgrade guide before changing images. The project is alpha software, not a stable release. See [versioning](docs/VERSIONING.md) and
 [image release preparation](docs/RELEASING.md) for the release numbering, build and distribution policy.

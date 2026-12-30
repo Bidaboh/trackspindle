@@ -30,7 +30,11 @@
     </form>
     {% endif %}
     <details><summary>Close without changing files</summary>
-      <p>Stop retrying this attempt. Any temporary file remains for manual inspection. Closing does not grant ownership or undo a recorded installation.</p>
+      {% if pending.state == 'recorded' %}
+      <p>Stop retrying temporary link cleanup. The installation stays recorded. Any temporary file remains for manual inspection.</p>
+      {% else %}
+      <p>Stop retrying this attempt. Any temporary file remains for manual inspection. Closing cannot claim an existing cover.</p>
+      {% endif %}
       <form data-confirm method="post">{% csrf_token %}<input type="hidden" name="attempt" value="{{ attempt }}">
         
         <button name="action" value="close">Close attempt</button>

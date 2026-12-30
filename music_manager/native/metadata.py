@@ -15,7 +15,7 @@ from django.db.models import Max
 from mutagen import MutagenError
 from . import worker_runtime, embedded_art, retention, queue, tag_adapter, space, pcm, portable_tags, output_metadata, measurements, metadata_policy
 from .models import AudioAsset, MetadataCopy, Track, Location, Evidence, Event, MaintenanceEvent
-from .discovery import checked_path
+from .discovery import checked_path, portable_signature
 
 def equivalent_ids(reference_id,track_id,candidate_ids):
     """Only direct verified copies or outputs of one original on this placement."""
@@ -121,6 +121,29 @@ def record_for(job,role=None):
     return job.result.get('metadata_copy')
 
 
+def require_journal(job, record, sha):
+    if (record.get('job') != str(job.pk) or record.get('sha256') != sha
+            or record.get('track') != job.result.get('track_id')
+            or not MaintenanceEvent.objects.filter(pk=record.get('journal'), kind='metadata_stage',
+                                                    state='recorded', details=record).exists()):
+        raise ValueError('No matching live metadata journal. Inspect the original stage.')
+
+
+def require_stage_source(job, op, config, source, observed):
+    """A verified digest alone cannot turn a substituted stage into an install source."""
+    if not source.name.startswith('.mm-metadata-'):
+        return
+    from .cleanup import confirm_metadata
+    record = record_for(job, op.details['role'])
+    if (not record or stage_path(config, record) != source
+            or record.get('asset') != op.details.get('asset')
+            or record.get('track') != op.details.get('track')):
+        raise ValueError('Metadata stage does not belong to this operation.')
+    require_journal(job, record, op.expected_sha256)
+    with retention.open_directory(source.parent) as parent:
+        confirm_metadata(parent, source, record, observed)
+
+
 def resolve(job,config,role=None):
     """Resolve the already verified normalized source without depending on raw."""
     record=record_for(job,role)
@@ -137,8 +160,15 @@ def resolve(job,config,role=None):
         except (ValueError,OSError):
             continue
     path=stage_path(config,record)
-    if path.is_file() and not path.is_symlink() and retention.digest(path)==asset.sha256:
-        return asset,path
+    from .cleanup import verified_metadata
+    try:
+        with verified_metadata(path,record,asset.sha256) as (_, info):
+            if info is not None:
+                require_journal(job,record,asset.sha256)
+                return asset,path
+    except FileNotFoundError:
+        # A missing workspace does not invalidate an independently installed copy.
+        pass
     # Pending installs can already have reached the final path.
     from .models import FileOperation
     for op in FileOperation.objects.filter(job=job,expected_sha256=asset.sha256,state__in=['pending','done']):
@@ -246,9 +276,10 @@ def validate_raw_stage(job,config,asset,track,source,role,candidates,output,path
     if intents.filter(state__in=['pending','conflict']).exists():
         # retain_best checks the exact operation, track, asset and expected digest.
         return
+    installed = Location.objects.filter(track=track,asset=output,role=role,
+        root=str(retention.role_root(config,role)),present=True).values('path_key')
     if intents.filter(state='done',details__track=str(track.pk),details__asset=str(output.pk),
-                      expected_sha256=output.sha256).exists() and Location.objects.filter(
-            track=track,asset=output,role=role,root=str(retention.role_root(config,role)),present=True).exists():
+                      expected_sha256=output.sha256,resource_key__in=installed).exists():
         # A completed install can satisfy this role without the original.
         return
     if (record.get('job')!=str(job.pk) or record.get('role')!=role
@@ -285,6 +316,12 @@ def prepare(job,config,asset,track,source,role,candidates=(),album=None,*,screen
     from .models import FileOperation
     existing=FileOperation.objects.filter(job=job,state__in=['pending','done'],details__role=role)
     if job.kind=='metadata_update':existing=existing.filter(details__metadata_request=job.result['request_id'])
+    if job.kind == 'raw':
+        # Old receipts for missing destinations cannot freeze a new install's tag plan.
+        current_keys = Location.objects.filter(role=role, root=str(retention.role_root(config, role)),
+            present=True, track=track, asset=asset).values('path_key')
+        existing = existing.filter(Q(state='pending') | Q(resource_key__in=current_keys,
+            details__track=str(track.pk), details__asset=str(asset.pk)))
     if existing.exists():
         # A no-op source may have been installed before restart. Any changed
         # expected digest without a verified stage is a recovery conflict.
@@ -353,16 +390,29 @@ def prepare(job,config,asset,track,source,role,candidates=(),album=None,*,screen
                 if _proof_source_identity(source,inp)!=opened:
                     raise AudioProofMismatch('Original source changed during audio proof')
                 phase='Private metadata staging copy'
-                with stage.open('xb') as out:
+                with retention.open_directory(stage.parent) as parent, os.fdopen(
+                        os.open(stage.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                0o666, dir_fd=parent), 'wb') as out:
                     shutil.copyfileobj(inp,out,1024*1024)
                     out.flush();os.fsync(out.fileno())
+                    created = os.fstat(out.fileno())
+                    record.update(stage_parent=os.fstat(parent).st_ino, stage_signature=portable_signature(created))
+                with retention.claim_guard(job):
+                    journal.details = dict(record)
+                    journal.save(update_fields=['details','updated_at'])
                 if _proof_source_identity(source,inp)!=opened:
                     raise AudioProofMismatch('Original source changed during metadata copy')
             phase='Staged artwork and text write'
-            output_metadata.write(stage,plan)
+            with output_metadata.private_edit(stage, created, record['stage_parent']) as pinned:
+                output_metadata.write(pinned,plan)
         phase='Staged tag inventory read-back'
         with os.fdopen(os.open(stage,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
             staged=_proof_source_identity(stage,stream,'Staged file')
+            verified = os.fstat(stream.fileno())
+            if (not os.path.samestat(created, verified) or verified.st_nlink != 1
+                    or stage.parent.lstat().st_ino != record['stage_parent']):
+                raise AudioProofMismatch('Private staging copy replaced during writing')
+            record['stage_signature'] = portable_signature(verified)
             written_tags=portable_tags.read(stage).values
             phase='Staged audio stream proof'
             after=proof(stage,paired=job.kind=='raw')
@@ -390,8 +440,8 @@ def prepare(job,config,asset,track,source,role,candidates=(),album=None,*,screen
         finally:os.close(fd)
         if sha==asset.sha256:
             note(job,role,'already_canonical',plan['report'],plan['signature'])
-            retention.require_claim(job)
-            stage.unlink()
+            from .cleanup import unlink_metadata
+            unlink_metadata(stage, record, sha, lambda _: retention.require_claim(job))
             with retention.claim_guard(job):
                 journal.state='cleaned';journal.save(update_fields=['state','updated_at'])
             return asset,source
@@ -493,15 +543,9 @@ def release_record(job,config,record):
         return
     completed=job.state=='succeeded'
     try:
-        if os.path.lexists(stage):
-            before=stage.lstat()
-            if stage.is_symlink() or not stage.is_file() or retention.digest(stage)!=asset.sha256:
-                return
-            retention.require_claim(job, completed=completed)
-            after=stage.lstat()
-            if not os.path.samestat(before,after) or (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
-                return
-            stage.unlink()
+        from .cleanup import unlink_metadata
+        require_journal(job, record, asset.sha256)
+        unlink_metadata(stage, record, asset.sha256, lambda _: retention.require_claim(job, completed=completed))
         with retention.claim_guard(job, completed=completed):
             MaintenanceEvent.objects.filter(pk=record['journal'],state='recorded').update(state='cleaned')
     except (OSError,ValueError):

@@ -210,7 +210,7 @@ def _verified_file(parent, name, sha):
                 or hashlib.file_digest(source, 'sha256').hexdigest() != sha):
             raise ValueError('File identity or bytes changed during a track move')
         after = retention.entry_info(parent, name)
-        if not after or signature(before) != signature(after):
+        if not after or signature(before) != signature(after) or before.st_ctime_ns != after.st_ctime_ns:
             raise ValueError('File changed during a track move')
         return after
 
@@ -368,6 +368,8 @@ def _prepare_stage(op, config, stage, source_override):
                 or not same(source, op.expected_sha256)):
             raise ValueError('Upgrade source missing or changed.')
         original = source.lstat()
+        from .metadata import require_stage_source
+        require_stage_source(op.job, op, config, source, original)
         expected = _file_record(source, stage, op.expected_sha256, portable_signature(original))
         if (record and expected != record) or (exists and not os.path.samestat(original, stage.lstat())):
             raise ValueError('Cannot establish ownership of the staged track.')
@@ -377,16 +379,57 @@ def _prepare_stage(op, config, stage, source_override):
         if not exists:
             retention.require_claim(operation=op)
             _require_current(op)
+            require_stage_source(op.job, op, config, source, original)
             if signature(source.lstat()) != signature(original):
                 raise ValueError('Upgrade source changed before staging.')
             os.link(source, stage, follow_symlinks=False)
-    if not same(stage, op.expected_sha256) or portable_signature(stage.lstat()) != record['signature']:
+    with retention.open_directory(stage.parent) as parent:
+        staged = _verified_file(parent, stage.name, op.expected_sha256)
+    if portable_signature(staged) != record['signature']:
         raise ValueError('Staged track differs from its recorded identity or bytes.')
     sync(stage)
     sync(stage.parent, True)
+    return staged
 
 
-def move_file(op, source, dest, sha, phase, *, previous=None):
+def _admit_archive(op, source, archive, staged):
+    """Recheck the first move under the folder and path locks, after both hashes."""
+    d = op.details
+    root = Path(d['root'])
+    role = d['role']
+    dest = Path(op.destination)
+    previous = _previous(op)
+    track = previous.track
+    if d.get('placement') != retention.placement(track):
+        raise ValueError('Track placement changed or lacks an original receipt. Keep both copies.')
+    if d.get('metadata_only'):
+        # An explicit edit may cover several same-track copies. No new path is claimed.
+        retention.check_album_folder(root, role, source.parent, track, {source})
+    else:
+        layout = retention.recorded_layout(track, d['old_relative'], d)
+        retention.check_target(root, role, dest, track, layout, previous=source)
+    current = retention.authorize_install(root, role, d['relative'], previous=d['old_relative'])
+    target, old, stage, backup = intent_paths(op, current)
+    if (target, old, backup) != (dest, source, archive):
+        raise ValueError('Upgrade paths changed before archival.')
+    if (FileOperation.objects.filter(resource_key__in=[op.resource_key, previous.path_key],
+                                     state__in=['pending','conflict']).exclude(pk=op.pk).exists()
+            or Location.objects.filter(path_key=op.resource_key).exclude(pk=previous.pk)
+                .filter(present=True).exists()
+            or Location.objects.filter(path_key=op.resource_key, track__isnull=False)
+                .exclude(track_id=d['track']).exists()):
+        raise ValueError('Upgrade paths now have competing operations or registrations.')
+    latest = _previous(op)
+    if retention.placement(latest.track) != d['placement']:
+        raise ValueError('Track placement changed during upgrade admission.')
+    _check_original(source, latest)
+    info = stage.lstat()
+    if (staged is None or not stat.S_ISREG(info.st_mode) or signature(info) != signature(staged)
+            or info.st_ctime_ns != staged.st_ctime_ns or (dest != source and _present(dest))):
+        raise ValueError('Stage or destination changed before archival. Keep both copies.')
+
+
+def move_file(op, source, dest, sha, phase, *, previous=None, staged=None):
     """Journal the source observation before a no-replace move, including both-link recovery."""
     from .publication import _rename_exclusive, _record_move
     if (op.details.get('kind') != 'track_upgrade' or op.details.get('role') not in ('pre-share','jellyfin')
@@ -416,9 +459,12 @@ def move_file(op, source, dest, sha, phase, *, previous=None):
             elif evidence != current:
                 raise ValueError('Track move no longer matches its recorded source')
             if target is None:
+                if phase == 'archive':
+                    _admit_archive(op, source, dest, staged)
                 retention.require_claim(operation=op)
                 _require_current(op)
-                if (signature(original) != signature(source.lstat())
+                current_info = source.lstat()
+                if (signature(original) != signature(current_info) or original.st_ctime_ns != current_info.st_ctime_ns
                         or not os.path.samestat(os.fstat(src), source.parent.lstat())
                         or not os.path.samestat(os.fstat(dst), dest.parent.lstat())):
                     raise ValueError('Track path changed before installation')
@@ -494,11 +540,9 @@ def execute(job,op,config,source_override=None):
                     retention.check_target(root,d['role'],dest,previous.track,layout,previous=oldpath)
             retention.require_claim(job, operation=op)
             intent_paths(op,config,create=True)
-            _prepare_stage(op, config, stage, source_override)
-            if not archived:
-                retention.authorize_install(root,d['role'],d['relative'])
+            staged = _prepare_stage(op, config, stage, source_override)
             if not archived or d.get('install_phase') == 'archive_prepared':
-                move_file(op,oldpath,archive,d['old_sha'],'archive',previous=previous)
+                move_file(op,oldpath,archive,d['old_sha'],'archive',previous=previous,staged=staged)
         if not archive_matches(op, archive) or (dest != oldpath and _present(oldpath)):
             raise ValueError('Previous track archive or original destination changed')
         move_file(op,stage,dest,op.expected_sha256,'install')

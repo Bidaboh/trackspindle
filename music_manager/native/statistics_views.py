@@ -237,7 +237,7 @@ def publications(records):
     if records is None or any(row.get('count') is None for row in records):
         return None
     groups = {name: {} for name in PROFILES}
-    primary = ('published', 'incompatible', 'incomplete')
+    primary = ('published', 'external', 'incompatible', 'incomplete')
     extra = ['conflict', 'failed', 'upgrade_pending', 'pending', 'installing']
     for record in records:
         state = record['state']

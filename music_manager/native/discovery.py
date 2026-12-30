@@ -12,7 +12,7 @@ from django.db.models.expressions import RawSQL
 from django.db.models import F, Q
 from django.utils import timezone
 from .configuration import ROLES
-from .models import Event, Location, Job, Edition, PermanentChange, Statistics
+from .models import Event, Location, Job, Edition, PermanentChange, Publication, Statistics
 from .queue import blocked_scratch_adoption, retire_stale
 
 AUDIO_SUFFIXES = frozenset('.flac .mp3 .aif .aiff .aifc .wav .wave .m4a .m4b .aac .alac .ogg .oga .opus .ape .wv .wma .mpc .dsf .dff .ac3 .mka .amr .au'.split())
@@ -124,13 +124,32 @@ def change(row,kind):
         previous_track=row.track_id,was_managed=row.managed)
 
 
+def invalidate_external(edition_ids):
+    """Expire satisfaction immediately, even while automatic work or a profile is off.
+
+    Keep the recorded destination, comparison proofs and installation history
+    intact. Only another full comparison can confirm satisfaction again.
+    """
+    Publication.objects.filter(edition_id__in=edition_ids, state='external').update(
+        state='incomplete', updated_at=timezone.now())
+
+
+def _changed_locations(rows):
+    tracks = {row.track_id for row in rows if row.track_id}
+    if tracks:
+        Edition.objects.filter(track__pk__in=tracks).update(publication_dirty=True)
+    affected = {row.track_id for row in rows if row.track_id and row.role in ('pre-share', 'share')}
+    if affected:
+        invalidate_external(Edition.objects.filter(track__pk__in=affected).values('pk'))
+
+
 @transaction.atomic
 def mark_absent(rows,reasons):
     """Only scanner observations belong here, never deliberate manager moves."""
     from .association_guard import fence
     fence()
     locked=list(rows.filter(pk__in=reasons,present=True).select_for_update().order_by('pk')
-                .only('id','generation','signature','portable_signature','track_id','asset_id','managed'))
+                .only('id','role','generation','signature','portable_signature','track_id','asset_id','managed'))
     # Active exclusions prevent a file observation. They cannot establish
     # that a manager-owned file disappeared or that its ownership changed.
     skipped=[row for row in locked if row.managed and reasons[row.pk]=='excluded']
@@ -140,10 +159,11 @@ def mark_absent(rows,reasons):
             signature=F('location__signature')).values_list('location_id',flat=True))
         PermanentChange.objects.bulk_create(
             [change(row,'managed_excluded') for row in skipped if row.pk not in seen],batch_size=500)
+        _changed_locations([row for row in skipped if row.pk not in seen and row.role in ('pre-share','share')])
         locked=[row for row in locked if not (row.managed and reasons[row.pk]=='excluded')]
     if not locked:return 0
     PermanentChange.objects.bulk_create([change(row,reasons[row.pk]) for row in locked],batch_size=500)
-    Edition.objects.filter(track__pk__in=[row.track_id for row in locked if row.track_id]).update(publication_dirty=True)
+    _changed_locations(locked)
     return Location.objects.filter(pk__in=[row.pk for row in locked]).update(
         present=False,managed=False,updated_at=timezone.now())
 
@@ -189,7 +209,7 @@ def observe(role, root, relative, info, scan_id, stable_seconds, blocking_adopti
             kind='returned' if not row.present else 'content_changed' if content_changed else 'changed'
             change(row,kind).save()
         if row.track_id and role in ('pre-share','share','jellyfin'):
-            Edition.objects.filter(track__pk=row.track_id).update(publication_dirty=True)
+            _changed_locations([row])
         row.generation += 1
         row.signature = sig
         row.stable_since = now

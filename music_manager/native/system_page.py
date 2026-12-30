@@ -147,13 +147,16 @@ def cleanup_table(request):
         kind = 'hold'
     term = request.GET.get('q', '').strip()[:160]
     filters = dict(tab='cleanup', kind=kind, size=page_size(request.GET), q=term)
-    rows = bulk_cleanup.candidates(kind)
-    if kind == 'metadata':
-        rows = MaintenanceEvent.objects.filter(kind='metadata_stage', state__in=['staging','abandoned','recorded'])
+    rows = bulk_cleanup.candidates(kind, include_protected=True)
+    if kind in ('archive','stage','metadata'):
+        from django.db.models import Exists, OuterRef
+        if kind != 'archive':
+            rows = MaintenanceEvent.objects.filter(kind='metadata_stage' if kind=='metadata' else 'publication_stage',
+                state__in=['staging','abandoned','recorded'] if kind=='metadata' else ['staging','abandoned'])
+        rows = rows.annotate(cleanup_candidate=Exists(bulk_cleanup.candidates(kind).filter(pk=OuterRef('pk'))))
         mode = request.GET.get('eligibility', '')
         if mode in ('candidate', 'inspect'):
-            eligible = bulk_cleanup.candidates(kind).values('pk')
-            rows = rows.filter(pk__in=eligible) if mode == 'candidate' else rows.exclude(pk__in=eligible)
+            rows = rows.filter(cleanup_candidate=mode=='candidate')
             filters['eligibility'] = mode
     if term:
         match = Q()

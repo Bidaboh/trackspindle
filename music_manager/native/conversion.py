@@ -3,7 +3,7 @@ import array
 import hashlib
 import json
 import os
-import shutil
+import stat
 import subprocess
 from . import worker_runtime
 import sys
@@ -114,8 +114,8 @@ def asf_picture(value):
     return dict(data=img,mime=mime,type=typ,desc=desc,width=0,height=0,depth=0,colors=0)
 
 @worker_runtime.decorate('FFmpeg: convert or verify audio')
-def command(args,timeout=3600):
-    return subprocess.run(list(map(str,args)),capture_output=True,check=True,timeout=timeout)
+def command(args,timeout=3600,*,pass_fds=()):
+    return subprocess.run(list(map(str,args)),capture_output=True,check=True,timeout=timeout,pass_fds=pass_fds)
 
 def pcm_file(path,out,ffmpeg):
     command([ffmpeg,'-nostdin','-v','error','-xerror','-n','-protocol_whitelist','file,pipe','-i',path,'-map','0:a:0','-vn','-sn','-dn','-c:a','pcm_s32le','-f','s32le',out])
@@ -163,7 +163,7 @@ def mp3_frames(path,bitrate,rate):
     require(count>0,'No MPEG audio frames');return count
 
 @worker_runtime.decorate('Convert publication audio')
-def convert(source,out,plan,ffmpeg):
+def convert(source,out,plan,ffmpeg,*,private_fd=None):
     args=[ffmpeg,'-nostdin','-v','error','-xerror','-n','-protocol_whitelist','file,pipe','-i',source,'-map','0:a:0','-vn','-sn','-dn','-map_metadata','-1','-map_chapters','-1']
     codec=plan['codec'];depth=plan['bit_depth']
     if codec=='mp3':args+=['-c:a','libmp3lame','-b:a',f"{plan['bitrate_kbps']}k",'-ar',str(plan['target_sample_rate']),'-write_xing','1']
@@ -171,7 +171,18 @@ def convert(source,out,plan,ffmpeg):
         if plan['dither_required']:args+=['-af',f"aresample=osf={'s16' if depth==16 else 's32'}:output_sample_bits={depth}:dither_method=triangular"]
         if codec=='flac':args+=['-c:a','flac','-sample_fmt','s16' if depth==16 else 's32','-bits_per_raw_sample',str(depth),'-compression_level','8']
         else:args+=['-c:a',f'pcm_s{depth}be']
-    command(args+[out]);return [str(x) for x in args+[out]]
+    if private_fd is not None:
+        # The only writable target is our exclusive, already-open empty file.
+        info = os.fstat(private_fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0
+                and os.path.samestat(info, Path(out).lstat()), 'Unsafe private conversion target')
+        args[args.index('-n')] = '-y'
+        args += ['-f', codec, f'/proc/self/fd/{private_fd}']
+        command(args, pass_fds=(private_fd,))
+    else:
+        args.append(out)
+        command(args)
+    return list(map(str,args))
 
 @worker_runtime.decorate('Verify converted audio')
 def verify_audio(source,out,src,plan,ffmpeg,ffprobe,work):
@@ -194,7 +205,7 @@ def verify_audio(source,out,src,plan,ffmpeg,ffprobe,work):
     return {'probe':info,'audio_verification':evidence}
 
 
-def build(source,out,technical,profile,tag_plan,work,policy,analysis_mode):
+def build(source,out,technical,profile,tag_plan,work,policy,analysis_mode,*,stage_inode,independent=False):
     from . import portable_tags, metadata, output_metadata, measurements
     info=probe(source,'ffprobe')
     effective=technical.get('effective_bit_depth')
@@ -208,27 +219,34 @@ def build(source,out,technical,profile,tag_plan,work,policy,analysis_mode):
     require(desired['lossless_check'] in ([['NOT_APPLICABLE']] if profile.startswith('mp3')
             else [['TRUE'],['INCONCLUSIVE']]),'Publication quality marker does not match output profile')
     family='vorbis' if profile.startswith('flac') else 'id3'
+    edited = None
     if plan['action']=='HARDLINK':
         # Same codec, samples and declared resolution. Never encode merely
         # to update text. A link is safe only when the existing tags match.
         measured=measurements.measure(source,analysis_mode)
         measurements.apply(tag_plan,measured,family,policy)
-        if output_metadata.matches(source,tag_plan):
+        if not independent and output_metadata.matches(source,tag_plan):
             os.link(source,out,follow_symlinks=False)
         else:
             before=metadata.proof(source)
-            with source.open('rb') as inp,out.open('xb') as stream:
-                shutil.copyfileobj(inp,stream,1024*1024)
-            output_metadata.write(out,tag_plan)
+            created = output_metadata.private_copy(source, out, stage_inode)
+            with output_metadata.private_edit(out, created, stage_inode) as pinned:
+                output_metadata.write(pinned, tag_plan)
+                edited = pinned.stat()
             require(metadata.proof(out)==before,'Tag-only publication changed audio')
     else:
-        convert(source,out,plan,'ffmpeg')
+        with output_metadata.create_private(out, stage_inode) as stream:
+            convert(source,out,plan,'ffmpeg',private_fd=stream.fileno())
+            created = os.fstat(stream.fileno())
+            output_metadata.check_private(out, created, stage_inode)
         measured=measurements.measure(out,analysis_mode)
         measurements.apply(tag_plan,measured,family,policy)
-        output_metadata.write(out,tag_plan)
+        with output_metadata.private_edit(out, created, stage_inode) as pinned:
+            output_metadata.write(pinned, tag_plan)
+            edited = pinned.stat()
     evidence=verify_audio(source,out,src,plan,'ffmpeg','ffprobe',work)
     require(output_metadata.matches(out,tag_plan),'Publication portable metadata read-back failed')
     evidence['text_fields_verified']=len(desired)
     return {'technical':{**evidence['probe'],'format_family':plan['codec'],'effective_bit_depth':plan['bit_depth'],
         'bit_depth':plan['bit_depth']},'evidence':evidence,'metadata_report':tag_plan['report'],
-        'metadata_signature':tag_plan['signature'],'measurements':measured}
+        'metadata_signature':tag_plan['signature'],'measurements':measured}, edited

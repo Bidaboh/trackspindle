@@ -6,7 +6,12 @@ and read-back. Core scalar identity stays authoritative.
 """
 import hashlib
 import json
+import os
 import re
+import shutil
+import stat
+from contextlib import contextmanager
+from pathlib import Path
 from . import metadata_fields as fields, metadata_facts, metadata_policy, portable_tags, embedded_art, measurements, structured_tags
 
 VERSION=8
@@ -475,6 +480,53 @@ def plan(track,asset,inventory,output,family=None,policy=None,derivative=False,m
 def matches(path,plan):
     return portable_tags.matches(portable_tags.read(path),plan['tags']) and (
         'pictures' not in plan or embedded_art.matches(path,plan['pictures']))
+
+
+def check_private(path, created, parent_inode, *, after_edit=False):
+    """Bind the stage entry to the exclusive create, including after a long proof."""
+    from . import retention
+    with retention.open_directory(path.parent) as parent:
+        info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (os.fstat(parent).st_ino != parent_inode or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or not os.path.samestat(info, created)
+                or (not after_edit and info.st_ctime_ns != created.st_ctime_ns)):
+            raise ValueError('Private metadata file changed or acquired another link')
+        return info
+
+
+@contextmanager
+def create_private(path, parent_inode):
+    from . import retention
+    with retention.open_directory(path.parent) as parent:
+        if os.fstat(parent).st_ino != parent_inode:
+            raise ValueError('Staging directory changed before file creation')
+        flags = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR
+        with os.fdopen(os.open(path.name, flags, 0o666, dir_fd=parent), 'w+b') as stream:
+            yield stream
+
+
+def private_copy(source, path, parent_inode):
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as inp:
+        if not stat.S_ISREG(os.fstat(inp.fileno()).st_mode):
+            raise ValueError('Expected a regular audio file')
+        with create_private(path, parent_inode) as stream:
+            shutil.copyfileobj(inp, stream, 1024*1024)
+            stream.flush()
+            return os.fstat(stream.fileno())
+
+
+@contextmanager
+def private_edit(path, created, parent_inode):
+    """Tag libraries reopen paths. Keep every reopen on the same independent inode."""
+    from . import retention
+    with retention.open_directory(path.parent) as parent:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=parent), 'rb') as stream:
+            info = check_private(path, created, parent_inode)
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ValueError('Private metadata file changed before writing')
+            yield Path('/proc/self/fd') / str(stream.fileno())
+            check_private(path, created, parent_inode, after_edit=True)
 
 
 class OutputWriteError(ValueError):

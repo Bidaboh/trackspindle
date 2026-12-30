@@ -14,9 +14,9 @@
 {% endif %}
 <div class="table-responsive"><table class="table"><thead><tr><th>Select</th><th>Recorded file or directory</th><th>State / details</th></tr></thead>
 <tbody>{% for entry in rows %}<tr data-at-row data-way-row="cleanup-{{ kind }}-{{ entry.pk }}"><td>
-{% if blocked %}<span class="at-reason">Blocked</span>{% elif kind != 'metadata' or entry.details.source_asset and entry.state == 'abandoned' or entry.details.source_asset and entry.state == 'recorded' and entry.details.sha256 %}
+{% if blocked %}<span class="at-reason">Blocked</span>{% elif kind == 'hold' or entry.cleanup_candidate %}
 <label class="rm-check"><input class="review-choice" type="checkbox" name="item" value="{{ entry.pk }}" aria-label="Select recovery item {{ entry.pk }}"></label>
-{% else %}<span class="at-reason">Inspect only · incomplete evidence</span>{% endif %}</td><td class="text-break" data-at-name>
+{% else %}<span class="at-reason">Inspect only · {% if kind == 'archive' %}no verified managed successor{% else %}incomplete evidence or active reference{% endif %}</span>{% endif %}</td><td class="text-break" data-at-name>
 {% if kind == 'hold' %}{{ entry.relative_path }}
 {% elif kind == 'archive' %}{% if entry.details.archived %}{{ entry.details.archived }}{% else %}{{ entry.details.archive }}{% endif %}
 {% elif kind == 'stage' %}{{ entry.details.stage }}

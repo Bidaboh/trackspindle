@@ -207,6 +207,13 @@ def discovery_loop(stop):
                             delay=1
                         if not stop.is_set():
                             try:
+                                if not state.paused and publication.reconcile_batch():
+                                    delay=1
+                                warnings.pop('publication_history',None)
+                            except Exception:
+                                log.exception('Publication history reconciliation interrupted')
+                                warnings['publication_history']='Publication history reconciliation will resume automatically.'
+                            try:
                                 publication.mark_profile_editions()
                                 if publication.mark_visible_editions():
                                     delay=1

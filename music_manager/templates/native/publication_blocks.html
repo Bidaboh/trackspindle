@@ -1,0 +1,23 @@
+{% extends 'base.html' %}{% load music_privacy %}
+{% block page_title %}Publication blocks · {% endblock %}
+{% block content %}
+<div class="detail-page">
+  <a href="{% url 'queue' %}">Back to Queue</a>
+  <h1 class="page-heading">Publication blocks</h1>
+  <p>Blocked jobs and unresolved destinations from previous attempts appear here. A successful retry can leave a different or unknown path open. Check the latest album state and file operations before requesting another evaluation.</p>
+  <p>Refresh, relocation and independent copy requests require all requested profiles to publish. For ordinary jobs, incompatible profiles are informational.</p>
+  <p>Highlighted conflicts have a different or missing explanation from the original ownership warning. Open a profile to inspect its current destination where available.</p>
+  <div class="table-responsive"><table class="table">
+    <thead><tr><th>Edition and job</th><th>Profile and recorded reason</th></tr></thead>
+    <tbody>{% for job in page %}
+      <tr><th><a href="{% url 'job' job.pk %}">{{ job.edition.title }} · {{ job.pk|stringformat:"s"|slice:":8" }}</a><br>{{ job.publication_scope|default:"Ordinary publication" }}<br>{% include "native/status_badge.html" with state=job.state only %}</th>
+      <td>{% if job.unresolved %}<p class="text-warning-emphasis">Unresolved destinations · {{ job.unresolved|join:", " }}. <a href="{% url 'job' job.pk %}#job-results">Review attempts and paths</a></p>{% endif %}{% for pid,outcome,detail,ownership,path,known in job.blockers %}
+        <p>{% if known %}<a href="{% url 'album' job.edition_id %}?tab=publication&amp;inspect={{ pid|urlencode }}#album-publication">{{ pid }}</a>{% else %}{{ pid }}{% endif %} · {{ outcome }}
+          {% if outcome == 'conflict' and not ownership %}<strong class="text-warning-emphasis">Check reason</strong>{% endif %}
+          <br>{{ detail|safe_diagnostic }}<br><span class="text-break">{{ path|default:"Destination not recorded"|safe_diagnostic }}</span></p>
+      {% empty %}Open job details for the recorded step and recovery options.{% endfor %}</td></tr>
+    {% empty %}<tr><td colspan="2">No publication blocks or open destination reviews on this page.</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% include 'native/job_detail_pager.html' with page=page label='Publication blocks' only %}
+</div>
+{% endblock %}

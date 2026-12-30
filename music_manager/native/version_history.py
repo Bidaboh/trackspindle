@@ -10,6 +10,14 @@ PROJECT = 'https://github.com/Bidaboh/trackspindle'
 
 RELEASES = (
     {
+        'key': '0.1.0-alpha.5',
+        'revision': '4347f70e19302f9bed372237641d7d886853785507678faa7be9a9e8f4c9e7b9',
+        'title': 'TrackSpindle 0.1.0-alpha.5',
+        'stage': 'Prerelease',
+        'published': datetime(2026, 12, 30, 5, 20, 39, tzinfo=timezone.utc),
+        'changes': (('Publication', 'Preserve work in progress and review destination conflicts before retrying an interrupted operation.'), ('Processing', 'Use saved pause and job revisions. Inspect worker limits, current provider evidence and retry activity.'), ('Reviews', 'Recheck placement choices and tracklists against the current catalog. Earlier previews may need to be opened again.'), ('Live updates', 'Reopen existing tabs after upgrading. Keep edits while reviewing new information.'), ('Diagnostics', 'Review the selected cases, local date filters and privacy options. ZIP exports use manifest version 2.'), ('Upgrading', 'Pause and drain work, finish maintenance and retain the previous image, configuration, keys and database and media backups. Startup advances alpha.4 databases from 0046 through 0054. Allow time and space for indexes. Check the applied migration and saved pause before resuming.'), ('Updated components', 'Processing, Identification, Reviews, Library, Administration.'), ('Performance', 'Inspect raw processing time by stage and reuse verified measurements for identical inputs. Each new analysis retains its own scanner verdict.'), ('Identification engine', 'Engine 71. Inspect ambiguous placements before approval.'), ('Configuration', 'Compare the changed environment or Compose examples with your installation. Preserve private values and mounts.')),
+    },
+    {
         'key': '0.1.0-alpha.4',
         'revision': '3d79c2a9287189c4ff103f91aa0dc2c0a528fbec376440e8007fe0b7ae8e4984',
         'title': 'Identification and live updates',
@@ -83,38 +91,12 @@ RELEASES = (
 )
 
 DEVELOPMENT = {'key': 'development',
- 'candidate': '0.1.0-alpha.5',
- 'title': 'TrackSpindle 0.1.0-alpha.5',
+ 'candidate': '0.1.0-alpha.6',
+ 'title': 'TrackSpindle 0.1.0-alpha.6',
  'stage': 'Candidate',
  'published': None,
- 'changes': (('Publication',
-              'Preserve work in progress and review destination conflicts before retrying an '
-              'interrupted operation.'),
-             ('Processing',
-              'Use saved pause and job revisions. Inspect worker limits, current provider evidence '
-              'and retry activity.'),
-             ('Reviews',
-              'Recheck placement choices and tracklists against the current catalog. Earlier '
-              'previews may need to be opened again.'),
-             ('Live updates',
-              'Reopen existing tabs after upgrading. Keep edits while reviewing new information.'),
-             ('Diagnostics',
-              'Review the selected cases, local date filters and privacy options. ZIP exports use '
-              'manifest version 2.'),
-             ('Upgrading',
-              'Pause and drain work, finish maintenance and retain the previous image, '
-              'configuration, keys and database and media backups. Startup advances alpha.4 '
-              'databases from 0046 through 0054. Allow time and space for indexes. Check the '
-              'applied migration and saved pause before resuming.'),
-             ('Updated components',
-              'Processing, Identification, Reviews, Library, Administration.'),
-             ('Performance',
-              'Inspect raw processing time by stage and reuse verified measurements for identical '
-              'inputs. Each new analysis retains its own scanner verdict.'),
-             ('Identification engine', 'Engine 71. Inspect ambiguous placements before approval.'),
-             ('Configuration',
-              'Compare the changed environment or Compose examples with your installation. '
-              'Preserve private values and mounts.'))}
+ 'changes': (('Updated components', 'Processing, Library, Administration.'),
+             ('Identification engine', 'Engine 71. Inspect ambiguous placements before approval.'))}
 
 
 def history(selected, installed, revision=''):

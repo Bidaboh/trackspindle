@@ -25,19 +25,51 @@
 <tr><th scope="row">{{ group.entity|capfirst }}</th><td>{{ group.field }}</td><td>{{ group.present }}</td><td>{{ group.empty }}</td><td>{{ group.missing }}</td><td>{{ group.skipped }}</td><td>{{ group.invalid }}</td></tr>
 {% endfor %}</tbody></table></div>
 {% endif %}</details>{% endif %}
-{% for notice in job.result.enrichment.notices %}<p class="text-warning">{{ notice }}</p>{% endfor %}<p>Optional facts may be unavailable or withheld. See the current file metadata inspector for selected facts and their rights status.</p></section>{% endif %}{% if job.kind == 'publish' %}<section class="job-detail-evidence-section"><h2>{% if job.result.refresh_profiles %}Existing share metadata refresh{% else %}Publication results{% endif %}</h2>{% if job.result.refresh_profiles %}<p class="detail-help">Only existing enabled profiles with equivalent source audio can refresh; no new profile or audio re-encoding.</p>{% endif %}
+{% for notice in job.result.enrichment.notices %}<p class="text-warning">{{ notice }}</p>{% endfor %}<p>Optional facts may be unavailable or withheld. See the current file metadata inspector for selected facts and their rights status.</p></section>{% endif %}{% if job.kind == 'publish' %}<section class="job-detail-evidence-section"><h2>{{ publication_scope|default:"Publication results" }}</h2>{% if job.result.refresh_profiles %}<p class="detail-help">Only existing enabled profiles with equivalent source audio can refresh; no new profile or audio re-encoding.</p>{% endif %}
 {% if job.result.track_count != None %}<div class="detail-metrics"><div class="detail-stat"><span>Expected tracks</span><strong>{{ job.result.track_count }}</strong></div><div class="detail-stat"><span>Missing eligible sources</span><strong>{{ job.result.missing|length }}</strong></div><div class="detail-stat"><span>Conflicting sources</span><strong>{{ job.result.conflicts|length }}</strong></div></div>{% endif %}
 {% if job.edition_id %}
 <p>{% if job.result.missing or job.result.conflicts %}<a class="dashboard-button dashboard-button-small" href="{% url 'publication-sources' job.edition_id %}?job={{ job.pk }}">View affected tracks and reasons</a> {% endif %}
 <a class="dashboard-button dashboard-button-small" href="{% url 'publication-sources' job.edition_id %}">Preview current sources</a></p>
 {% endif %}
+{% if job.result.resolved_destinations %}<p>Original destinations resolved · {{ job.result.resolved_destinations|join:", " }}</p>{% endif %}
+{% if job.result.unresolved_destinations %}<p class="alert alert-warning">Previous destination unresolved · {{ job.result.unresolved_destinations|join:", " }}. Inspect the recorded paths and original files before taking action.</p>{% endif %}
+{% if user.is_staff and job.result.external_copy %}
+<h3 class="h6">Reviewed independent copy</h3>
+{% for profile,change in job.result.external_copy.items %}
+  <p class="text-break">{{ profile }} · Leave untouched · {{ change.old }}<br>New copy · {{ change.new }}</p>
+{% endfor %}{% endif %}
+{% if user.is_staff and destination_entries %}
+<h3 class="h6">Destination history · {{ destination_open }} open</h3>
+<p>Each entry belongs to one attempt. Acknowledging a review preserves the execution result and grants no permission to change files. Only a verified success at the same path can resolve it.</p>
+<div class="table-responsive"><table class="table"><thead><tr><th>Attempt and profile</th><th>Recorded outcome and path</th><th>Review</th></tr></thead><tbody>
+{% for entry,ticket in destination_entries %}
+<tr><th>{{ entry.attempt|default:"Unknown" }} · {{ entry.profile }}</th>
+<td class="text-break">{{ entry.outcome }}{% if entry.message %} · {{ entry.message|safe_diagnostic }}{% endif %}<br>{{ entry.path|default:"Original path unknown"|safe_diagnostic }}</td>
+<td>{% if entry.status == 'resolved' %}
+  Resolved{% if entry.resolved_by %} by <a href="{% url 'job' entry.resolved_by %}#job-results">job {{ entry.resolved_by|slice:":8" }}</a>{% if entry.resolved_attempt %} · attempt {{ entry.resolved_attempt }}{% endif %}{% endif %}
+{% elif entry.status == 'acknowledged' %}Acknowledged by staff {{ entry.acknowledged_by }} · resolution unverified
+{% elif ticket %}Open
+  <form method="post" data-cf-page action="{% url 'acknowledge-destination' job.pk %}">{% csrf_token %}
+    <input type="hidden" name="entry" value="{{ ticket }}">
+    <button class="dashboard-button dashboard-button-small" type="submit">Review acknowledgment</button>
+  </form>
+{% else %}Open · finish active jobs or outstanding file operations before review.
+{% endif %}</td></tr>
+{% endfor %}</tbody></table></div>
+{% include 'native/job_detail_pager.html' with page=destination_page label='Destination history' anchor='job-results' only %}
+{% endif %}
+{% if user.is_staff and job.result.profile_destinations %}<details><summary>Recorded profile destinations</summary>
+{% for name,path in job.result.profile_destinations.items %}<div class="text-break">{{ name }} · {{ path|safe_diagnostic }}</div>{% endfor %}</details>{% endif %}
 {% if profile_rows %}
+{% if external_profiles %}<p>{{ external_profiles }} profile{{ external_profiles|pluralize }} satisfied externally. The comparison left file registrations unchanged and granted no write access. Tags and artwork may differ.</p>{% endif %}
 {% if other_profiles or profile_warning %}
 <div class="er-card alert alert-warning">
-<strong>{% if published_profiles and other_profiles %}Mixed publication results{% elif profile_warning %}Published with a recorded warning{% else %}No published result in this record{% endif %}</strong>
-<p>At page load, {{ published_profiles }} profile{{ published_profiles|pluralize }} marked published and {{ other_profiles }} with other outcomes. A published result can refer to an existing copy. A missing result leaves the destination uncertain.</p>
+<strong>{% if external_profiles or published_profiles and other_profiles %}Mixed publication results{% elif profile_warning %}Published with a recorded warning{% else %}No published result in this record{% endif %}</strong>
+<p>At page load, {{ published_profiles }} profile{{ published_profiles|pluralize }} marked published and {{ other_profiles }} with blocking outcomes. {% if publication_scope %}Every requested profile must publish. Disabled, unavailable and incompatible profiles can block this request.{% else %}Incompatible profiles are informational for ordinary publication.{% endif %} A published result can refer to an existing copy. A missing result leaves the destination uncertain.</p>
 <p>Check each profile below for missing sources, compatibility or destination issues. Inspect <a href="#job-file-operations" data-job-tab-link>file operations</a> before retrying. Refresh for newer results.</p>
-</div>{% endif %}<div class="table-responsive"><table class="table publication-result-table"><thead><tr><th>Profile</th><th>Result</th><th>Recorded detail</th></tr></thead><tbody>{% for row in profile_rows %}<tr><td class="text-nowrap">{{ row.name }}</td><td>{% include 'native/status_badge.html' with state=row.outcome only %}</td><td>{% if row.error %}{{ row.error|safe_diagnostic }}{% elif not row.check %}—{% endif %}{% include 'native/profile_check.html' with check=row.check edition_id=job.edition_id profile=row.name job_id=job.pk only %}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p>No profile outcomes recorded yet.</p>{% endif %}
+</div>{% endif %}<div class="table-responsive"><table class="table publication-result-table"><thead><tr><th>Profile</th><th>Result</th><th>Recorded detail</th></tr></thead><tbody>{% for row in profile_rows %}<tr><td class="text-nowrap">{{ row.name }}</td><td>{% include 'native/status_badge.html' with state=row.outcome label=row.label only %}{% if row.blocker %}<br>Blocks this request{% elif row.outcome == 'incompatible' %}<br>Informational{% endif %}</td><td>{% for label,count in row.counts.items %}<div>{{ label|capfirst }} · {{ count }}</div>{% endfor %}
+{% if user.is_staff and job.edition_id and row.outcome == 'conflict' %}<a href="{% url 'album' job.edition_id %}?tab=publication&amp;inspect={{ row.name|urlencode }}#album-publication">Review destination</a><br>{% endif %}
+{% if row.error %}{{ row.error|safe_diagnostic }}{% elif not row.check %}—{% endif %}{% include 'native/profile_check.html' with check=row.check edition_id=job.edition_id profile=row.name job_id=job.pk only %}</td></tr>{% endfor %}</tbody></table></div>{% elif job.result.artwork_only %}<p>Artwork check only. Profile results were preserved.</p>{% else %}<p>No profile outcomes recorded yet.</p>{% endif %}
 
 <p>These are recorded job outcomes; the album page shows the latest publication state.</p></section>{% endif %}
 {% if job.result.artwork %}<section class="job-detail-evidence-section"><h3 class="h6">Artwork</h3><p>{{ job.result.artwork.status|safe_diagnostic }}{% if job.result.artwork.path %} · <span class="text-break">{{ job.result.artwork.path }}</span>{% endif %}{% if job.result.artwork.message %} · {{ job.result.artwork.message|safe_diagnostic }}{% endif %}</p>{% if user.is_staff and job.edition_id %}<a class="dashboard-button" href="{% url 'artwork-review' job.edition_id %}">Review artwork</a>{% elif user.is_staff %}<a class="dashboard-button" href="{% url 'system' %}#cover-installs">Folder cover installations</a>{% endif %}</section>{% endif %}

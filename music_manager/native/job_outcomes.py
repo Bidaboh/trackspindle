@@ -157,6 +157,14 @@ REVIEW = {
 }
 
 EVALUATED = {
+    'artwork_checked': Outcome(
+        'Artwork checked',
+        'No new cover was available. Existing publication outcomes were left in place.',
+        'Open the album to review artwork and earlier profile results.', 'album', '', 'info'),
+    'publication_external': Outcome(
+        'Existing share audio verified',
+        'At least one profile was satisfied externally. TrackSpindle left that audio and its tags untouched.',
+        'Review each recorded profile for details.', 'publication', '', 'info'),
     'publication_incomplete': Outcome(
         'Publication evaluated — incomplete album',
         'The recorded publication evaluation found missing or conflicting sources, or no expected tracks. A succeeded evaluation does not mean an album was published.',

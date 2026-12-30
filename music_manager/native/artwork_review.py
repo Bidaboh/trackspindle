@@ -138,6 +138,11 @@ def recover(request,pk):
             signing.loads(request.POST['attempt'],salt=INSTALL_SALT,max_age=900)
             signing.loads(request.POST.get('_approval',''),salt='native.action.approval',max_age=900)
             if closing:
+                if row.state=='recorded':
+                    # A staff cleanup decision cannot revoke or grant installation.
+                    row.details={**row.details,'cleanup_closed_by':request.user.pk}
+                    row.save(update_fields=['details','updated_at'])
+                    return 'Temporary link cleanup closed. The recorded installation and all files were preserved.'
                 row.state='closed'
                 row.details={**row.details,'closed_by':request.user.pk}
                 row.save(update_fields=['state','details','updated_at'])

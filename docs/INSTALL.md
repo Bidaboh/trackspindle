@@ -63,9 +63,9 @@ Fresh installations of this source wait for a confirmed first start even if
 an older environment sets PROCESSING_AUTO_START=true. Existing installations
 keep their saved pause state. Keep false for the published alpha.1 image.
 
-### Alpha.2 through alpha.5 configuration
+### Alpha.2 through alpha.6 configuration
 
-For existing installations, follow the [upgrade plan](UPGRADING.md). See [alpha.5 changes](ALPHA-5.md) and [identification examples](FILE_IDENTIFICATION.md). Choose the image digest from the matching release manifest. The historical alpha.1 example below applies only to that version.
+For existing installations, follow the [upgrade plan](UPGRADING.md). See [alpha.6 changes](ALPHA-6.md) and [identification examples](FILE_IDENTIFICATION.md). Choose the image digest from the matching release manifest. The historical alpha.1 example below applies only to that version.
 
 | Choice | Initial setting |
 | --- | --- |
@@ -113,7 +113,7 @@ docker compose -f compose.image.yaml -p trackspindle-demo up -d --pull never --w
 
 The offline command requires both images to be present, including postgres:17. Preserve the original mounts on an upgrade.
 
-For a published alpha.5 installation, copy the full digest reference from the matching release manifest into `.env` as `MUSIC_MANAGER_IMAGE`. It should start with `ghcr.io/bidaboh/trackspindle@sha256:`. For a new installation with the supplied Compose file, run
+For a published alpha.6 installation, copy the full digest reference from the matching release manifest into `.env` as `MUSIC_MANAGER_IMAGE`. It should start with `ghcr.io/bidaboh/trackspindle@sha256:`. For a new installation with the supplied Compose file, run
 
 ```sh
 docker compose -f compose.image.yaml -p trackspindle-demo pull
