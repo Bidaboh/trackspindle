@@ -427,6 +427,9 @@ def workspace_file(config, recorded, name, *, create=False):
 @transaction.atomic
 def plan(job,source,role,relative,asset,config,track=None):
     row=queue.owned(job)
+    if track:
+        from .placement_proof import require_uncontested
+        require_uncontested(track.pk, asset.pk, row.result.get('asset_id'))
     root=role_root(config,role)
     key=path_key(role,root,relative)
     existing=FileOperation.objects.filter(job=row,resource_key=key).order_by('-created_at').first()
@@ -468,6 +471,8 @@ def execute(job,op,config,source_override=None):
         present=False
     siblings={}
     if details['track']:
+        from .placement_proof import require_uncontested
+        require_uncontested(details['track'], details['asset'], job.result.get('asset_id'))
         track=Track.objects.get(pk=details['track'])
         if 'placement' in details and details['placement']!=placement(track):
             raise ValueError('Recorded track position changed before retention')
@@ -571,20 +576,110 @@ def execute(job,op,config,source_override=None):
         if not FileOperation.objects.filter(pk=op.pk,job=job,state='pending',details=details).update(state='done',updated_at=now):
             raise ValueError('Hardlink intent changed before registration')
         if details['track']:
+            from .placement_proof import inherit
+            inherit([(details['track'], job.result.get('asset_id'), asset.pk)])
             from .identity_progress import permanent_audio
             permanent_audio(job,loc)
         return loc
+
+def edition_sibling(folder,edition_id):
+    suffix=' [Edition '+str(edition_id)+']'
+    stem=folder.name.encode()[:240-len(suffix)].decode('utf-8','ignore').rstrip(' .')
+    if not stem:
+        raise DestinationConflict('No safe album name for a separate edition.')
+    return folder.with_name(naming.part(stem+suffix))
+
+
+def _fresh_folder(root,role,base,track,config):
+    """Choose only for a new installation, under the original folder lock."""
+    if track.edition.local_state or role not in ('pre-share','jellyfin'):
+        return base
+    rule=naming.policy(config,role)
+    if rule['preset']=='custom' and '{edition_id}' in rule['folder']:
+        return base
+    sibling=edition_sibling(base,track.edition_id)
+    locations=Location.objects.filter(root=str(root),role=role,present=True)
+    def members(folder):
+        return locations.filter(**folder_prefix(str(folder.relative_to(root))+'/'))
+    original=members(base)
+    owners=set(original.values_list('track__edition_id',flat=True).distinct()[:2])
+    detached = False
+    if None in owners or len(owners)>1:
+        from .edition_reconciliation import protected_singleton
+        detached = owners=={None} and protected_singleton(original,root,base,track)
+        if not detached:
+            raise DestinationConflict('Album folder has unresolved or mixed placements. Reconcile it before retrying.')
+    separated=members(sibling).filter(track__edition_id=track.edition_id,managed=True).exists()
+    active=FileOperation.objects.filter(state__in=['pending','conflict'],details__role=role,
+                                         details__root=str(root))
+    if active.filter(destination__startswith=str(sibling)+'/').exists():
+        raise DestinationConflict('A separate edition folder has an unfinished operation. Resolve that operation first.')
+    if track.edition_id in owners:
+        if separated:
+            raise DestinationConflict('This edition already occupies both album folders. Reconcile before retrying.')
+        return base
+    if not owners and not separated:
+        return base
+    # Never bypass a protected operation, including a sibling track whose
+    # interrupted link has no registered location yet.
+    if active.filter(destination__startswith=str(base)+'/').exists():
+        raise DestinationConflict('Album folder has a pending or conflicted operation.')
+    if owners and not detached:
+        # An adopted, missing, mixed or stale album is not a safe trigger
+        # for automatic disambiguation. Verify every registered observation.
+        representative=None
+        for item in original.select_related('track'):
+            path=safe_path(root,item.relative_path)
+            try:
+                info=path.lstat()
+            except FileNotFoundError:
+                info=None
+            if (not item.managed or not item.asset_id or path.parent!=base or info is None
+                    or not stat.S_ISREG(info.st_mode)
+                    or not observation_matches(info,item.signature,item.portable_signature)):
+                raise DestinationConflict('Another edition has unverified files. Reconcile the album folder.')
+            representative=item.track
+        if not representative:
+            raise DestinationConflict('Album folder changed during placement.')
+        check_album_folder(root,role,base,representative,set(),config=config)
+    return sibling
+
+
+@contextmanager
+def fresh_destination(root,role,relative,track,config):
+    """Preflight and install both repeat the same locked, no-overwrite check."""
+    base=safe_path(root,relative).parent
+    with ExitStack() as locks:
+        locks.enter_context(resource_lock('native-album-folder:'+str(base)))
+        folder=_fresh_folder(root,role,base,track,config)
+        if folder!=base:
+            locks.enter_context(resource_lock('native-album-folder:'+str(folder)))
+            target_folder=safe_path(root,str(folder.relative_to(root)))
+            if target_folder.exists() and (not target_folder.is_dir() or (
+                    any(target_folder.iterdir()) and not Location.objects.filter(
+                        role=role,root=str(root),present=True,managed=True,track__edition_id=track.edition_id,
+                        **folder_prefix(str(folder.relative_to(root))+'/')).exists())):
+                raise DestinationConflict('Separate edition folder contains unverified files.')
+        relative=str((folder/Path(relative).name).relative_to(root))
+        destination=safe_path(root,relative)
+        locks.enter_context(resource_lock('native-destination:'+str(destination)))
+        naming.require_discoverable(relative,config)
+        check_target(root,role,destination,track,naming.policy(config,role)['preset'],config=config)
+        key=path_key(role,root,relative)
+        if FileOperation.objects.filter(resource_key=key,state__in=['pending','conflict']).exists():
+            raise DestinationConflict('Another operation has reserved this destination.')
+        if os.path.lexists(destination):
+            raise DestinationConflict('Destination already exists. Reconcile this file before installing.')
+        yield relative
+
 
 def retain(job,source,role,relative,asset,config,track=None):
     if not config['MEDIA_WRITE_ENABLED']:
         raise ValueError('Media retention is disabled by startup configuration')
     root=role_root(config,role)
     if track:
-        destination=safe_path(root,relative)
-        with resource_lock('native-album-folder:'+str(destination.parent)),resource_lock('native-destination:'+str(destination)):
-            naming.require_discoverable(relative,config)
-            check_target(root,role,destination,track,naming.policy(config,role)['preset'],config=config)
-            return execute(job,plan(job,source,role,relative,asset,config,track),config,source_override=source)
+        with fresh_destination(root,role,relative,track,config) as chosen:
+            return execute(job,plan(job,source,role,chosen,asset,config,track),config,source_override=source)
     with resource_lock('native-destination:'+str(root/relative)):
         return execute(job,plan(job,source,role,relative,asset,config,track),config,source_override=source)
 

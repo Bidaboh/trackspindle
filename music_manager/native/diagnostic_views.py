@@ -57,7 +57,7 @@ class Filters(forms.Form):
     start = forms.DateField(required=False, label='Job created from', widget=forms.DateInput(attrs={'type':'date'}))
     end = forms.DateField(required=False, label='Through', widget=forms.DateInput(attrs={'type':'date'}))
     engine = forms.IntegerField(required=False, min_value=1, max_value=2147483647, label='Engine version')
-    profile = forms.ChoiceField(required=False, choices=[('', 'All profiles')]+[(x,x.capitalize()) for x in PROFILES])
+    profile = forms.ChoiceField(required=False, choices=[('', 'All profiles')]+[(x, x.replace('_',' ').capitalize()) for x in PROFILES])
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -223,7 +223,7 @@ def download(request):
         return HttpResponse('Reload diagnostics to review the current timezone and dates.', status=409)
     pending = scope in ('pending','filtered','selected')
     filters = dict(canonical(form.cleaned_data), timezone=zone, pending=pending, cause='')
-    _, first, cases = cohorts(form.cleaned_data)
+    jobs, first, cases = cohorts(form.cleaned_data)
     if pending:
         cases = cases.filter(state='pending')
     if kind != 'both':
@@ -285,4 +285,5 @@ def download(request):
         first = first.none()
     elif 'success' not in request.POST:
         first = first.filter(route='Review')
-    return archive(first, cases, filters, scope, kind, request.POST, selection_current=selection_current)
+    return archive(first, cases, filters, scope, kind, request.POST, selection_current=selection_current,
+                   source_jobs=jobs if scope=='all' else None)

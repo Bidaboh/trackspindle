@@ -73,6 +73,7 @@ DETAILS = {
     'naming-settings': ('settings', 'Directory Naming and Organization'),
     'change-password': ('accounts', 'Change password'),
     'system-bulk-cleanup': ('system', 'Bulk cleanup'),
+    'erase': ('database', 'Reset & erase'),
 }
 
 RELATED = {
@@ -161,7 +162,7 @@ def orientation(context):
     section, label = SECTIONS[parent]
     info = dict(section=section, label=label, title=title, route=route,
                 home=reverse(parent), related=[], parent=parent)
-    if request.method != 'GET' or route in ('change-password', 'system-bulk-cleanup'):
+    if request.method != 'GET' or route in ('change-password', 'system-bulk-cleanup', 'erase'):
         return info
     info['scope'] = salted_hmac('trackspindle.navigation',
         f'{request.user.pk}:{request.user.is_staff}:{request.session.session_key}').hexdigest()

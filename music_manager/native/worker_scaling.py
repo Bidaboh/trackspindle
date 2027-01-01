@@ -31,6 +31,7 @@ class Resources:
             capacity = len(os.sched_getaffinity(0))
             if quota != 'max':
                 capacity = min(capacity, int(quota) / int(period))
+            result['cpu_capacity'] = capacity
             usage = int(dict(line.split() for line in (root / 'cpu.stat').read_text().splitlines())['usage_usec'])
             now = time.monotonic()
             if self.previous:

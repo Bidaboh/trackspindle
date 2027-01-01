@@ -6,7 +6,7 @@ from django.db.models import Count, Exists, OuterRef, Q
 from django.utils import timezone
 from .configuration import JOB_TYPES
 from .models import FileOperation, Job
-from .queue import current_jobs
+from .queue import current_jobs, INDIVIDUAL_PUBLICATION_STEPS, LEGACY_MOVE_ERRORS
 
 STATES = ('running', 'queued', 'failed', 'blocked', 'review', 'succeeded', 'cancelled', 'superseded')
 RETRY_STATES = ('failed', 'blocked', 'cancelled')
@@ -85,11 +85,15 @@ def retry_predicates():
 
 
 def retryable_jobs():
+    """Bulk selection only. An individual signed retry can recheck a held move."""
     busy, occupied = retry_predicates()
-    return current_jobs().filter(state__in=RETRY_STATES).exclude(busy | occupied)
+    individual = Q(kind='publish') & (Q(step__in=INDIVIDUAL_PUBLICATION_STEPS) | Q(error__in=tuple(LEGACY_MOVE_ERRORS)))
+    return current_jobs().filter(state__in=RETRY_STATES).exclude(busy | occupied | individual)
 
 
-def retry_blocker(job):
+def retry_blocker(job, *, bulk=False):
+    if bulk and job.kind == 'publish' and (job.step in INDIVIDUAL_PUBLICATION_STEPS or job.error in LEGACY_MOVE_ERRORS):
+        return 'Inspect the album move in Processing Details. This publication requires an individual retry.'
     busy, occupied = retry_predicates()
     status = current_jobs().filter(pk=job.pk, state=job.state, state__in=RETRY_STATES,
                                    updated_at=job.updated_at).annotate(

@@ -2,7 +2,7 @@
 from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
-from threading import Condition
+from threading import Condition, Event
 from time import monotonic
 
 from django.db import DatabaseError, connections, transaction
@@ -57,25 +57,38 @@ def capacity_available(config):
 
 
 @contextmanager
-def turn(provider):
+def turn(provider, *, broad=False):
     """Only the head polls the shared reservation row. Release before network I/O."""
     line = _lines[provider]
-    token = object()
+    # Wake a single successor. Direct details may pass one speculative
+    # tail request once. Never displace the head or starve a delayed browse.
+    token = Event()
+    token.can_yield = broad
     with _condition:
         queued = bool(line)
-        line.append(token)
+        if not broad and len(line)>1 and line[-1].can_yield:
+            line[-1].can_yield=False
+            line.insert(len(line)-1,token)
+        else:
+            line.append(token)
+        depth=len(line)-1
     try:
         if queued:
             connections.close_all()
             label = 'MusicBrainz' if provider == 'musicbrainz' else 'AcoustID'
             with space.activity('Waiting for ' + label + ' pacing'):
                 start = monotonic()
-                with _condition:
-                    _condition.wait_for(lambda: line[0] is token)
+                from . import search_metrics
+                search_metrics.count('slot_queued')
+                search_metrics.count('slot_ahead',depth)
+                with search_metrics.measure('pacing_ms'), search_metrics.measure('slot_queue_ms'):
+                    token.wait()
                 if provider == 'musicbrainz':
                     mb.count('pace_seconds', monotonic() - start)
         yield queued
     finally:
         with _condition:
+            head=line[0] is token
             line.remove(token)
-            _condition.notify_all()
+            if head and line:
+                line[0].set()

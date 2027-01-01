@@ -6,6 +6,8 @@
   {% if base %}<p><strong>{% if clone %}Source{% else %}Draft{% endif %}</strong> · {{ base.title }} · {{ base.album_artist_credit }} · {{ base.date|default:"Undated" }}<br><code>{{ base.pk }}</code></p>{% endif %}
   {% with data=detail.data s=detail.summary %}
   {% if action == 'create' or action == 'copy' %}
+    {% if detail.extra %}<h2>Additional local positions</h2><ol start="{{ detail.extra.0.position }}">{% for row in detail.extra %}<li>{{ row.title }} · {{ row.artist }}</li>{% endfor %}</ol>
+    <p>Create a new local recording for each extra position using its title and track credit. The reviews remain open. No audio or provider IDs move.</p>{% endif %}
     <p><strong>New draft</strong> · {{ data.name }} · {{ data.credit }} · {{ data.date|default:"Undated" }}</p>
     <p>Album artist · {% if detail.album_artist.target %}Reuse <a href="{% url 'artist' detail.album_artist.target %}">{{ detail.album_artist.target }}</a>{% if detail.album_artist.provider %} · MusicBrainz {{ detail.album_artist.provider }}{% endif %}{% else %}Create a separate artist{% endif %}</p>
     {% if data.album %}<p>Existing group · {{ detail.group }} · {{ detail.group_artist|default:"Unknown artist" }}<br><code>{{ data.album }}</code></p>
@@ -35,7 +37,7 @@
       </div>
     {% endif %}
   {% endif %}
-  {% if s %}<h2 class="h6">Entire list · {{ s.total }} positions across {{ s.discs|length }} disc{{ s.discs|length|pluralize }}</h2>
+  {% if s %}<h2 class="h6">{% if detail.extra %}Source list{% else %}Entire list{% endif %} · {{ s.total }} positions across {{ s.discs|length }} disc{{ s.discs|length|pluralize }}</h2>
     {% for disc in s.discs %}<p>Disc {{ disc.disc }} · {{ disc.n }} listed through position {{ disc.last }}</p>{% endfor %}
     {% if clone %}<p>All pages are included, regardless of filters. Existing recordings are reused with independent placements. No audio, release identifiers or placement evidence will transfer. The destination stays a draft.</p>
     {% else %}<p>{{ s.audio }} with recorded audio · {{ s.unattached }} without. Missing audio is allowed. Completion and publication still require eligible sources.</p>
@@ -46,7 +48,7 @@
   <p class="detail-help">Review expires in 15 minutes. Audio approval is separate.</p>
   <form data-cf-final data-cf-status="{{ back }}" action="{{ back }}" method="post">{% csrf_token %}
     <input type="hidden" name="ticket" value="{{ ticket }}">
-    {% if clone or action == 'confirm' %}<label class="d-block mb-3"><input type="checkbox" required name="agree" value="yes"> {% if clone %}Reuse every listed recording at its source position across all discs and pages.{% else %}I checked every disc and page. This is the complete expected list.{% endif %}</label>
+    {% if clone or action == 'confirm' %}<label class="d-block mb-3"><input type="checkbox" required name="agree" value="yes"> {% if clone %}Reuse every listed recording at its source position across all discs and pages.{% if detail.extra %} Add the {{ detail.extra|length }} extra positions shown above.{% endif %}{% else %}I checked every disc and page. This is the complete expected list.{% endif %}</label>
     {% else %}<input type="hidden" name="agree" value="yes">{% endif %}
     <button class="dashboard-button dashboard-button-primary">{{ label }}</button>
   </form>

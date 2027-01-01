@@ -6,6 +6,7 @@
   <div class="section-head flex-wrap mb-3">
     <div><h1 class="page-heading m-0">Database</h1><p class="detail-help page-purpose">Manage database backups, restores and scheduled exports.</p></div>
     <div class="dashboard-actions">
+      {% if user.is_superuser %}<a class="dashboard-button" href="{% url 'erase' %}">Reset &amp; erase</a>{% endif %}
       <a class="dashboard-button" href="{% url 'settings' %}#setting-BACKUP_INTERVAL_HOURS">Backup schedule</a>
       <form method="post" action="{% url 'backup-now' %}">{% csrf_token %}
         <button class="dashboard-button dashboard-button-primary" data-exclusive {% if active %}disabled{% endif %}>Create backup</button>

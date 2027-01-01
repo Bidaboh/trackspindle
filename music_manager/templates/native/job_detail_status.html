@@ -6,6 +6,21 @@
     <div><span class="detail-help">Priority</span><strong>{{ priority_label }}</strong></div>
   </div>
   {% include 'native/worker_progress.html' with job=job only %}
+  {% if job.kind == 'publish' and publication_timing %}
+    <h3 class="h6 mt-3">Album publication</h3>
+    {% for profile,t in publication_timing.items %}
+      <div class="mb-2">
+        <strong>{{ profile }}</strong> · {{ t.elapsed|floatformat:1 }} s
+        <div>{% if t.unchanged %}Already current{% else %}{{ t.staged }} of {{ t.total }} tracks staged · {{ t.built|default:0 }} built · {{ t.reused|default:0 }} reused{% endif %}</div>
+        {% if job.state == 'running' and t.active %}<div>{{ t.active }} converting or verifying</div>{% endif %}
+        <div class="detail-help">Peak simultaneous builds {{ t.peak|default:0 }} · {{ t.source_decodes_saved|default:0 }} source decodes saved</div>
+        {% if job.state != 'running' %}
+          <div class="detail-help">Planning {{ t.seconds.planning|default:0 }} s · Track preparation and reuse {{ t.seconds.track_preparation|default:0 }} s · Source checks {{ t.seconds.source_recheck|default:0 }} s · Waiting for capacity {{ t.seconds.admission|default:0 }} s · Builds {{ t.seconds.build|default:0 }} s (including verification {{ t.seconds.verification|default:0 }} s) · Album analysis {{ t.seconds.album_analysis|default:0 }} s · Journal {{ t.seconds.journal|default:0 }} s · Installation {{ t.seconds.install|default:0 }} s</div>
+        {% endif %}
+      </div>
+    {% endfor %}
+    <p class="detail-help">Times reflect the last update. Parallel work can overlap. Staged tracks still need album checks and installation.</p>
+  {% endif %}
   <div class="job-detail-checkpoint"><span class="detail-help">Last saved checkpoint, not a time estimate.</span>{% if job.finished_at %}<time class="detail-help" datetime="{{ job.finished_at|date:'c' }}">Finished {{ job.finished_at }}</time>{% endif %}</div>
   {% if job.state == 'queued' %}<p class="detail-help mb-0">Available at {{ job.available_at }}</p>{% endif %}
   {% if job.state == 'blocked' and retention_reasons %}

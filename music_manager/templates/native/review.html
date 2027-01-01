@@ -5,7 +5,7 @@
 {% url 'review-decision' review.pk as decision_url %}
 <script defer src="{% static 'audio-inspection.js' %}?v=rf1"></script>
 <script defer src="{% static 'review-desk.js' %}?v=id54"></script>
-{% if request.user.is_staff and review.state == 'pending' and review.job.step == 'identity_review' %}
+{% if request.user.is_staff and review.state == 'pending' and review.job.step == 'identity_review' and not manual_return %}
 <form method="post" action="{% url 'reconsider' %}" class="dashboard-actions flex-wrap">{% csrf_token %}
 <input type="hidden" name="file" value="{{ review.pk }}">Preview reconsideration for
 <button class="dashboard-button dashboard-button-small" name="scope" value="file">This file</button>
@@ -34,13 +34,57 @@
       <small class="rm-mode-note detail-help">This mobile layout is saved in this browser.</small>
     </div>
   </div>
-  {% if review_step %}
+  {% if extension %}<aside class="alert alert-info"><strong>Possible extended edition</strong>
+  <p>This file is one of {{ extension.count }} extra tracks that follow a complete album in your catalog.</p>
+  <a href="{% url 'local-copy' extension.source %}?extend=1">Preview a separate local draft</a></aside>{% endif %}
+  {% if manual_return %}
+  <section class="detail-panel mb-3 text-break" aria-labelledby="return-summary">
+    <h2 id="return-summary">Sent back to review</h2>
+    <p>This file is on manual hold. Automatic identification cannot restore the disputed placement.</p>
+    {% if return_note %}<p><strong>Staff note</strong> · {{ return_note }}</p>{% endif %}
+    <p>{{ manual_return.placements|length }} previous placement{{ manual_return.placements|length|pluralize }} removed.
+      Approve one placement below to restore it or choose a different match.
+      {% if manual_return.placements|length > 1 %}Other positions will stay detached.{% endif %}
+      Check the album’s Publication &amp; sources tab for Share withdrawals.</p>
+    <div class="dashboard-actions flex-wrap">
+      {% if previous_placement %}<a class="dashboard-button" href="{% querystring browse pick=previous_placement.pk versus=None inspect=previous_placement.pk %}#placements">Inspect previous placement</a>{% endif %}
+      {% if manual_return.source %}<a class="dashboard-button" href="{% url 'file-detail' manual_return.source %}">Original file details</a>{% endif %}
+    </div>
+  </section>
+  {% elif review_step %}
   <section class="detail-panel mb-3" aria-label="Recommended review step">
-    <h2>{{ review_step.heading }}</h2>
-    <p>{{ review_step.action }}</p>
+    {% if recording_focus %}
+    <h2>{% if recording_focus.provisional %}Compare recordings and editions{% elif recording_focus.position %}Choose the edition{% else %}Choose the edition and track position{% endif %}</h2>
+    <p><strong>{% if recording_focus.provisional %}Provisional recording{% else %}Supported recording{% endif %}</strong>{% if recording_focus.title %} · {{ recording_focus.title }}{% if recording_focus.artist %} — {{ recording_focus.artist }}{% endif %}{% endif %}
+      <a class="text-break" href="https://musicbrainz.org/recording/{{ recording_focus.id }}" target="_blank" rel="noopener">{{ recording_focus.id }}</a></p>
+    {% if recording_focus.reason %}<p>{{ recording_focus.reason }}</p>{% endif %}
+    <div class="dashboard-actions flex-wrap">
+      {% if recording_focus.available %}
+        {% if browse.recording == 'suggested' %}
+        <a class="dashboard-button" href="#placements" data-go="decision">Compare placements for this recording</a>
+        <a class="dashboard-button" href="{% querystring browse recording='all' records=None source=None year=None country=None disc=None position=None page=None %}#placements">Show all recordings</a>
+        {% else %}
+        <a class="dashboard-button" href="{% querystring browse recording='suggested' lookup=None records=None source=None year=None country=None disc=None position=None page=None %}#placements">Show {% if recording_focus.provisional %}provisional{% else %}supported{% endif %} recording only</a>
+        {% endif %}
+      {% else %}<span>No saved placement matches this recording.</span>{% endif %}
+      {% if can_search %}<form method="post" action="{{ search_url }}">{% csrf_token %}
+        <input type="hidden" name="recording_id" value="{{ recording_focus.id }}">
+        <button class="dashboard-button" name="action" value="search">Search releases for this recording</button>
+      </form>{% endif %}
+    </div>
+    {% else %}
+      <span class="detail-help">Decision needed · Recording and placement</span>
+      <h2>{{ review_step.heading }}</h2>
+      <p>{{ review_step.action }}</p>
+    {% endif %}
     {% if review_step.differences %}<p>Also check · {{ review_step.differences|join:" · " }}</p>{% endif %}
     {% if review_step.peers %}<p>{{ review_step.peers }} independent tracks fit the proposed edition if this recording is correct. That comparison cannot settle the recording identity.</p>{% endif %}
     {% for gap in review_step.gaps %}<small class="d-block">{{ gap }}</small>{% endfor %}
+    {% if review.diagnostic.positive_comparisons.effort_reached %}<p>The {{ review.diagnostic.positive_comparisons.effort|capfirst }} search reached its comparison limit. {{ review.diagnostic.positive_comparisons.unresolved }} releases remain unchecked.</p>{% endif %}
+    {% if request.user.is_staff and not manual_return and review.job.kind == 'raw' and review.diagnostic.search_gaps.fallback_limit %}
+      <p class="detail-help">For a deeper search, check Release search effort in <a href="{% url 'settings' %}#album-matching">Settings → Music identification → Album identification</a>. Choose a higher effort if available, then retry this review. The setting also applies to other jobs.</p>
+    {% endif %}
+    {% if review_step.album_pages %}<small class="d-block">Album search · {{ review_step.album_pages }} pages · {{ review_step.cached|default:"0" }} from cache{% if review_step.scoped %} · {{ review_step.scoped }} matching artists checked{% endif %}{% if review_step.groups %} · {{ review_step.groups }} release groups{% endif %}{% if review_step.extended %} · {{ review_step.extended }} additional editions to compare{% endif %}</small>{% endif %}
     {% if review_step.pages %}<small class="d-block">Artist search · {{ review_step.pages }} pages · {{ review_step.editions }} new editions{% if review_step.candidates != None %} · {{ review_step.candidates }} candidates{% endif %}</small>{% endif %}
     {% if review_step.engine %}<small class="detail-help">Saved decision · Engine {{ review_step.engine }}</small>{% endif %}
   </section>
@@ -61,7 +105,7 @@
     <div class="section-head flex-wrap">
       <div>
         <span class="detail-help">Review audio · {{ review_category }}{% if review_attempt %} · Attempt {{ review_attempt }}{% endif %}</span>
-        {% if not review_attempt %}
+        {% if review_attempt == None %}
           <p class="detail-help">{% if review.state == 'pending' and analysis %}Earlier case. Showing the active job’s analysis. The original attempt and local comparisons are unavailable.{% else %}The original attempt could not be linked to this review. The recorded decisions and suggestions remain available. Missing comparisons are unknown.{% endif %}</p>
         {% endif %}
         <h1 class="h4 mb-0">{{ filename }}</h1>

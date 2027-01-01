@@ -1,0 +1,51 @@
+{% load music_privacy %}
+<section class="detail-panel mb-3 text-break" id="automatic-choice" aria-labelledby="choice-heading">
+  <h2 id="choice-heading">Automatic · {% if inferred %}Edition inferred{% else %}Best match{% endif %}</h2>
+  {% if historical %}<p class="detail-help">Recorded when this job accepted the placement. The current catalog may have changed.</p>{% endif %}
+  {% if inferred %}<p>Best match chose a compatible edition. The original release remains uncertain.</p>{% endif %}
+  {% with combined=match.recording|add:" "|add:match.edition|add:" "|add:match.placement %}
+    {% if match.reason and match.reason != combined %}<p>{{ match.reason|safe_diagnostic }}</p>{% endif %}
+  {% endwith %}
+  <dl>
+    <dt>Recording</dt><dd>{{ match.recording|safe_diagnostic|default:"No separate recording note." }}</dd>
+    <dt>Edition</dt><dd>{{ match.edition|safe_diagnostic|default:"No separate edition note." }}</dd>
+    <dt>Placement{% if match.disc and match.position %} · Disc {{ match.disc }} · Track {{ match.position }}{% endif %}</dt>
+    <dd>{{ match.placement|safe_diagnostic|default:"No separate position note." }}</dd>
+    {% if match.compared %}
+      <dt>Evidence</dt>
+      <dd>{{ match.compared }} placement{{ match.compared|pluralize }} compared · {{ match.timing_ms }} ms timing difference</dd>
+      {% if match.preference %}<dt>Deciding factor</dt><dd>{{ match.preference|capfirst }}</dd>{% endif %}
+      {% if match.copies %}<dt>Matching copies</dt><dd>{{ match.copies }} files support one position. Duplicate handling decides which copy to keep.</dd>{% endif %}
+    {% endif %}
+  </dl>
+  {% if match.differences %}
+    <strong>Differences considered</strong>
+    <ul>{% for item in match.differences %}<li>{{ item|safe_diagnostic }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if match.excluded %}
+    <details class="mb-2">
+      <summary>Why other choices were excluded ({{ match.excluded|length }})</summary>
+      <ul>{% for item in match.excluded %}<li>{{ item|safe_diagnostic }}</li>{% endfor %}</ul>
+    </details>
+  {% endif %}
+  {% if match.recording_id or match.release_id or match.track_id %}
+    <details class="mb-2">
+      <summary>Selected MusicBrainz identifiers</summary>
+      <dl>
+        {% if match.recording_id %}<dt>Recording</dt><dd><code>{{ match.recording_id }}</code></dd>{% endif %}
+        {% if match.release_id %}<dt>Release</dt><dd><code>{{ match.release_id }}</code></dd>{% endif %}
+        {% if match.track_id %}<dt>Release track</dt><dd><code>{{ match.track_id }}</code></dd>{% endif %}
+      </dl>
+    </details>
+  {% endif %}
+  {% if not historical %}
+    <div class="dashboard-actions flex-wrap">
+      <a class="dashboard-button dashboard-button-small" href="{% url 'job' automatic_choice.job_id %}#job-source">Inspect original decision</a>
+      {% if location.role == 'share' and not decision_source %}
+        <a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}?track={{ location.track_id }}">Check other sources</a>
+      {% else %}
+        {% include 'native/return_review_action.html' %}
+      {% endif %}
+    </div>
+  {% endif %}
+</section>

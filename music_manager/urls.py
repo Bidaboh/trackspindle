@@ -1,7 +1,8 @@
 from django.urls import path
 from music_manager.native import simulation_views, diagnostic_views, associations, bulk_retry, reconsider, live_counts
 from music_manager.native import first_setup, local_links, bulk_cleanup, playback_views, statistics_views, naming_views, operations
-from music_manager.native import local_editions, publication_inspection, stage_reset
+from music_manager.native import local_editions, publication_inspection, stage_reset, erase_views
+from music_manager.native import return_review_views
 from music_manager.native import audio_inspection, discogs, permanent, artwork_review, views, reviews, album_views, maintenance_views, duplicates, catalog_views, accounts, file_details, cover_views, metadata_request_views, fact_views
 urlpatterns = [
     path('settings/associations/', associations.manage, name='associations'),
@@ -77,6 +78,7 @@ urlpatterns = [
     path('album-groups/<uuid:pk>/merge/', catalog_views.group_merge, name='album-group-merge'),
     path('catalog/merge/<str:kind>/<uuid:pk>/', catalog_views.merge, name='catalog-merge'),
     path('tracks/<uuid:pk>/edit/', catalog_views.edit_track, name='edit-track'),
+    path('tracks/<uuid:pk>/send-back/', return_review_views.send_back, name='return-review'),
     path('albums/', album_views.albums, name='albums'),
     path('albums/<uuid:pk>/', album_views.detail, name='album'),
     path('albums/<uuid:pk>/sources/', album_views.source_report, name='publication-sources'),
@@ -96,6 +98,8 @@ urlpatterns = [
     path('publication/<str:name>/profile/', album_views.change_profile, name='change-profile'),
     path('reconcile/', album_views.reconcile, name='reconcile'),
     path('database/', maintenance_views.database, name='database'),
+    path('database/reset/', erase_views.erase, name='erase'),
+    path('database/reset/progress/', erase_views.progress, name='erase-progress'),
     path('database/restore-progress/', maintenance_views.restore_progress, name='restore-progress'),
     path('database/rescan/', maintenance_views.rescan_backups, name='backup-rescan'),
     path('database/import-local/', maintenance_views.import_local, name='backup-import-local'),

@@ -64,7 +64,7 @@ def attempts():
         kind['samples'] += row['timed']
         if row['timed']:
             kind['seconds'] += row['elapsed'].total_seconds()
-        if row['outcome'] in ('succeeded', 'failed'):
+        if row['outcome'] in ('succeeded', 'failed', 'search_wait', 'provider_wait'):
             kind[row['outcome']] += row['n']
         if row['outcome'] == 'failed':
             failures[row['failure_category'] or 'Unclassified'] += row['n']
@@ -74,4 +74,5 @@ def attempts():
             'failures': [{'label': key, 'count': n} for key, n in failures.most_common()],
             'durations': [{'kind': key.replace('_', ' ').capitalize(), 'n': r['samples'],
                            'mean': r['seconds'] / r['samples'] if r['samples'] else None,
+                           'search_wait': r['search_wait'], 'provider_wait': r['provider_wait'],
                            'succeeded': r['succeeded'], 'failed': r['failed']} for key, r in sorted(kinds.items())]}

@@ -16,6 +16,15 @@ class Outcome(NamedTuple):
     tone: str = 'warning'
 
 
+MOVE_REVIEW = {
+    'identity': ('Album identity changed', 'The current directory or file identities could not be linked to the recorded move. Matching content alone cannot establish ownership.'),
+    'content': ('Album contents differ', 'The directory entries or file hashes do not match the expected album. Preserve all copies.'),
+    'receipt': ('Album move evidence is incomplete', 'The stage or arrival record is missing, inconsistent or no longer matches the files.'),
+    'missing': ('Album location unavailable', 'A required album directory or file could not be found. Check the configured paths and mounts.'),
+    'ambiguous': ('Album move needs review', 'The recorded move and current paths cannot establish a single safe result. Preserve each location.'),
+}
+
+
 BLOCKED = {
     'better_version_exists': Outcome(
         'Better-quality version already exists',
@@ -135,6 +144,10 @@ BLOCKED = {
         'Permanent metadata update pending',
         'A pending or conflicting permanent metadata operation prevented publication.',
         'Inspect System recovery and finish or resolve the metadata operation before retrying.', 'system'),
+    'withdrawal_blocked': Outcome(
+        'Share withdrawal needs attention',
+        'At least one Share profile could not be withdrawn safely. Other profiles may already be withdrawn.',
+        'Check the album Publication tab and resolve the reported problem before retrying the withdrawal job.', 'publication'),
     'publication_blocked': Outcome(
         'Publication profiles blocked',
         'At least one recorded publication profile encountered a conflict, pending upgrade or failure.',
@@ -157,6 +170,10 @@ REVIEW = {
 }
 
 EVALUATED = {
+    'share_withdrawn': Outcome(
+        'Album withdrawn from Share',
+        'The selected managed profiles left their published paths. The previous audio remains in protected recovery directories.',
+        'Resolve the review to re-evaluate album completion.', 'publication', '', 'info'),
     'artwork_checked': Outcome(
         'Artwork checked',
         'No new cover was available. Existing publication outcomes were left in place.',
@@ -190,6 +207,22 @@ METADATA_ERROR_STEPS = frozenset(('metadata_original_preserved','metadata_operat
 
 def describe(state, step, error='', *, metadata_error=None, kind=None):
     """Interpret the durable current outcome; never override a newer error."""
+    if kind == 'publish' and state in ('blocked', 'failed'):
+        from .queue import LEGACY_MOVE_ERRORS
+        if state == 'blocked' and step == 'publication_adopted':
+            return Outcome('Album adopted without write permission',
+                           'The existing audio was registered as external. Publication still needs a separate comparison.',
+                           'Review the files first. Retry this job individually to compare the external audio and continue eligible profiles.',
+                           'publication')
+        reason = LEGACY_MOVE_ERRORS.get(error)
+        if state == 'blocked' and step.startswith('move_review_'):
+            reason = step.removeprefix('move_review_')
+        if reason in MOVE_REVIEW:
+            title, detail = MOVE_REVIEW[reason]
+            return Outcome(title, detail,
+                           'Pause and drain processing. In System recovery, choose Inspect publication. '
+                           'After resolving the issue, retry individually. This can also run other eligible profiles.',
+                           'move_review')
     if state == 'blocked':
         # A deferral follows the failure and preserves its text for inspection.
         # A retry leaves this step before another attempt can report an error.

@@ -1,3 +1,12 @@
+{% if job.search_progress %}
+{% with search=job.search_progress %}
+<div class="small text-body-secondary">
+  <strong>{{ search.effort|default:"Release" }} search</strong> · {{ search.covered }} of {{ search.required }} releases accounted for · {{ search.remaining }} remaining
+  {% if search.windows %}· {{ search.windows }} completed batch{{ search.windows|pluralize:"es" }}{% endif %}
+  {% if search.defective %}· {{ search.defective }} incomplete tracklist{{ search.defective|pluralize }}{% endif %}
+</div>
+{% endwith %}
+{% endif %}
 {% if job.wait_reason %}
 <div class="small text-body-secondary">{{ job.wait_reason }}
 {% if job.wait_seconds %}<br>Eligible by time in

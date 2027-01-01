@@ -308,9 +308,10 @@ def representable(family,pics):
     return result,omitted
 
 
-def plan(path,policy,family,candidates=(),inventory=None):
+def plan(path,policy,family,candidates=(),inventory=None,*,raw=None):
     inventory=inventory or portable_tags.read(path)
-    raw=portable_tags.pictures(path,inventory)
+    if raw is None:
+        raw=portable_tags.pictures(path,inventory)
     originals=[];unsafe=0
     for q in raw:
         try:originals.append(clean(q))

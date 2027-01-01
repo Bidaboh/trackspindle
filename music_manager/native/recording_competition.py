@@ -365,6 +365,9 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
             duration_source=length_source,
             title_match=matching.title_relation(tags['title'][0], title),
             artist_match=matching.compare_tag('artist', tags['artist'][0], artist) is True)
+        if config.get('IDENTIFY_PROFILE')=='best_match':
+            from .album_support import credit_signature
+            report['rows'][mid]['credit_signature'] = credit_signature(credit)
     # Investigate close missing-code competitors only after acquiring all
     # ordinary timing inputs. A relationship cannot clear a timing failure.
     if chosen is not None and target in report['rows'] and not report.get('delayed'):
@@ -411,7 +414,7 @@ def acquire(config, data, result, duration, report, *, chosen=None, tagged_track
     return report
 
 
-def advisory(config,data,result,duration):
+def advisory(config,data,result,duration,preferred=()):
     """Never chooses a placement, even with one exact or no source ISRC."""
     from .identification_routes import explicit_recording
     wanted=identifiers.claimed(identifiers.claims(data['tags']),'isrc')
@@ -421,10 +424,44 @@ def advisory(config,data,result,duration):
                 expected=sorted(result['hits']),detail_status={})
     if len(targets)==1:
         report['target']=targets[0]
-    if len(result['hits'])>MAX_SHARED_RECORDINGS:
+    # Probe the strongest album-slot and explicit recording leads first.
+    # Preserve all rivals in the evidence even when only a subset can be timed.
+    hits=result['hits']
+    order=sorted(hits,key=lambda mid:(mid not in targets,mid not in preferred,-hits[mid],mid))
+    if len(order)>MAX_SHARED_RECORDINGS:
         report['over_budget']=True
+        if not preferred and not targets:
+            report['complete']=False
+            report['metrics']=dict(expected=len(hits),timed=0,recovered=0,missing=0,
+                                   browse_pages=0,cache_inputs=0)
+            return report
+    subset={mid:hits[mid] for mid in order[:MAX_SHARED_RECORDINGS]}
+    acquire(config,data,dict(result,hits=subset),duration,report)
+    if report.get('over_budget'):
+        report['expected']=sorted(hits)
+        report['metrics']['expected']=len(hits)
+        for mid in order[MAX_SHARED_RECORDINGS:]:
+            report['detail_status'][mid]='unexamined'
         report['complete']=False
-        report['metrics']=dict(expected=len(result['hits']),timed=0,recovered=0,missing=0,
-                               browse_pages=0,cache_inputs=0)
-        return report
-    return acquire(config,data,result,duration,report)
+    return report
+
+
+def wait_for_slot(summary, options, hits):
+    """Only retry a real provider delay on an otherwise supported, unresolved slot."""
+    proof=summary.get('recording_competition') or {}
+    wait=proof.get('provider_wait') or {}
+    if (summary.get('temporary_provider') or summary.get('incomplete') or summary.get('conflicts')
+            or proof.get('purpose')!='advisory' or not proof.get('delayed') or proof.get('over_budget')
+            or wait.get('provider')!='musicbrainz' or type(wait.get('requested')) is not bool
+            or not wait.get('until') or len(hits)<2):
+        return
+    for o in options:
+        if (hits.get(o.get('recording_id'),0)>=max(.95,max(hits.values()))
+                and o.get('title_relation')=='same' and not o.get('mismatches')
+                and not any(o.get(k) for k in ('version_conflict','context_only','review_only_tracklist',
+                    'outside_tolerance','totals_conflict','id_conflict','recording_conflict','code_conflict'))
+                and {'title','artist','album','tracknumber'}<=set(o.get('matched_fields',()))
+                and o.get('release_track_delta_ms') in range(501)):
+            summary.update(temporary_provider='musicbrainz',provider_wait=wait,
+                           shared_cooldown=not wait['requested'])
+            return

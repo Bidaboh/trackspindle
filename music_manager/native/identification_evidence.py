@@ -7,7 +7,7 @@ import hashlib
 import json
 
 VERSION = 1
-ENGINE = 71
+ENGINE = 83
 AXES = ('recording', 'edition', 'position')
 STATES = ('supported', 'text only', 'suggested', 'missing', 'different', 'unknown')
 SCOPES = ('recording_audio', 'recording_comparison', 'recording_claim',
@@ -58,7 +58,8 @@ def dimensions(choice, summary):
         scopes.append('catalog_mapping')
     if choice.get('consensus_jobs') or choice.get('retained_anchors') or choice.get('collision_peers') or summary.get('comparison_peer_jobs'):
         scopes.append('album_dependencies')
-    dependent = bool(any(choice.get(k) for k in DEPENDENCIES)
+    dependent = bool(choice.get('best_match') or choice.get('copy_proof')
+                     or any(choice.get(k) for k in DEPENDENCIES)
                      or any(choice.get(k) for k in ('provisional_assignment','short_track_exact',
                                                    'album_supported','context_only','manual_lookup',
                                                    'recording_fallback','arrangement_suggestion','remix_exception','dateless_exact'))
@@ -96,6 +97,11 @@ def bind(choice, data, summary):
         'joint_assignment','assignment_margin',
         'assignment_tied','eligible','version_conflict','recording_conflict',
         'id_conflict','code_conflict','acoustic_block','automatic_block')}
+    if choice.get('best_match'):
+        selected.update(best_match=choice['best_match'], best_match_comparison=choice['best_match_comparison'],
+                        best_match_manifests=choice['best_match_manifests'], technical=data.get('technical'),
+                        path_claims=data.get('filename'), compared_fields=choice.get('matched_fields'),
+                        differences=choice.get('mismatches'), version=choice.get('version_evidence'))
     if 'catalog_proof' in choice:
         # An empty lookup is material to revalidation, but it did not lend
         # an independent recording vote or create a placement dependency.
@@ -141,7 +147,7 @@ def matches(choice, data, summary):
 def independent_history(choice):
     """Additional deny-only guard for v1+ evidence; old history uses legacy replay."""
     saved = choice.get('decision_evidence')
-    return (isinstance(saved,dict) and saved.get('version') == VERSION
+    return (not choice.get('best_match') and isinstance(saved,dict) and saved.get('version') == VERSION
             and saved.get('dependent') is False and saved.get('route') == choice.get('route_code')
             and saved.get('dependency_counts') == {}
             and saved.get('acoustic_complete') is True

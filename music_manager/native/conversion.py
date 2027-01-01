@@ -4,6 +4,9 @@ import hashlib
 import json
 import os
 import stat
+import selectors
+import time
+from contextlib import nullcontext
 import subprocess
 from . import worker_runtime
 import sys
@@ -94,9 +97,6 @@ def output_issue(plan,info):
     return ''
 
 
-def sha(path):
-    with path.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
-
 def asf_picture(value):
     raw=bytes(value.value);require(5<len(raw)<=32*1024*1024,'Invalid ASF picture size')
     typ=raw[0];size=int.from_bytes(raw[1:5],'little');pos=5;strings=[]
@@ -116,6 +116,36 @@ def asf_picture(value):
 @worker_runtime.decorate('FFmpeg: convert or verify audio')
 def command(args,timeout=3600,*,pass_fds=()):
     return subprocess.run(list(map(str,args)),capture_output=True,check=True,timeout=timeout,pass_fds=pass_fds)
+
+def pcm_summary(path, ffmpeg):
+    """Bound memory and enforce the same wall timeout even on a stalled pipe."""
+    args = [str(ffmpeg), '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist',
+            'file,pipe', '-i', str(path), '-map', '0:a:0', '-vn', '-sn', '-dn',
+            '-c:a', 'pcm_s32le', '-f', 's32le', 'pipe:1']
+    digest = hashlib.sha256()
+    size = 0
+    deadline = time.monotonic() + 3600
+    with selectors.DefaultSelector() as ready, subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            ready.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not ready.select(remaining):
+                    raise subprocess.TimeoutExpired(args, 3600)
+                block = os.read(proc.stdout.fileno(), 262144)
+                if not block:
+                    break
+                size += len(block)
+                digest.update(block)
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise subprocess.CalledProcessError(proc.returncode, args)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    require(size > 0 and size % 4 == 0, 'Empty or truncated PCM')
+    return size // 4, digest.hexdigest()
+
 
 def pcm_file(path,out,ffmpeg):
     command([ffmpeg,'-nostdin','-v','error','-xerror','-n','-protocol_whitelist','file,pipe','-i',path,'-map','0:a:0','-vn','-sn','-dn','-c:a','pcm_s32le','-f','s32le',out])
@@ -185,29 +215,48 @@ def convert(source,out,plan,ffmpeg,*,private_fd=None):
     return list(map(str,args))
 
 @worker_runtime.decorate('Verify converted audio')
-def verify_audio(source,out,src,plan,ffmpeg,ffprobe,work):
+def verify_audio(source,out,src,plan,ffmpeg,ffprobe,work,*,facts=None,timing=None):
     info=probe(out,ffprobe);codec=plan['codec'];depth=plan['bit_depth']
     if issue:=output_issue(plan,info):raise ValueError(issue)
-    with tempfile.TemporaryDirectory(prefix='pcm-',dir=work) as d:
-        a=Path(d)/'source.pcm';b=Path(d)/'output.pcm';na=pcm_file(source,a,ffmpeg);nb=pcm_file(out,b,ffmpeg)
+    if plan['dither_required']:
+        # Error bounds need corresponding samples, not just equal hashes.
+        with tempfile.TemporaryDirectory(prefix='pcm-',dir=work) as d:
+            a=Path(d)/'source.pcm';b=Path(d)/'output.pcm'
+            pcm_file(source,a,ffmpeg)
+            nb=pcm_file(out,b,ffmpeg)
+            evidence=compare_reduced(a,b,depth)
+    else:
+        if facts is None:
+            facts = {}
+        if 'pcm' not in facts:
+            facts['pcm'] = pcm_summary(source, ffmpeg)
+        elif timing:
+            timing.add('source_decodes_saved')
+        na, expected = facts['pcm']
+        nb, actual = pcm_summary(out, ffmpeg)
         if codec=='mp3':
             frames=mp3_frames(out,plan['bitrate_kbps'],info['sample_rate'])
             duration_error=abs(na/src['channels']/src['sample_rate']-nb/info['channels']/info['sample_rate'])
             require(duration_error<=2304/info['sample_rate'],'MP3 decoded duration mismatch')
             evidence={'method':'FULL_DECODE_FRAME_CBR_AND_DURATION','mpeg_frames':frames,'duration_error_seconds':duration_error}
-        elif plan['dither_required']:evidence=compare_reduced(a,b,depth)
         else:
-            require(na==nb and sha(a)==sha(b),'Lossless decoded PCM mismatch')
-            evidence={'method':'EXACT_S32LE_PCM_EQUALITY','pcm_sha256':sha(a),'samples':na}
+            require(na==nb and expected==actual,'Lossless decoded PCM mismatch')
+            evidence={'method':'EXACT_S32LE_PCM_EQUALITY','pcm_sha256':expected,'samples':na}
     # The full output PCM was already decoded for verification. Store its
     # duration without probing again or borrowing the source's duration.
     info['duration_ms'] = round(nb * 1000 / (info['channels'] * info['sample_rate']))
     return {'probe':info,'audio_verification':evidence}
 
 
-def build(source,out,technical,profile,tag_plan,work,policy,analysis_mode,*,stage_inode,independent=False):
+def build(source,out,technical,profile,tag_plan,work,policy,analysis_mode,*,stage_inode,independent=False,facts=None,timing=None):
     from . import portable_tags, metadata, output_metadata, measurements
-    info=probe(source,'ffprobe')
+    if facts is None:
+        facts = {}
+    if 'probe' not in facts:
+        facts['probe'] = probe(source,'ffprobe')
+    elif timing:
+        timing.add('probes_saved')
+    info = facts['probe']
     effective=technical.get('effective_bit_depth')
     require(effective and info['declared_bit_depth'] and effective<=info['declared_bit_depth'] and info['sample_rate']==technical['sample_rate'] and info['channels']==technical['channels'],'Permanent source parameters changed')
     src={**info,'family':technical['format_family'],'effective_bit_depth':effective,'path':str(source)}
@@ -244,7 +293,8 @@ def build(source,out,technical,profile,tag_plan,work,policy,analysis_mode,*,stag
         with output_metadata.private_edit(out, created, stage_inode) as pinned:
             output_metadata.write(pinned, tag_plan)
             edited = pinned.stat()
-    evidence=verify_audio(source,out,src,plan,'ffmpeg','ffprobe',work)
+    with timing.measure('verification') if timing else nullcontext():
+        evidence=verify_audio(source,out,src,plan,'ffmpeg','ffprobe',work,facts=facts,timing=timing)
     require(output_metadata.matches(out,tag_plan),'Publication portable metadata read-back failed')
     evidence['text_fields_verified']=len(desired)
     return {'technical':{**evidence['probe'],'format_family':plan['codec'],'effective_bit_depth':plan['bit_depth'],

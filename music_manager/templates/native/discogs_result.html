@@ -2,6 +2,7 @@
 {% elif release %}
 <h3 class="h5">{{ artist }} — {{ release.title }} · {{ release.country }} {{ release.year }}</h3>
 <p>Discogs release #{{ release.id }} · <a href="https://www.discogs.com/release/{{ release.id }}" target="_blank" rel="noopener noreferrer">Data provided by Discogs.</a></p>
+<p>Original file · {{ source.title|default:"Unknown title" }} · Disc {{ source.disc|default:"?" }} · Track {{ source.position|default:"?" }} · Duration {{ source.duration|default:"unknown" }}{% if source.duration %} ms{% endif %}. Position comparison requires both tags and unambiguous numeric slots. Time differences are absolute. These comparisons are advisory.</p>
 {% if editions %}
 {% if not aligned %}<p class="alert alert-warning">At least one edition has different counts, positions or layouts, or uses nonnumeric labels. Unaligned columns follow listed order only. Check sides, discs and bonus tracks manually.</p>
 {% elif agreement %}<p class="alert alert-info">All listed titles agree with MusicBrainz release {{ agreement }}. Check edition details before approving. Title agreement alone cannot establish identity.</p>
@@ -9,12 +10,14 @@
 {% endif %}
 <div class="table-responsive"><table class="table align-middle"><thead><tr>
 <th scope="col">Discogs · {{ tracks|length }} tracks<div>Label: {{ release.labels|default:'Unknown' }} · Catalog: {{ release.catalog|default:'Unknown' }} · Barcode: {{ release.barcodes|default:'Unknown' }}</div></th>
+<th scope="col">Compared with the original file</th>
 {% for edition in editions %}<th scope="col">MusicBrainz {{ forloop.counter }} · {{ edition.title }} {{ edition.country }} {{ edition.date }}
 <div><a href="#mb-{{ edition.id }}">Candidate {{ edition.id|slice:":8" }}</a> · <a href="https://musicbrainz.org/release/{{ edition.id }}" target="_blank" rel="noreferrer">Release</a></div>
 <div>Label: {{ edition.labels|default:'Unknown' }} · Catalog: {{ edition.catalog|default:'Unknown' }} · Barcode: {{ edition.barcodes|default:'Unknown' }}</div>
 {% if edition.aligned %}{{ edition.matches }}/{{ tracks|length }} titles match · {{ edition.duration_matches }}/{{ edition.timed }} measured durations within 2 seconds (advisory){% else %}{{ edition.tracks|length }} tracks; positions not aligned{% endif %}</th>{% endfor %}
 </tr></thead><tbody>{% for row in rows %}<tr>
 <td>{% if row.reference %}{{ row.reference.position }} · {{ row.reference.title|default:"Unknown" }} {{ row.reference.duration }}{% else %}—{% endif %}</td>
+<td>{% if row.reference %}Title · {{ row.reference.local_title }}<br>Position · {{ row.reference.local_position }}<br>Time difference · {% if row.reference.local_delta != None %}{{ row.reference.local_delta }} ms{% else %}Unknown{% endif %}{% else %}—{% endif %}</td>
 {% for cell in row.cells %}<td{% if cell.status == 'Different' %} class="table-warning"{% endif %}>{% if cell.track %}{{ cell.track.disc }}.{{ cell.track.number }} · {{ cell.track.title|default:"Unknown" }} <strong>{{ cell.status }}</strong>{% else %}—{% endif %}</td>{% endfor %}
 </tr>{% endfor %}</tbody></table></div>
 {% else %}

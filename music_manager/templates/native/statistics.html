@@ -134,11 +134,11 @@
     {% else %}<p>No identification history yet. Rates will appear after the first tracked job.</p>{% endif %}
     <div class="se-grid">{% for key,counts in life.breakdown.items %}{% if counts %}
     <section><h3>{% if key == 'job__kind' %}Source{% else %}{{ key|capfirst }}{% endif %}</h3>
-    <dl class="rd-facts">{% for label,count in counts.items %}<dt>{{ label }}</dt><dd>{{ count }}</dd>{% endfor %}</dl></section>
+    <dl class="rd-facts">{% for label,count in counts.items %}<dt>{% if key == 'profile' and label == 'best_match' %}Best match{% else %}{{ label }}{% endif %}</dt><dd>{{ count }}</dd>{% endfor %}</dl></section>
     {% endif %}{% endfor %}</div></details>{% endif %}{% endwith %}
     <details class="detail-panel"><summary>Compare profiles on recent proposals</summary>
     <p>Uses saved proposals from up to 500 recent first decisions with current settings. Searches, assignments and tracklists stay fixed. Other safeguards still apply. These estimates cannot predict actual approvals.</p>
-    <p>Unavailable decisions had no proposal or lack complete historical inputs. They are excluded from the comparison.</p>
+    <p>Best match can choose between releases. This comparison excludes that preset, selections made by its additional rules, missing proposals and incomplete historical inputs. <a href="{% url 'catalog' %}?decision=inferred">Inspect Automatic · Edition inferred</a>.</p>
     <div class="table-responsive"><table class="table se-table"><thead><tr><th>Profile</th><th>Proposals compared</th><th>Reviews that pass profile checks</th><th>Automatic placements that need review</th><th>Unavailable</th></tr></thead>
     <tbody>{% for label,counts in profile_estimates.items %}<tr><th scope="row">{{ label }}</th><td>{{ counts.0 }}</td><td>{{ counts.1 }}</td><td>{{ counts.2 }}</td><td>{{ counts.3 }}</td></tr>{% endfor %}</tbody></table></div></details>
     {% if stats.identification.tracked %}<p>{{ stats.identification.revised }} of {{ stats.identification.tracked }} tracked automatic placements later received a different staff-approved track on the same job. Catalog edits and separate jobs are excluded. This does not measure overall accuracy.</p>{% endif %}

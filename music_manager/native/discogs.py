@@ -192,14 +192,62 @@ def compare(data, editions):
             data['agreement'] = best['id']
 
 
+def local_comparison(data, analysis):
+    """Transient measurements against this review's original source, never edited search fields."""
+    from .review_comparison import visible_tags
+    tags = visible_tags(analysis)
+
+    def single(key):
+        values = tags.get(key,[])
+        return text(values[0]) if len(values)==1 else ''
+
+    def number(value):
+        match = re.fullmatch(r'([0-9]{1,5})(?:/[0-9]{1,5})?',value)
+        return int(match[1]) if match else None
+
+    title = single('title')
+    disc, position = number(single('discnumber')), number(single('tracknumber'))
+    length = (analysis.get('technical') or {}).get('duration_ms')
+    data['source'] = dict(title=title,disc=disc,position=position,
+                          duration=length if type(length) is int and length>0 else None)
+    numbers = [re.fullmatch(r'(?:(\d{1,4})[-.])?(\d{1,5})',t['position'],re.ASCII) for t in data['tracks']]
+    slots = [(int(m[1] or 1),int(m[2])) if m else None for m in numbers]
+    simple = (data['simple'] and all(slot and min(slot)>0 for slot in slots)
+              and len(set(slots))==len(slots) and len({bool(m[1]) for m in numbers})==1)
+    for track, slot in zip(data['tracks'],slots):
+        track['local_title'] = ('Unknown' if not title or not track['title'] else
+                                'Match' if normalized(title)==normalized(track['title']) else 'Different')
+        track['local_position'] = ('Unknown' if not simple or not position or not disc else
+                                   'Match' if (disc,position)==slot else 'Different')
+        stamp = re.fullmatch(r'(\d{1,4}):([0-5]\d)',track['duration'],re.ASCII)
+        track['local_delta'] = None
+        if stamp and data['source']['duration']:
+            milliseconds = (int(stamp[1])*60+int(stamp[2]))*1000
+            if milliseconds:
+                track['local_delta'] = abs(milliseconds-length)
+
+
+SEARCHES = {'album':('artist','album'), 'song':('track_artist','track'),
+            'album_track':('album','track'), 'release':('album',), 'barcode':('barcode',)}
+
+
 def build(post, config, review):
     if post.get('action') == 'search':
-        artist, album = text(post.get('artist')), text(post.get('album'))
+        keys = SEARCHES.get(post.get('mode','album'))
         page = int(post.get('page', '1'))
-        if not artist or not album or max(len(artist),len(album)) > 200 or not 1 <= page <= 999999:
-            raise Notice('Enter a public artist and album title, up to 200 characters each.')
-        query = urlencode(dict(type='release', artist=artist, release_title=album, page=page, per_page=10))
-        return lookup(config, '/database/search?' + query, None, page)
+        if not keys or not 1 <= page <= 999999:
+            raise Notice('Choose a search method and a valid page.')
+        params = dict(type='release', page=page, per_page=10)
+        for key in keys:
+            value = text(post.get(key))
+            if not value or len(value)>200:
+                raise Notice('Fill in the selected search fields with public music information, up to 200 characters each.')
+            if key=='barcode':
+                value = re.sub('[ -]', '', value)
+                if not re.fullmatch('[0-9]{8,14}',value):
+                    raise Notice('Enter a barcode with 8 to 14 digits.')
+            params[{'album':'release_title','track_artist':'artist'}.get(key,key)] = value
+        return lookup(config, '/database/search?' + urlencode(params), None, page)
     if post.get('action') != 'compare':
         raise Notice('Choose Search or Compare.')
     release = identifier(post.get('release'))
@@ -207,6 +255,8 @@ def build(post, config, review):
     data = lookup(config, '/releases/' + release, release, None)
     editions = [edition(config, review, rid) for rid in ids]
     compare(data, editions)
+    from .diagnostics import review_inputs
+    local_comparison(data, review_inputs(review)[0])
     return data
 
 
@@ -236,7 +286,7 @@ def preview(request, pk):
         data = {'error': 'A provider requested a delay. See System for the next request time.'}
     except (ValueError, OSError, HTTPException, KeyError, AttributeError, TypeError, OverflowError):
         data = {'error': 'Check the release IDs and provider status. No decision was made.'}
-    if blocked() or not Review.objects.filter(pk=pk, state='pending').exists():
+    if blocked() or not Review.objects.filter(pk=pk, state='pending',updated_at=review.updated_at).exists():
         return reviews.conflict('Review changed')
     response = render(request, 'native/discogs_result.html', data)
     response['X-Music-Comparison'] = 'discogs'

@@ -11,6 +11,7 @@ from django.db import connections
 
 from ..wsgi import application as django_http
 from .realtime import Hub
+from . import cover_metrics
 
 log = logging.getLogger('gunicorn.error')
 
@@ -19,18 +20,25 @@ class Admission:
     """Bound the waiting room as well as the synchronous request workers."""
 
     def __init__(self, workers, waiting, name):
+        self.name = name
         self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
         self.slots = asyncio.Semaphore(workers)
         self.limit = threading.BoundedSemaphore(workers + waiting)
 
     async def dispatch(self, scope, receive, send):
+        if self.name=='cover':
+            cover_metrics.count('requested')
         if not self.limit.acquire(blocking=False):
-            return await busy(send)
+            if self.name=='cover':
+                cover_metrics.count('busy_full')
+            return await busy(send, self.name)
         try:
             await asyncio.wait_for(self.slots.acquire(), timeout=1.5)
         except TimeoutError:
+            if self.name=='cover':
+                cover_metrics.count('busy_timeout')
             self.limit.release()
-            return await busy(send)
+            return await busy(send, self.name)
         except BaseException:
             self.limit.release()
             raise
@@ -57,7 +65,8 @@ class Admission:
             cancelled.set()
 
 
-async def busy(send):
+async def busy(send, lane):
+    log.warning('http_response status=503 admission_busy lane=%s', lane)
     await send({'type':'http.response.start', 'status':503,
                 'headers':[(b'content-type', b'text/plain; charset=utf-8'),
                            (b'cache-control', b'no-store'), (b'retry-after', b'3')]})
@@ -86,6 +95,8 @@ def long_request(scope):
 # Readiness runs through the same bounded Django path as interactive controls.
 interactive = Admission(4, 32, 'http')
 transfers = Admission(2, 4, 'transfer')
+# A gallery must neither displace streaming transfers nor wait behind them.
+covers = Admission(2, 8, 'cover')
 hub = Hub()
 
 
@@ -205,6 +216,8 @@ def serve_http(scope, receive, send, loop, cancelled):
         quiet = scope['method'] in ('GET','HEAD') and (
             scope['path'] in ('/workers/counts/', '/workers/chrome/', '/healthz/') or
             (b'x-trackloom-live', b'1') in scope['headers'])
+        if status>=400 and scope['path'].endswith('/cover/'):
+            cover_metrics.count('http_error')
         if status >= 400 or not quiet:
             log.info('http_response status=%d duration_us=%d', status, int((monotonic()-start)*1000000))
 
@@ -215,5 +228,10 @@ async def application(scope, receive, send):
     elif scope['type'] == 'websocket':
         await hub.connect(scope, receive, send)
     elif scope['type'] == 'http':
-        lane = transfers if long_request(scope) else interactive
+        path = scope['path']
+        if (scope['method'] in ('GET','HEAD') and path.startswith('/albums/')
+                and path.endswith('/cover/') and path.count('/')==4):
+            lane = covers
+        else:
+            lane = transfers if long_request(scope) else interactive
         await lane.dispatch(scope, receive, send)

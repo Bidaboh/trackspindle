@@ -3,13 +3,14 @@
 METHODS = {
     'IDENTIFY_WATCH': (True, 'Flag new evidence for pending identities', 'Mark affected pending identities when related evidence becomes available. No media changes.'),
     'IDENTIFY_WATCH_PROVIDER': (True, 'Watch provider recovery', 'Flag cases affected by a temporary outage when the provider returns.'),
-    'IDENTIFY_WATCH_ALBUM': (True, 'Watch related albums', 'Flag relevant new album placements and local editions.'),
+    'IDENTIFY_WATCH_ALBUM': (True, 'Watch related albums', 'Flag relevant new album placements and local editions. With automatic reconsideration enabled, Best match can also recheck a pending position after album completion or a matching copy after edition regrouping. A new comparison can retain a file automatically.'),
     'IDENTIFY_WATCH_RULES': (True, 'Watch approved suggestions', 'Flag new scoped suggestions and recording links.'),
     'IDENTIFY_WATCH_RETRY': (False, 'Automatically reconsider pending identities', 'Opt in to ordinary processing of changed pending identities. Can result in automatic placement and normal media retention. At most one automatic retry per source job. Approvals and dismissals stay protected.'),
     'IDENTIFY_CATALOG': (True, 'Search established placements', 'Compare known tracklists, including confirmed local editions. Automatic matches require independent recording and edition support.'),
     'IDENTIFY_SECTIONS': (True, 'Compare audio sections', 'With local similarity enabled, compare short tracks or the start, middle and end. Extra decoding takes time. Edge silence affects suggestions only.'),
-    'IDENTIFY_SECOND_PASS': (True, 'Reconsider after related tracks', 'When nearby jobs are still processing, allow one extra identification pass before opening a review. Wait up to five minutes of scheduled delay. Standard MusicBrainz discovery and folder hints must be enabled.'),
-    'IDENTIFY_PROFILE': ('balanced', 'Identification profile', 'Balanced and Permissive can use independently confirmed album tracks for shared recordings, equivalent same-country editions and corroborated remix, credit or subtitle differences. Recording, edition and position checks still apply. Strict also requires corroboration, filename agreement and a clear lead. Permissive widens suggestions only. Review everything requires human identity and quality decisions. Custom uses the additional limits below. All profiles respect disabled methods and saved tolerances.'),
+    'IDENTIFY_SEARCH_EFFORT': ('standard', 'Release search effort', 'For broad MusicBrainz fallback searches, Standard budgets 64 release comparisons and Thorough budgets 192. Best match can stop earlier when a broad search stops finding plausible placements. A small final set can finish in one extra pass. Exhaustive allows up to 48 continuations within 90 minutes. Unresolved placements go to review. Longer searches use more provider time. This setting leaves your identification profile unchanged.'),
+    'IDENTIFY_SECOND_PASS': (True, 'Reconsider after related tracks', 'When nearby jobs are still processing, allow one extra identification pass before opening a review. Wait up to five minutes of scheduled delay. Standard MusicBrainz discovery and folder hints must be enabled for sibling waits. Best match can also resume a progressing release search without folder hints, subject to the selected search effort.'),
+    'IDENTIFY_PROFILE': ('balanced', 'Identification profile', 'Balanced uses independent album evidence to resolve some shared recordings and minor edition or credit differences. Permissive widens suggestions only. Best match starts with Balanced and can automatically resolve minor differences, including a compatible edition when the original release is uncertain. Matching copies count once. Best match can compare identical audio against an occupied position and use the surrounding tracklist to distinguish editions, remasters and score credits. Exact IDs, unique audio and supporting tracks can correct a one-place numbering error. Unresolved performances or competing recordings at the same position still need review. After import, Best match can regroup inferred placements into a more complete edition with the same recordings and positions. Use Send back to review on the file page to correct a placement. Strict requires corroboration, filename agreement and a clear lead. Review everything requires human identity and quality decisions. Custom adds the limits below.'),
     'IDENTIFY_SIDECARS': (True, 'Local disc and playlist hints', 'Read bounded CUE, playlist and extraction log evidence beside the original file. Never open referenced files.'),
     'IDENTIFY_REQUIRE_RECORDING': (False, 'Custom · require recording support', 'Require independent recording evidence even if edition and position agree.'),
     'IDENTIFY_REQUIRE_EDITION': (False, 'Custom · require edition support', 'Require edition evidence even when the audio matches.'),
@@ -26,7 +27,7 @@ METHODS = {
     'IDENTIFY_FILENAME_HINTS': (True, 'Filename and folder hints', 'Use filenames and parent folders to fill search gaps and flag differences during discovery. Original evidence stays available.'),
     'IDENTIFY_ACOUSTID': (True, 'AcoustID lookup', 'Allow background fingerprint requests with your configured credential. Turning this off also excludes saved AcoustID hits from automatic discovery.'),
     'IDENTIFY_ACOUSTID_MIN': (80, 'Minimum AcoustID score (%)', '50–100. Only recording hits at or above this score can seed MusicBrainz discovery. This score does not establish a release.'),
-    'IDENTIFY_DURATION_MS': (2000, 'Maximum duration difference (ms)', '0–5000. Applies to provider placement and exact PCM. Above 2000 ms only corroborated provider IDs can use the extra tolerance. Exact PCM and text matches stay capped at 2000 ms. Identical bytes are unaffected.'),
+    'IDENTIFY_DURATION_MS': (2000, 'Maximum duration difference (ms)', '0–5000. Above 2000 ms only corroborated provider IDs can use the extra tolerance. Exact PCM and text matches stay capped at 2000 ms. Identical bytes are unaffected. With a limit of at least 2000 ms, Best match can accept an MP3 up to 2500 ms apart when recording, release and track IDs, album codes and other tracks agree.'),
     'IDENTIFY_FILENAME_REVIEW': (False, 'Require review for filename conflicts', 'When filename hints are enabled, send automatic MusicBrainz matches with filename discrepancies to review.'),
 }
 ACTIONS = {
@@ -42,8 +43,9 @@ RANGES = {'IDENTIFY_CORROBORATION': (0,3), 'IDENTIFY_COVERAGE': (0,100),
           'IDENTIFY_DURATION_MS': (0, 5000)}
 QUALITY = {'review': 'Send to review', 'playback_only': 'Approve playback only'}
 CHOICES = {
+    'IDENTIFY_SEARCH_EFFORT': {'standard':'Standard','thorough':'Thorough','exhaustive':'Exhaustive'},
     'IDENTIFY_PROFILE': {'strict':'Strict','balanced':'Balanced','permissive':'Permissive',
-                         'review':'Review everything','custom':'Custom'},
+                         'best_match':'Best match','review':'Review everything','custom':'Custom'},
     'IDENTIFY_MUSICBRAINZ': {'standard': 'Standard discovery and matching',
         'ids': 'Only look up embedded release IDs', 'suggest': 'Search for suggestions only',
         'off': 'Disable background MusicBrainz lookup'},
@@ -303,18 +305,21 @@ def source_path_conflict(option, data):
     return bool(fields)
 
 
+BALANCED_PROFILES = ('balanced', 'permissive', 'best_match')
+
+
 def review_reason(policy, option, data, summary):
     profile = policy['IDENTIFY_PROFILE']
     if profile=='review':
         return 'Review everything requires a manual placement'
-    if option.get('domestic_equivalent') and profile not in ('balanced','permissive'):
+    if option.get('domestic_equivalent') and profile not in BALANCED_PROFILES:
         return 'This profile requires review of equivalent editions in the same country'
-    if (option.get('whole_release_total') or option.get('single_without_hit') or option.get('short_track_exact')) and profile not in ('balanced','permissive'):
+    if (option.get('whole_release_total') or option.get('single_without_hit') or option.get('short_track_exact')) and profile not in BALANCED_PROFILES:
         return 'This profile requires review of the corroborated placement'
-    if (option.get('remix_exception') or option.get('structured_version_exception')) and profile not in ('balanced', 'permissive'):
+    if (option.get('remix_exception') or option.get('structured_version_exception')) and profile not in BALANCED_PROFILES:
         return 'This profile requires matching remix descriptions'
     if option.get('isrc_set_match'):
-        if profile not in ('balanced', 'permissive'):
+        if profile not in BALANCED_PROFILES:
             return 'This profile requires review of multiple ISRCs'
         if not (option.get('isrc_corroborated') or option.get('shared_resolution') or option.get('short_track_exact')):
             if option.get('acoustic_block'):
@@ -329,9 +334,9 @@ def review_reason(policy, option, data, summary):
     if (not option.get('local_track_id') and option.get('acoustic_class') in ('Shared','Dominant')
             and not option.get('shared_resolution')):
         return option.get('acoustic_block') or 'Multiple acoustic recordings qualify. Compare the unresolved alternatives.'
-    if (option.get('album_member_exception') or option.get('album_hint_colon')) and profile not in ('balanced','permissive'):
+    if (option.get('album_member_exception') or option.get('album_hint_colon')) and profile not in BALANCED_PROFILES:
         return 'This profile requires matching album credits and descriptions'
-    if option.get('credit_exception') == 'partial' and profile not in ('balanced', 'permissive'):
+    if option.get('credit_exception') == 'partial' and profile not in BALANCED_PROFILES:
         return 'This profile requires complete track artist credits'
     if profile == 'strict' and option.get('incomplete_artist_ids'):
         return 'Strict identification requires complete track artist identifiers'

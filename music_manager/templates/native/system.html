@@ -75,13 +75,16 @@
 <section class="detail-panel"><h2>Pending and conflicting file operations</h2>
 {% if conflict %}<p class="alert alert-warning"><strong>Destination conflict recorded.</strong> Earlier changes may remain. Open the affected job and compare its operation history with the destination before retrying. Preserve unknown files and recovery copies.</p>
 {% elif outstanding %}<p class="alert alert-info"><strong>File work remains open.</strong> A worker may still be active. Check its job before intervening. Pause and let active work finish before manual recovery.</p>{% endif %}<div class="table-responsive"><table class="table"><thead><tr><th>Job</th><th>Destination</th><th>Status / recovery</th></tr></thead><tbody>{% for o in page %}<tr><td><a href="{% url 'job' o.job_id %}">{{ o.job_id }}</a></td><td class="text-break">{{ o.destination }}{% if o.details.relocation_approved %}<p>Previous: {{ o.details.old_directory }}</p>{% endif %}</td><td>{% include 'native/status_badge.html' with state=o.state only %}
-{% if o.details.manifest and user.is_staff %}
+{% if o.details.manifest and user.is_staff or o.details.kind == 'review_withdrawal' and user.is_staff %}
 <form method="post" action="{% url 'inspect-publication' o.pk %}">{% csrf_token %}
 <button type="submit" class="dashboard-button">Inspect publication</button>
 <small class="d-block">Reads album files to compare their hashes. Large albums may take time.</small>
 </form>
 {% endif %}
-<details><summary>Recovery options</summary><p>Pause and drain first. Preserve unknown contents and investigate any uncertain installation before retrying or cancelling. Cancellation releases only an unused or safely rolled-back intent. Previous known bytes can be restored only to a vacant original path. Unknown files and staged audio are preserved.</p>{% if o.intent_revision %}<form data-confirm method="post" action="{% url 'cancel-operation' o.pk %}">{% csrf_token %}<input type="hidden" name="action" value="cancel"><input type="hidden" name="intent" value="{{ o.intent_revision }}"><button class="dashboard-button dashboard-button-danger">Cancel file intent</button></form>{% endif %}</details></td></tr>{% empty %}<tr><td colspan="3">None.</td></tr>{% endfor %}</tbody></table></div> </section>{% endif %}
+{% if o.details.kind == 'review_withdrawal' %}
+<p>Share withdrawal for a returned placement. Preserve the original and recovery copy. After resolving any reported problem, open the job to retry.</p>
+{% else %}
+<details><summary>Recovery options</summary><p>Pause and drain first. Preserve unknown contents and investigate any uncertain installation before retrying or cancelling. Cancellation releases only an unused or safely rolled-back intent. Previous known bytes can be restored only to a vacant original path. Unknown files and staged audio are preserved.</p>{% if o.intent_revision %}<form data-confirm method="post" action="{% url 'cancel-operation' o.pk %}">{% csrf_token %}<input type="hidden" name="action" value="cancel"><input type="hidden" name="intent" value="{{ o.intent_revision }}"><button class="dashboard-button dashboard-button-danger">Cancel file intent</button></form>{% endif %}</details>{% endif %}</td></tr>{% empty %}<tr><td colspan="3">None.</td></tr>{% endfor %}</tbody></table></div> </section>{% endif %}
 {% include 'native/library_pager.html' %}
 {% else %}
 <div id="system-readout">

@@ -30,6 +30,12 @@ def accepted(provider, data):
             and isinstance(data['results'].get('check'), dict))
 
 
+def check_user_key(data):
+    from .acoustid import rejection_category
+    if isinstance(data, dict) and rejection_category(data) == 'user_key_required':
+        raise ValidationError('AcoustID requires a user key. Copy your user key into the AcoustID user key field and check again.', code='user_key_required')
+
+
 @sensitive_variables()
 def check(provider, value, user_key):
     host, path, interval = TARGETS[provider]
@@ -60,6 +66,12 @@ def check(provider, value, user_key):
             code = response.status
             if code != 200:
                 providers.http_status(provider, code, response.getheader('Retry-After'), endpoint='credential')
+                if provider == 'acoustid' and code in (400, 401, 403):
+                    try:
+                        error = json.loads(response.read(MAX_BYTES + 1))
+                    except (ValueError, RecursionError, HTTPException, OSError):
+                        error = None
+                    check_user_key(error)
                 if code in (401, 403):
                     raise ValidationError('Authorization denied. Check the credential and account permissions.', code='denied')
                 if code == 400 and provider == 'acoustid':
@@ -69,6 +81,10 @@ def check(provider, value, user_key):
             if len(raw) > MAX_BYTES:
                 raise ValueError
             data = json.loads(raw.decode('utf-8'))
+            if provider == 'acoustid' and isinstance(data, dict) and data.get('error'):
+                providers.observe(provider, 'authorization unconfirmed', endpoint='credential')
+                check_user_key(data)
+                raise ValidationError('AcoustID rejected these credentials. Check both keys.', code='denied')
             if not accepted(provider, data):
                 raise ValueError
     except providers.ProviderWait:

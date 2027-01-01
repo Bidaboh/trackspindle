@@ -280,7 +280,7 @@ def resolved(track,asset,policy,derivative=False,marker=None,totals=None,reasons
 
 
 def plan(track,asset,inventory,output,family=None,policy=None,derivative=False,marker=None,totals=None,
-         path=None,candidates=(),analysis_mode=None,measured=None,album=None):
+         path=None,candidates=(),analysis_mode=None,measured=None,album=None,source_pictures=None):
     policy=policy or metadata_policy.for_output(output)
     family=family or inventory.family
     reasons={}
@@ -455,7 +455,7 @@ def plan(track,asset,inventory,output,family=None,policy=None,derivative=False,m
     result={'unknown_local_credit':bool(track.edition.local_state and not track.provenance.get('track_artist_credit')),
             'tags':tags,'report':report,'manual_fields':[f.field for f in selected if f.manual and (not derivative or not f.asset_id)]}
     if path is not None:
-        pictures,art_report=embedded_art.plan(path,policy,family,candidates,inventory)
+        pictures,art_report=embedded_art.plan(path,policy,family,candidates,inventory,raw=source_pictures)
         result['pictures']=pictures
         report['artwork']=art_report
     report['field_reasons']=reasons

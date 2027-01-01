@@ -82,6 +82,7 @@ class Edition(models.Model):
     added_at = models.DateTimeField(null=True, blank=True, default=timezone.now, editable=False)
     added_at_inferred = models.BooleanField(default=False, editable=False)
     publication_dirty = models.BooleanField(default=True, db_index=True)
+    artwork_search = models.JSONField(default=dict, blank=True)
     artwork_retry_at = models.DateTimeField(null=True,blank=True,db_index=True)
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     album = models.ForeignKey('native.album', on_delete=models.PROTECT)
@@ -681,7 +682,7 @@ class ApprovedAssociation(models.Model):
 class IdentificationOutcome(models.Model):
     """First completed automatic decision per source job, before human intervention."""
     job = models.OneToOneField(Job, primary_key=True, on_delete=models.CASCADE)
-    route = models.CharField(max_length=48)
+    route = models.TextField()
     reason = models.CharField(max_length=96, blank=True)
     second_pass = models.BooleanField(default=False)
     family = models.CharField(max_length=32)
@@ -812,3 +813,36 @@ class IdentificationEvidenceLink(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=['hypothesis','evidence','relation'],
                                                name='native_hypothesis_observation')]
+
+
+class PlacementReturn(models.Model):
+    """A rejected file generation stays detached until explicitly restored."""
+    review = models.ForeignKey(Review, on_delete=models.PROTECT)
+    track = models.ForeignKey(Track, on_delete=models.PROTECT)
+    location = models.ForeignKey(Location, on_delete=models.PROTECT)
+    generation = models.PositiveBigIntegerField()
+    asset = models.ForeignKey(AudioAsset, on_delete=models.PROTECT)
+    restored_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['location','generation'],
+                                    condition=models.Q(restored_at=None),
+                                    name='native_detached_generation')]
+        indexes = [models.Index(fields=['asset','track'],condition=models.Q(restored_at=None),
+                                name='native_disputed_placement')]
+
+
+class BestMatchPlacement(models.Model):
+    """Current source of dependent placements. Historical decisions live in Evidence."""
+    asset = models.ForeignKey(AudioAsset, on_delete=models.PROTECT)
+    track = models.ForeignKey(Track, on_delete=models.PROTECT)
+    job = models.ForeignKey(Job, on_delete=models.PROTECT)
+    inferred = models.BooleanField(default=False)
+    explanation = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['asset','track'],name='native_best_match_asset_track')]
+        indexes = [models.Index(fields=['track','asset'],condition=models.Q(inferred=True),
+                                name='native_best_match_inferred')]

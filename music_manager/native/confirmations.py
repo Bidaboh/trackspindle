@@ -30,6 +30,7 @@ PROTECTIONS = {
     'ACKNOWLEDGE': 'The execution result, files and ownership remain unchanged. No job will be queued.',
     'CANCEL': 'Installed files and conflicting destinations remain protected.',
     'WITHDRAW': 'The conflicting catalog entry stays unchanged. Both album versions are preserved.',
+    'ADOPT': 'No media will be written, moved or deleted. Adoption grants no permission to replace files or release recovery copies.',
     'CANCEL JOB': 'Media, staged files and job history stay intact.',
     'DEFER': 'The existing file stays in place. Its identity remains unresolved.',
     'UPDATE': 'Adopted files stay read-only. Previous managed bytes remain available for recovery.',
@@ -57,6 +58,10 @@ def action_for(request):
     if name not in ACTIONS and name not in ('backup-restore', 'publish-album', 'metadata-facts', 'artwork-review'):
         return None
     action = request.POST.get('action')
+    if name == 'cancel-operation' and action == 'adopt':
+        return ('ADOPT', 'Adopt verified tracks as read-only',
+                'Register the verified tracks in place and close this file operation. The job stays blocked. '
+                'A separate staff retry is needed to evaluate whether the existing album satisfies this profile.')
     if name == 'cancel-operation' and action == 'withdraw':
         return ('WITHDRAW', 'Roll back unregistered album',
                 'Move the verified album back to its recorded staging folder and cancel this installation. '
@@ -399,7 +404,7 @@ class ConfirmationMiddleware:
         response = render(request, 'native/action_confirm.html', {
             'title': title, 'effect': effect, 'fields': fields, 'choices': visible,
             'status_url': status_url(request), 'protection': PROTECTIONS.get(code), 'restore_review': code == 'RESTORE',
-            'prior_preview': code in ('RESTORE', 'RELOCATE', 'COPY PROFILE', 'ACKNOWLEDGE'),
+            'prior_preview': code in ('RESTORE', 'RELOCATE', 'COPY PROFILE', 'ACKNOWLEDGE', 'ADOPT'),
             'danger': code in ('WITHDRAW', 'REMOVE', 'RESTORE', 'MERGE', 'CHANGE ACCESS'),
             'full_review': code in ('MERGE', 'RESTORE', 'RELOCATE', 'COPY PROFILE', 'START REQUEST'),
             'action_label': 'Merge identities' if code == 'MERGE' else title,

@@ -377,7 +377,7 @@ def shared_placement(option, summary, tags, config):
         return False
     if (not proof.get('resolved') or proof.get('target') != option['recording_id']
             or proof.get('track') != option['track_id'] or proof.get('release') != option['release_id']
-            or config.get('IDENTIFY_PROFILE') not in ('balanced','permissive')
+            or config.get('IDENTIFY_PROFILE') not in ('balanced','permissive','best_match')
             or summary.get('incomplete') or summary.get('context_limited') or summary.get('conflicts')
             or not option.get('isrc_set_match') or not option.get('eligible') or not compatible(option)
             or option.get('context_only') or option.get('manual_lookup') or option.get('recording_fallback')
@@ -457,7 +457,7 @@ def descriptive_field(option, tags):
 
 def descriptive_route(option, tags, summary, codes, config):
     field = descriptive_field(option, tags)
-    if (not field or config.get('IDENTIFY_PROFILE') not in ('balanced', 'permissive')
+    if (not field or config.get('IDENTIFY_PROFILE') not in ('balanced', 'permissive', 'best_match')
             or not all(option.get(k) for k in ('edition_match', 'recording_match',
                         'placement_match', 'unique_acoustic', 'joint_assignment'))
             or field == 'album' and option.get('title_relation') != 'same'
@@ -495,7 +495,7 @@ def description_hint(field, hint, option, tags):
 def verified_album_member(option, tags, summary, config, hints):
     """A partial album credit cannot establish a recording or edition."""
     if (not option.get('album_member') or option.get('mismatches') != ['albumartist']
-            or config.get('IDENTIFY_PROFILE') not in ('balanced', 'permissive')
+            or config.get('IDENTIFY_PROFILE') not in ('balanced', 'permissive', 'best_match')
             or config.get('IDENTIFY_MUSICBRAINZ') != 'standard'
             or not config.get('IDENTIFY_ACOUSTID') or not option.get('unique_acoustic')
             or not compatible(dict(option, mismatches=[]))
@@ -534,7 +534,7 @@ def verified_credit(option, tags, summary, config, hints):
     status = credit.get('status')
     if status not in ('partial', 'equivalent') or option['mismatches'] != ['artist']:
         return False
-    if status == 'partial' and config.get('IDENTIFY_PROFILE') not in ('balanced','permissive'):
+    if status == 'partial' and config.get('IDENTIFY_PROFILE') not in ('balanced','permissive','best_match'):
         return False
     if (not compatible(dict(option, mismatches=[])) or option.get('manual_lookup')
             or option.get('context_only') or option.get('recording_fallback')
@@ -571,7 +571,7 @@ def explicit_recording(tags, recording_id):
 
 def verified_remix(option, tags, summary, config):
     """Resolve only the provider's release-track versus recording wording."""
-    if (config.get('IDENTIFY_PROFILE', 'balanced') not in ('balanced', 'permissive')
+    if (config.get('IDENTIFY_PROFILE', 'balanced') not in ('balanced', 'permissive', 'best_match')
             or option.get('version_sources') != ['recording']
             or option.get('title_relation') != 'version difference'
             or not (option.get('remix_alias') or
@@ -615,7 +615,7 @@ def verified_structured_version(option, tags, summary, config):
     recording_title=option.get('version_recording_title')
     proof=wording_proof(track_title,recording_title)
     if (not proof or option.get('structured_version_proof')!=proof
-            or config.get('IDENTIFY_PROFILE') not in ('balanced','permissive')
+            or config.get('IDENTIFY_PROFILE') not in ('balanced','permissive','best_match')
             or config.get('IDENTIFY_MUSICBRAINZ','standard')!='standard'
             or option.get('version_sources')!=['recording']
             or option.get('original_title_relation',option.get('title_relation'))!='version difference'
@@ -650,7 +650,7 @@ def short_track_slot(config, data, release, *, summary=None):
     from . import acoustid, edition_evidence
     tags = data['tags']
     duration = data['technical'].get('duration_ms')
-    if (config.get('IDENTIFY_PROFILE') not in ('balanced','permissive')
+    if (config.get('IDENTIFY_PROFILE') not in ('balanced','permissive','best_match')
             or config.get('IDENTIFY_MUSICBRAINZ')!='standard' or not config.get('IDENTIFY_ACOUSTID')
             or (data.get('acoustid') or {}).get('status')!='too_short'
             or acoustid.evidence(data.get('acoustid'))['scores']
@@ -722,7 +722,7 @@ def single_without_hit(option, tags, config, summary):
     from .edition_evidence import compatible_dates
     codes = option['identifiers']
     date = tags.get('date') or []
-    return (config.get('IDENTIFY_PROFILE') in ('balanced','permissive')
+    return (config.get('IDENTIFY_PROFILE') in ('balanced','permissive','best_match')
             and config.get('IDENTIFY_MUSICBRAINZ') == 'standard' and config.get('IDENTIFY_ACOUSTID')
             and not any(summary.get(k) for k in ('incomplete','conflicts','context_limited'))
             and option.get('confirmed_single') and option.get('acoustic_class') == 'Unavailable' and compatible(option)
@@ -763,7 +763,7 @@ def total_scope(tags, medium, release):
 def supported_total(option, tags, config, report, summary):
     """Only a fully pinned placement can distinguish album count from disc count."""
     if (option.get('total_scope') != 'whole_release' or not report
-            or config.get('IDENTIFY_PROFILE') not in ('balanced','permissive')
+            or config.get('IDENTIFY_PROFILE') not in ('balanced','permissive','best_match')
             or config.get('IDENTIFY_MUSICBRAINZ') != 'standard'
             or any(summary.get(k) for k in ('incomplete','context_limited','conflicts'))
             or any(report.get(k) for k in ('incomplete','tied','collisions','order_breaks','competitors'))

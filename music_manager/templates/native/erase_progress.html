@@ -1,0 +1,54 @@
+{% load static music_privacy %}<!doctype html>
+<html lang="en" data-bs-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Reset progress · TrackSpindle</title>
+  <script src="{% static 'appearance.js' %}"></script>
+  <link rel="stylesheet" href="{% static 'vendor/bootstrap/bootstrap.min.css' %}">
+  <link rel="stylesheet" href="{% static 'app.css' %}?v=trackspindle-id43">
+</head>
+<body>
+<main class="container db-page py-4">
+  <h1 class="h3">TrackSpindle reset</h1>
+  <section class="detail-panel" data-reset-state="{{ state }}">
+    {% if state == 'queued' or state == 'running' %}
+      <h2 role="status">{{ progress.phase }}</h2>
+      <progress class="w-100" aria-label="Reset in progress"></progress>
+      {% if progress.current %}<p>Current folder group · {{ progress.current }}</p>{% endif %}
+      {% if progress.files != None %}<p>{{ progress.files }} files · {{ progress.directories }} directories · {{ progress.bytes|filesizeformat }}</p>
+      {% elif progress.bytes != None %}<p>{{ progress.bytes|filesizeformat }} processed in this phase</p>{% endif %}
+      {% if progress.remaining != None %}<p>{{ progress.remaining }} entries left{% if progress.eta != None %} · about {{ progress.eta }} seconds remaining in this phase{% endif %}</p>{% endif %}
+      <p>Keep other applications stopped. Web access may briefly drop during restart. Closing this page does not cancel the reset.</p>
+      <noscript><a href="{% url 'erase-progress' %}">Check progress manually</a></noscript>
+    {% elif state == 'succeeded' %}
+      <h2>Reset complete</h2>
+      <p>All sign-ins ended. Processing is paused. Review paths, settings and profiles before starting processing.</p>
+      {% if summary.media %}
+        <p>Removed {{ summary.files }} files and {{ summary.directories }} directories · {{ summary.bytes|filesizeformat }} logical size. Raw inputs {{ summary.raw_preserved|yesno:"preserved,erased" }}. Recognized database backups {{ summary.backups_erased|yesno:"erased,preserved" }}.</p>
+      {% else %}
+        <p>Existing media stayed in place. Check the permanent library scan before resuming.</p>
+      {% endif %}
+      {% if summary.backup_id %}<p>Safety backup ID <code class="text-break">{{ summary.backup_id }}</code>. The archive remains in the pre-reset backup folder.</p>{% endif %}
+      <p>Saved settings, profiles and provider credentials {{ summary.kept_settings|yesno:"preserved,cleared" }}.</p>
+      {% if summary.kept_users %}
+        <p>{{ summary.users }} account{{ summary.users|pluralize }} retained.</p>
+        <a class="dashboard-button" href="{% url 'login' %}">Sign in</a>
+      {% else %}
+        <p>All accounts were erased. Use the new one-time setup code from the application server in private.</p>
+        <a class="dashboard-button" href="{% url 'first-setup' %}">Set up the first account</a>
+      {% endif %}
+    {% else %}
+      <h2>Reset stopped</h2>
+      {% if error %}<p role="alert">{{ error|safe_diagnostic }}</p>{% endif %}
+      {% if state == 'held' %}<p>Some files may already be gone. Keep processing paused. The original superuser must review the remaining work before continuing.</p>{% endif %}
+      <a class="dashboard-button" href="{% url 'erase' %}">Review reset</a>
+    {% endif %}
+  </section>
+  {% if state == 'queued' or state == 'running' %}
+    <script>{% include "native/reset_watch.js" %}</script>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -19,12 +19,12 @@
       </ol>
     </div>
     <details><summary>Attempt durations and outcomes by job type</summary>
-      <p>All recorded finishes. Mean elapsed time includes all outcomes with valid timing. Success and failure columns show only those outcomes.</p>
+      <p>All recorded finishes. Mean elapsed time includes all outcomes with valid timing. Earlier versions grouped search continuations with provider waits.</p>
       <div class="table-responsive"><table class="table se-table" aria-label="Historical attempts by job type">
-        <thead><tr><th scope="col">Job type</th><th scope="col">Timed</th><th scope="col">Mean duration</th><th scope="col">Succeeded</th><th scope="col">Failed</th></tr></thead>
-        <tbody>{% for kind,n,mean,ok,failed in durations %}
-          <tr><th scope="row">{{ kind }}</th><td>{{ n }}</td><td>{{ mean }}</td><td>{{ ok }}</td><td>{{ failed }}</td></tr>
-        {% empty %}<tr><td colspan="5">No finished attempts yet.</td></tr>{% endfor %}</tbody>
+        <thead><tr><th scope="col">Job type</th><th scope="col">Timed</th><th scope="col">Mean duration</th><th scope="col">Succeeded</th><th scope="col">Failed</th><th scope="col">Search continuations</th><th scope="col">Provider waits</th></tr></thead>
+        <tbody>{% for kind,n,mean,ok,failed,search,provider in durations %}
+          <tr><th scope="row">{{ kind }}</th><td>{{ n }}</td><td>{{ mean }}</td><td>{{ ok }}</td><td>{{ failed }}</td><td>{{ search }}</td><td>{{ provider }}</td></tr>
+        {% empty %}<tr><td colspan="7">No finished attempts yet.</td></tr>{% endfor %}</tbody>
       </table></div>
     </details>
   </section>

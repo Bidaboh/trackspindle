@@ -7,6 +7,7 @@ from pathlib import Path
 from mutagen import MutagenError
 from django.db import transaction,connections
 from django.utils import timezone
+from . import search_metrics
 from . import catalog_agreement, album_consensus, identification_wait, identification_stats, disc_evidence, album_context, identification_policy, identifiers
 from . import measurement_cache, provider_slots, identity_progress, catalog_search, section_audio, audio, acoustic, pcm, identity, queue, retention, local_identity, acoustid, upgrades, metadata, worker_runtime
 from .discovery import checked_path, invalidate_external, observation_matches, signature
@@ -46,6 +47,12 @@ class AnalysisSource:
         # A verified hold can outlive its original. Never associate its
         # evidence with a different generation discovered at the old name.
         current=loc.present and loc.generation==job.generation and loc.signature==job.signature
+        if loc.role=='hold':
+            # A returned placement uses its protected copy as the job's own
+            # source. It is never a catalog placement, even after approval.
+            if not current or (asset and loc.asset_id!=asset.pk) or loc.track_id:
+                raise ValueError('The protected review source has changed')
+            return False
         if not self.original:
             return current and self.original_present and asset is not None and loc.asset_id==asset.pk
         if not current:
@@ -125,10 +132,15 @@ def persist_analysis(job,data,source):
     preserve=previous_eligible and (
         unavailable or (incoming.get('verdict')=='INCONCLUSIVE' and
                         (upgrades.verified_genuine(asset) or incoming.get('scan_validated') is not True)))
-    if not asset.quality.get('publication_derivative') and (created or not preserve):
-        asset.technical={**data['technical'],**({'local_measurements':asset.technical['local_measurements']} if 'local_measurements' in asset.technical else {})};asset.quality=data['quality']
-    asset.pcm_sha256=pcm.key(data.get('canonical_pcm')) or asset.pcm_sha256
-    asset.save(update_fields=['technical','quality','pcm_sha256'])
+    # Returning a file reuses its catalog measurements. That checkpoint
+    # cannot overwrite a later screening or newly measured precision.
+    if data.get('return_source_checkpoint'):
+        data.update(technical=asset.technical,quality=asset.quality)
+    else:
+        if not asset.quality.get('publication_derivative') and (created or not preserve):
+            asset.technical={**data['technical'],**({'local_measurements':asset.technical['local_measurements']} if 'local_measurements' in asset.technical else {})};asset.quality=data['quality']
+        asset.pcm_sha256=pcm.key(data.get('canonical_pcm')) or asset.pcm_sha256
+        asset.save(update_fields=['technical','quality','pcm_sha256'])
     current_eligible=upgrades.eligible_lossless(asset)
     if (previous_eligible or current_eligible) and (
             previous_eligible!=current_eligible or previous_marker!=upgrades.lossless_marker(asset)):
@@ -518,12 +530,29 @@ def review_source(job,config,review,asset,path,*,automatic=None,defer=False,qual
             state='resolved',updated_at=timezone.now())
         row.result={**row.result,'asset_id':str(asset.pk),'review_id':str(current.pk),
                     'identification_policy':identification_policy.snapshot(config)}
-        if not quality_track and identification_wait.retry_provider(
+        if row.result.get('manual_return') and not quality_track:
+            # A once-approved candidate may have changed during registration.
+            # Keep the same hold and audit trail on the replacement review.
+            from .models import PlacementReturn
+            prior = row.result['manual_return']
+            if (current.held_location_id != row.location_id or
+                    not PlacementReturn.objects.filter(review_id=prior['review'],review__job=row,
+                        restored_at=None).update(review=current)):
+                raise ValueError('The returned source or manual review changed.')
+            row.result['manual_return'] = {**prior,'review':str(current.pk)}
+            current.diagnostic_code='MANUAL_RETURN'
+            current.save(update_fields=['diagnostic_code'])
+            defer=False
+        if not quality_track and not row.result.get('manual_return') and identification_wait.retry_provider(
                 row,current,config,row.result.get('analysis',{})):
             return
-        if not quality_track and identification_wait.defer_frontier(
+        if not quality_track and not row.result.get('manual_return') and identification_wait.defer_frontier(
                 row,current,config,row.result.get('analysis',{})):
             return
+        stop = (row.result.get('analysis',{}).get('album_context') or {}).get('search_stop')
+        if stop and not quality_track and current.diagnostic:
+            current.diagnostic['search_stop']=stop
+            current.save(update_fields=['diagnostic'])
         if defer and not quality_track and 'album_wait' not in row.result:
             return identification_wait.defer(row,current)
         if automatic and quality_track:
@@ -617,12 +646,14 @@ def process(job,config):
         return retain_track(job,config,asset,track,path)
     if identification_wait.still_waiting(job,config):
         return
+    job.result.pop('waiting_provider',None)
+    job.result.pop('provider_poll',None)
     data=job.result.get('analysis')
     source=select_analysis_source(job,config,data)
     path=source.path
     if not data or data.get('version')!=2:
         queue.checkpoint(job,'analyzing_audio',10,{k:v for k,v in job.result.items()
-            if k in ('asset_id','prior_disc','membership_resume','prior_placement','staff_placement')})
+            if k in ('asset_id','prior_disc','membership_resume','prior_placement','staff_placement','manual_return')})
         connections.close_all()
         data=audio.analyze(path,config,check_source=source.check,reuse=job.attempts==1)
         source.checkpoint(job,55,{**job.result,'analysis':data})
@@ -651,13 +682,15 @@ def process(job,config):
     return identify_source(job, config, source, data)
 
 
+@search_metrics.observe
 def identify_source(job, config, source, data):
     path=source.path
     # Use the observed original name, not an opaque held-file name.
     from .path_hints import filename
-    data = {**data, 'filename': filename(job.location.relative_path, data['tags'])}
+    original = '' if job.location.role == 'hold' else job.location.relative_path
+    data = {**data, 'filename': filename(original, data['tags'])}
     from .discovery import identification_scope
-    data['original_folder']=identification_scope(job.location.role,job.location.root,job.location.relative_path)
+    data['original_folder']=identification_scope(job.location.role,job.location.root,original)
     approved=Review.objects.filter(job=job,state='approved').first()
     if not approved:
         data.pop('album_context', None)
@@ -713,6 +746,7 @@ def identify_source(job, config, source, data):
             else:
                 data['section_attempts']=attempts
                 data['sections']={'status':'Section analysis retry limit reached','transient':True}
+    search_metrics.start()
     prior=data.get('acoustid')
     if not policy['IDENTIFY_ACOUSTID']:
         data.pop('acoustid',None)
@@ -771,6 +805,14 @@ def identify_source(job, config, source, data):
     if not approved:
         context = worker_runtime.run('Collect album evidence',album_context.collect,job,asset,data,exact,policy)
         context[1]['local_search']=local_search
+        if (not local_choice and job.kind=='raw' and policy['IDENTIFY_PROFILE']=='best_match'
+                and not job.result.get('manual_return') and not job.result.get('staff_placement')
+                and not context[1].get('conflicts')):
+            from . import accepted_copy
+            audit={}
+            local_choice=accepted_copy.propose(asset,data,policy,config,exact,audit)
+            if audit:
+                context[1]['copy_comparison']=audit
         if job.result.get('membership_resume'):
             context[1]['membership_resume']=job.result['membership_resume']
     if approved:
@@ -865,6 +907,9 @@ def identify_source(job, config, source, data):
             summary['route']=choice.get('route') or choice.get('method')
         summary['acoustic_status']=(data.get('acoustid',{}).get('status','unavailable')
                                     if policy['IDENTIFY_ACOUSTID'] else 'disabled')
+        if not choice:
+            from .accepted_copy import recording_hint
+            recording_hint(options,summary,data,policy)
         from .diagnostics import placement_explanation, shared_checks
         summary["shared_checks"] = shared_checks(options,summary)
         explanation = placement_explanation(options,summary,reason) if not choice else None
@@ -885,10 +930,11 @@ def identify_source(job, config, source, data):
         summary['recording_support']=max((v.get('distinct_audio',0) for v in exact),default=0)
         summary['focus']=reason if explanation else identification_stats.focus(options,summary,reason)
         summary['special']=identification_stats.special(data)
+        search_metrics.comparisons(summary)
         summary['attempt']=job.attempts
         from .identification_graph import persist
         summary['evidence_graph'] = persist(job,data,options,summary)
-        summary['decision']=reason if not choice else 'Independent placement requirements met'
+        summary['decision']=reason if not choice or choice.get('best_match') else 'Independent placement requirements met'
         if choice:
             from .identification_evidence import bind
             choice['decision_evidence'] = bind(choice,data,summary)
@@ -935,7 +981,8 @@ def identify_source(job, config, source, data):
                         local['reviewed_release_certificates'] = selected_certificates
                     else:
                         selected_certificates = choice.get('comparison_certificates') or {}
-                        expected_manifests = {**(choice.get('country_peers') or {}), **expected_manifests}
+                        expected_manifests = {**(choice.get('country_peers') or {}),
+                                              **choice.get('best_match_manifests',{}), **expected_manifests}
                     if context and choice.get('country_peers'):
                         for peer, expected in choice['country_peers'].items():
                             if peer == release_id:
@@ -981,9 +1028,14 @@ def identify_source(job, config, source, data):
         elif retention.digest(path)!=data['sha256']:
             raise ValueError('Source changed before registration')
         try:
+            if context and choice.get('copy_proof') and not album_consensus.retained_files_current(
+                    {'copy':choice['copy_proof']},config):
+                raise identity.SelectedPlacementError('Retained copy changed or unavailable')
             if context and choice.get('retained_anchors') and not album_consensus.retained_files_current(
                     choice['retained_anchors'],config):
                 raise identity.SelectedPlacementError('Retained witness bytes changed or unavailable')
+            from . import return_review
+            verified = return_review.prepare_restore(job, approved, config)
             source.before_association(job,config)
             with transaction.atomic():
                 from .association_guard import fence
@@ -997,7 +1049,7 @@ def identify_source(job, config, source, data):
                     album_context.lock_scopes(context[1]['peer_scope'])
                 row=queue.owned(job)
                 if context:
-                    album_consensus.fence(choice,context,row)
+                    album_consensus.fence(choice,context,row,release if not choice.get('local_track_id') else None)
                 loc=Location.objects.select_for_update().get(pk=row.location_id)
                 current=source.current(row,loc,asset)
                 if (row.kind=='adopt' and not current) or (current and loc.asset_id!=asset.pk):
@@ -1029,7 +1081,7 @@ def identify_source(job, config, source, data):
                     if not AudioAsset.objects.filter(pk=asset.pk,sha256=asset.sha256,
                                                      pcm_sha256=asset.pcm_sha256).exists():
                         raise identity.SelectedPlacementError('Audio identity changed before registration')
-                    if not catalog_agreement.recheck(choice,asset,job.location_id,data,policy):
+                    if not catalog_agreement.recheck(choice,asset,job.location_id,data,policy,config=current_config):
                         raise identity.SelectedPlacementError('Catalog candidates or exact audio proof changed')
                     from .provider_frontier import current_certificates
                     certificates = context[1].get('frontier_exclusions') or {}
@@ -1045,16 +1097,18 @@ def identify_source(job, config, source, data):
                     from .album_memberships import summary_current as current_memberships
                     if not current_memberships(current_config,context[1],lock=True):
                         raise identity.SelectedPlacementError('Recording membership evidence changed')
-                    if choice.get('shared_resolution'):
+                    if choice.get('shared_resolution') or choice.get('best_match'):
                         from .recording_competition import current_inputs
-                        proof = context[1].get('acoustic_comparison') or {}
+                        from .best_match import competition
+                        proof = (competition(context[1]) if choice.get('best_match') else
+                                 context[1].get('acoustic_comparison') or {})
                         if proof.get('competition_version') and not current_inputs(current_config,proof,lock=True):
                             raise identity.SelectedPlacementError('Recording provider evidence changed')
                     from .identification_evidence import matches
                     if not matches(choice,data,context[1]):
                         raise identity.SelectedPlacementError('Bound identity evidence changed before registration')
                     if catalog_agreement.final_reason(choice,data,policy,context[1]):
-                        if choice.get('shared_resolution'):
+                        if choice.get('shared_resolution') or choice.get('best_match'):
                             raise identity.SelectedPlacementError('Recording evidence changed before registration')
                         raise ValueError('Identity evidence changed before commit.')
                 if not choice.get('local_track_id'):
@@ -1071,11 +1125,17 @@ def identify_source(job, config, source, data):
                 # Resolve provider placements to their internal identities
                 # inside this transaction. A mismatch rolls registration
                 # back and leaves the proposal available for staff review.
+                restored = return_review.register(row,approved,asset,track,verified)
                 binding=row.result.get('staff_placement')
-                if approved:
+                if approved and decision.actor_id is None and decision.decision.get('edition_reconciliation',{}).get('automatic'):
+                    # This remains inferred and cannot become an independent peer.
+                    binding=None
+                elif approved:
                     binding=approved_placement(asset,track,decision.pk)
                 elif binding and binding!=approved_placement(asset,track,binding['decision']):
                     raise StaffPlacementChanged()
+                from . import placement_proof
+                placement_proof.record(row,choice,asset,track,manual=bool(binding))
                 if current:
                     loc.track=track;loc.save(update_fields=['track','updated_at'])
                 if not binding:
@@ -1100,20 +1160,22 @@ def identify_source(job, config, source, data):
                 Review.objects.filter(job=row,state='preparing').update(state='retrying',updated_at=timezone.now())
                 queue.checkpoint(job,'retaining',85,{'analysis':data,'identification_policy':policy,
                     'asset_id':str(asset.pk),'track_id':str(track.pk),'source':str(path),
-                    'staff_placement':binding})
+                    'staff_placement':binding,**({'restored_copies':restored} if restored else {})})
         except StaffPlacementChanged:
             reason='Retry proposed a different placement from the previous staff decision. Compare the identity before approval.'
             choice['automatic_block']=reason
             context[1].update(decision=reason,focus=reason,route='')
             context[1]['diagnostics']=identification_stats.diagnose(data,options,reason,context[1])
             choice=None
-        except identity.SelectedPlacementError:
+        except identity.SelectedPlacementError as exc:
             reason='Catalog placement changed or has competing mappings. Compare the current evidence.'
             if choice.get('release_id'):
                 identity.record_rejection(rejected_releases,choice['release_id'],'Selected placement changed or disappeared')
             elif approved:
                 local['rejected_releases']=[{'reason':'Local placement changed'}]
             if context:
+                from .registration_diagnostics import failure
+                context[1]['registration']=failure(exc,choice,context[0])
                 identity.search_gap(context[1], 'registration_changed')
                 context[1].update(incomplete=True,decision=reason,focus=reason,route='')
                 context[1]['diagnostics']=identification_stats.diagnose(data,options,reason,context[1])
@@ -1121,6 +1183,7 @@ def identify_source(job, config, source, data):
             options=[o for o in options if o is not choice]
             choice=None
         else:
+            search_metrics.finish()
             return retain_track(job,config,asset,track,path)
     defer=bool(context and identification_wait.should_defer(job,config,context[1]) and not rejected_releases)
     if context and rejected_releases:
@@ -1130,6 +1193,7 @@ def identify_source(job, config, source, data):
     options=[{k:v for k,v in o.items() if k!='association'} if 'association' in o else o for o in options]
     suggestion,local['association_notice']=associations.prepare(
         options,data,config,discover=not local.get('rejected_releases'))
+    search_metrics.finish()
     if context:
         source.checkpoint(job,70,{**job.result,'analysis':data})
     if job.kind=='adopt':
@@ -1209,6 +1273,9 @@ def retain_track(job,config,asset,track,source):
     with retention.resource_lock('native-edition:'+str(track.edition_id)), retention.resource_lock('native-track:'+str(track.pk)):
         # A correction can finish while we wait for the edition. Resolve
         # new paths, credits and artwork from the locked placement only.
+        from .return_review import disputed
+        if disputed(asset,track).exists():
+            return finish(job,'blocked','metadata_required',{'metadata_error':'This placement was returned to review.'})
         locked_edition = track.edition_id
         track = Track.objects.select_related('edition__album_artist','edition__album',
                                              'recording__artist').get(pk=track.pk)
@@ -1249,8 +1316,14 @@ def retain_track(job,config,asset,track,source):
                 continue
             try:
                 relative=retention.target(track,extension,config,role)
+                if not recorded:
+                    with retention.fresh_destination(retention.role_root(config,role),role,relative,track,config):
+                        pass
                 naming.require_discoverable(relative,config)
                 relatives[role]=relative
+            except retention.DestinationConflict as exc:
+                return finish(job,'blocked','destination_conflict',{'retention_outcomes':{role:'destination_conflict'},
+                    'retention_reasons':{role:str(exc)},'cleanup_eligible':False})
             except ValueError as exc:
                 if not recorded:
                     return finish(job,'blocked','metadata_required',{'metadata_error':str(exc)})

@@ -8,7 +8,6 @@ import re
 import stat
 import subprocess
 from . import worker_runtime
-import tempfile
 
 
 VERDICTS = frozenset(('GENUINE', 'TRANSCODED', 'SUSPICIOUS', 'INCONCLUSIVE'))
@@ -89,7 +88,8 @@ def scan_file(binary, source, *, mode='max', timeout=300):
     canonical_regular(source)
     require(os.access(binary, os.X_OK), 'Scanner not executable')
     original = sha(source)
-    with tempfile.TemporaryDirectory(prefix='scanner-report-') as tmp:
+    from .erase_paths import temporary_directory
+    with temporary_directory(prefix='scanner-report-') as tmp:
         output = Path(tmp) / 'report.json'
         # Preserve per-detector explanations in either scan mode.
         subprocess.run([str(binary), 'scan', str(source), '--mode', mode,

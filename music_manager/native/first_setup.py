@@ -35,7 +35,7 @@ class Basics(forms.Form):
 def identity(request, row, config):
     # No configuration values or credentials in the ticket.
     fingerprint = hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
-    return [request.user.pk, request.session.session_key, row.setup_phase, fingerprint]
+    return [request.user.pk, request.session.session_key, row.setup_phase, row.pause_revision, fingerprint]
 
 
 def ticket_matches(token, state):
@@ -149,9 +149,11 @@ def basics(request, row):
 
 def start_blocker(config):
     from . import backups
+    if MaintenanceEvent.objects.filter(kind='erase',state='held').exists():
+        return 'An interrupted reset needs review in Database before starting.'
     if not config['NUMBER_OF_WORKERS']:
         return 'Set a positive worker count in Worker Manager before starting.'
-    if MaintenanceEvent.objects.filter(kind__in=['restore','source_check','hold_cleanup','recovery_cleanup',
+    if MaintenanceEvent.objects.filter(kind__in=['erase','restore','source_check','hold_cleanup','recovery_cleanup',
             'catalog_merge','operation_recovery'], state__in=['queued','running']).exists():
         return 'Wait for maintenance to finish before starting.'
     if backups.reconciliation_pending(backups.latest_restore()):
@@ -178,9 +180,10 @@ def first_start(request):
             if not error and request.POST.get('action') == 'start' and ticket_matches(
                     request.POST.get('ticket',''), identity(request, locked, config)):
                 locked.setup_phase = 'ready'
+                locked.setup_access = {}
                 locked.paused = False
                 locked.adoption_scanned = False
-                locked.save(update_fields=['setup_phase','paused','adoption_scanned','updated_at'])
+                locked.save(update_fields=['setup_phase','setup_access','paused','adoption_scanned','updated_at'])
                 Event.objects.create(kind='control', message='First processing start confirmed',
                                      data={'actor': request.user.pk})
                 return redirect('dashboard')
@@ -191,5 +194,6 @@ def first_start(request):
         return redirect('dashboard')
     config = configuration.effective()
     return screen(request, 'start', config=config, paths=destinations(config), error=error,
+                  incomplete_reset=bool(row.setup_access.get('incomplete_reset')),
                   blocker=start_blocker(config),
                   ticket=signing.dumps(identity(request, row, config), salt='native.initial.review'))

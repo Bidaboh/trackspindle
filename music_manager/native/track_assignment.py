@@ -289,6 +289,18 @@ def assess(rows, release, policy, budget, *, bases=None, inspect_track=None):
     rows,pattern=album_patterns.compare(rows,slots,tolerance)
     weights=album_patterns.matrix(rows,release,slots,tolerance,edge)
     slot_check = tagged_slot_check(rows,slots,release,weights,tolerance,inspect_track,claims) if inspect_track else ''
+    # Inspect the explicit focus slot independently. Never change the
+    # assignment matrix or let a relaxed focus become an album witness.
+    inspected=''
+    source=rows[0]
+    if (policy.get('IDENTIFY_PROFILE')=='best_match' and source.get('track')
+            and source.get('tag_release')==release['id'] and not any(weights[0])):
+        codes=dict(source['codes'])
+        codes.pop('label',None)
+        check=tagged_slot_check([dict(source,codes=codes),*rows[1:]],slots,release,weights,
+                                2500,source['track'],claims)
+        if check=='unopposed':
+            inspected=source['track']
     def claim(row):
         return row['disc'] or ('1' if len(release['media']) == 1 else ''), row['position']
 
@@ -446,7 +458,7 @@ def assess(rows, release, policy, budget, *, bases=None, inspect_track=None):
         issues.append(issue)
     run = numbering_run(rows, slots, assigned, weights, tolerance) if margin>0 and not collisions and not inversions else {}
     protected = [rows[i]['job'] for i in sorted(copies | incompatible)] if isolated else []
-    return dict(provisional_count=len(possible), potential_coverage=100*(len(assigned)+len(possible))//len(slots),
+    return dict(inspected_slot=inspected, provisional_count=len(possible), potential_coverage=100*(len(assigned)+len(possible))//len(slots),
                 potential_positions=len(assigned)+len(possible), slot_check=slot_check, competitors=len(competitors), protected_jobs=protected, issues=issues, copy_count=len(copies), incompatible_count=len(incompatible),
                 focus_weight=weights[0][focus] if focus is not None else 0,
                 numbering_run=run,pattern=pattern,isolated=isolated,release=release['id'], total=total, positions=positions, matched=len(assigned),

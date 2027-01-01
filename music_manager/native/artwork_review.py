@@ -266,6 +266,41 @@ def review(request,pk):
             except signing.BadSignature:error='The installation form expired. Review the current attempt.'
             except (OSError,KeyError,TypeError):error='Could not complete recovery safely. Check the folder and permissions.'
             except ValueError as exc:error=str(exc)
+        elif request.POST.get('action')=='search':
+            from django.utils import timezone
+            from .models import ProviderCache, Artwork
+            from .enrichment import unique_id
+            try:
+                from django.db import transaction
+                from . import restore_dispatch
+                from .models import Control, Job
+                with transaction.atomic():
+                    Control.objects.select_for_update().get(pk=1)
+                    if not restore_dispatch.staff_allowed(request.user.pk,reconciled=True):
+                        raise ValueError('Staff access or restore status changed. Reopen the page.')
+                    edition=get_object_or_404(Edition.objects.select_for_update(),pk=pk)
+                    if Job.objects.filter(edition=edition,kind='publish',state__in=['running','queued']).exists():
+                        raise ValueError('Publication is already checking this edition. Refresh after it finishes.')
+                    if (edition.local_state or Artwork.objects.filter(edition=edition).exists()
+                            or edition.provenance.get('artwork_review',{}).get('choice','automatic')!='automatic'):
+                        raise ValueError('Automatic search requires a provider edition without a saved front or manual preference.')
+                    keys=[artwork.index_key(artwork.release_id(edition))]
+                    from .identity import valid_external_id
+                    previous=edition.artwork_search.get('release')
+                    if valid_external_id(previous):
+                        keys.append(artwork.index_key(previous))
+                    try:
+                        group=unique_id('album',edition.album_id)
+                        keys.append(hashlib.sha256(('front-group-v1:'+group).encode()).hexdigest())
+                    except ValueError:
+                        pass
+                    ProviderCache.objects.filter(pk__in=keys,provider='coverartarchive').update(expires_at=timezone.now())
+                    edition.artwork_retry_at=timezone.now()
+                    edition.save(update_fields=['artwork_retry_at'])
+                request.session['cover_notice']=[str(pk),'Search scheduled. Processing and automatic publication must be enabled.']
+                return redirect('artwork-review',pk=pk)
+            except ValueError as exc:
+                error=str(exc)
         elif request.POST.get('action')=='lookup':
             try:
                 mid=artwork.release_id(edition)

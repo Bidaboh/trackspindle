@@ -44,6 +44,7 @@ def artist_choice(label):
 
 
 class EditionForm(forms.Form):
+    extend = forms.BooleanField(required=False, label='Include the suggested extra tracks')
     album = forms.UUIDField(required=False, label='Album group UUID (optional for a new edition)',
                             help_text='Groups contain editions. Leave blank to create a new album group.')
     name = field('Edition title', True)

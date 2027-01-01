@@ -120,7 +120,7 @@ def collect(job, config, path, tags):
         return result
     directory = None
     try:
-        if path != Path(job.location.root)/job.location.relative_path:
+        if job.location.role == 'hold' or path != Path(job.location.root)/job.location.relative_path:
             result['held']=True
             return result
         if path != discovery.checked_path(job.location,config):
@@ -228,3 +228,40 @@ def compare(evidence, medium):
             # A matching ID alone cannot validate a table from another pressing.
             result['Disc ID'] = result['Sector table']
     return result
+
+
+def gnudb_id(evidence):
+    """Legacy CDDB lookup hint from a single, complete extraction TOC only."""
+    if (not isinstance(evidence,dict) or evidence.get('enabled') is not True
+            or evidence.get('incomplete') is not False or evidence.get('skipped') != 0
+            or not isinstance(evidence.get('claims'),list)):
+        return ''
+    toc = None
+    for claim in evidence['claims']:
+        if not isinstance(claim,dict):
+            return ''
+        if claim.get('source') != 'Extraction log':
+            continue
+        offsets, end = claim.get('offsets'), claim.get('sectors')
+        count, pos = claim.get('count'), claim.get('position')
+        if (claim.get('crc') not in ('','agree') or type(count) is not int
+                or not 1<=count<=99 or type(pos) is not int or not 1<=pos<=count
+                or not isinstance(offsets,list) or len(offsets)!=count
+                or type(end) is not int or end>500151
+                or any(type(x) is not int or x<150 for x in offsets)
+                or any(a>=b for a,b in zip(offsets,offsets[1:]+[end]))):
+            return ''
+        stop = end if pos==count else offsets[pos]
+        if claim.get('track_ms') != round((stop-offsets[pos-1])*1000/75):
+            return ''
+        if toc and toc != (offsets,end,pos):
+            return ''
+        toc = offsets,end,pos
+    if not toc:
+        return ''
+    offsets,end,_ = toc
+    seconds = end//75 - offsets[0]//75
+    if seconds <= 0:
+        return ''
+    checksum = sum(int(digit) for start in offsets for digit in str(start//75)) % 255
+    return f'{checksum:02x}{seconds:04x}{len(offsets):02x}'

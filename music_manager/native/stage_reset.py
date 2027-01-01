@@ -79,7 +79,7 @@ def _current_receipts(rows, done, installed, original, track, copies, config):
                 or str(loc.asset_id) != copies.get(role, {}).get('asset', str(original.pk))):
             continue
         if d.get('kind') == 'track_upgrade':
-            if not loc.managed or not loc.portable_signature or d.get('file_install',{}).get('signature') != loc.portable_signature:
+            if not loc.managed or not loc.portable_signature or upgrades.arrival_signature(op,'install') != loc.portable_signature:
                 continue
         elif d.get('manager_installed') is True and (not loc.managed or not (
                 d.get('installed_signature') == loc.signature or

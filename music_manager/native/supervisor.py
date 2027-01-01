@@ -15,7 +15,7 @@ django.setup()
 from django.db import close_old_connections, connections, transaction
 from django.utils import timezone
 from .configuration import effective
-from . import worker_scaling, supervisor_db, startup_jobs
+from . import erase_service, worker_scaling, supervisor_db, startup_jobs
 from .providers import ProviderWait
 from .models import Statistics, Control, Job, Profile, ProviderCache, Worker, MaintenanceEvent
 from . import space, discovery, processing, queue, reviews, publication, backups, retention, logfiles, statistics, incremental, operations, worker_runtime
@@ -159,7 +159,7 @@ def discovery_loop(stop):
                 with retention.resource_lock('native-discovery-settings'):
                     config=effective()
                     state=Control.objects.get(pk=1)
-                    if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
+                    if MaintenanceEvent.objects.filter(kind__in=['restore','erase'],state__in=['queued','running']).exists():
                         raise RestorePending()
                     if config.get('invalid_discovery_interval'):
                         warnings['interval']='Invalid raw discovery interval. Using the default until Settings is corrected.'
@@ -282,6 +282,9 @@ def reporting_loop(stop):
     while not stop.is_set():
         try:
             config = effective()
+            if MaintenanceEvent.objects.filter(kind='erase',state__in=['queued','running','held']).exists():
+                stop.wait(2)
+                continue
             folder = config['BACKUP_DIRECTORY_PATH']
             if indexed != folder and archive_index.request():
                 indexed = folder
@@ -455,12 +458,14 @@ def worker_loop(name, stop, retire, active, mutex, fatal, gate):
                                 try:
                                     with space.worker(job), retention.worker_claim(job):
                                         processing.process(job, config)
+                                    from . import automatic_edition
+                                    automatic_edition.after_job(job,config)
                                 except Exception as exc:
                                     if queue.committed_success(job):
                                         log.exception('Post-commit cleanup deferred for %s',job.pk)
                                         queue.record_deferred_cleanup(job)
                                     else:
-                                        if not isinstance(exc, ProviderWait):
+                                        if not isinstance(exc, (ProviderWait, queue.AlbumContention)):
                                             log.exception('Job %s failed', job.pk)
                                         queue.fail(job, exc, config['PROCESSING_MAX_RETRIES'])
                         finally:
@@ -492,8 +497,12 @@ def worker_loop(name, stop, retire, active, mutex, fatal, gate):
 def main():
     stop = threading.Event()
     fatal=threading.Event()
+    shutdown = threading.Event()
+    def terminate(*_):
+        shutdown.set()
+        stop.set()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+        signal.signal(sig, terminate)
     os.umask(int(os.environ.get('UMASK', '002'), 8))
     # Dedicated connection, never pooled: protects the lifetime of this app process.
     print('Startup: connecting to PostgreSQL and acquiring the supervisor lock.', flush=True)
@@ -517,8 +526,11 @@ def main():
             subprocess.run([sys.executable, 'manage.py', 'migrate', '--noinput'], check=True)
             print('Startup: Preparing static assets.', flush=True)
             subprocess.run([sys.executable, 'manage.py', 'collectstatic', '--noinput'], check=True)
+            erase_service.startup()
             config = effective()
-            logfiles.configure(config)
+            reset_held = MaintenanceEvent.objects.filter(kind='erase',state='held').exists()
+            if not reset_held:
+                logfiles.configure(config)
             from .setup_access import initialize, renew
             phase = initialize()
             if phase != 'ready':
@@ -538,12 +550,13 @@ def main():
             state='interrupted',updated_at=timezone.now())
         MaintenanceEvent.objects.filter(state='running',kind__in=['archive_scan','backup','backup_import','backup_import_local','hold_cleanup','recovery_cleanup','catalog_merge','operation_recovery','permanent_reconcile']).update(state='interrupted',updated_at=timezone.now())
         space.activate_shared()
-        # Resume earlier analysis-only work; permanent observations need the new identity stage.
-        Job.objects.filter(state='blocked',step='identity_pending').update(state='queued',finished_at=None,available_at=timezone.now())
-        if config['MEDIA_WRITE_ENABLED']:
-            Job.objects.filter(state='blocked',step__in=['retention_disabled','review_hold_disabled','metadata_writes_disabled']).update(state='queued',finished_at=None,available_at=timezone.now())
-            startup_jobs.resume_publications()
-        Job.objects.filter(kind='adopt',state='succeeded',step='adopted_observation').update(state='queued',finished_at=None,available_at=timezone.now())
+        if not reset_held:
+            # Resume earlier analysis-only work; permanent observations need the new identity stage.
+            Job.objects.filter(state='blocked',step='identity_pending').update(state='queued',finished_at=None,available_at=timezone.now())
+            if config['MEDIA_WRITE_ENABLED']:
+                Job.objects.filter(state='blocked',step__in=['retention_disabled','review_hold_disabled','metadata_writes_disabled']).update(state='queued',finished_at=None,available_at=timezone.now())
+                startup_jobs.resume_publications()
+            Job.objects.filter(kind='adopt',state='succeeded',step='adopted_observation').update(state='queued',finished_at=None,available_at=timezone.now())
         lock.execute('SELECT pg_advisory_unlock(714203502)')
         print('Startup: Starting the web interface.', flush=True)
         web = subprocess.Popen(['gunicorn', 'music_manager.native.asgi:application', '--bind',
@@ -569,14 +582,20 @@ def main():
         workers = {}
         active = {}
         mutex = threading.Lock()
-        restore_event=None
+        restore_event = erase_event = preview = None
         try:
             while not stop.is_set():
                 if web.poll() is not None or not scanner.is_alive() or not maintenance.is_alive() or not reporting.is_alive():
                     raise RuntimeError('Web, discovery or maintenance stopped unexpectedly')
                 lock.execute('SELECT 1')
                 restore_event=MaintenanceEvent.objects.filter(kind='restore',state='queued').order_by('pk').first()
-                if restore_event:
+                erase_event = MaintenanceEvent.objects.filter(kind='erase',state='queued').first()
+                if not restore_event and not erase_event and (not preview or not preview.is_alive()):
+                    plan = MaintenanceEvent.objects.filter(kind='erase',state='planning').first()
+                    if plan:
+                        preview = threading.Thread(target=erase_service.build_preview,args=(plan,stop),name='reset-preview')
+                        preview.start()
+                if restore_event or erase_event:
                     # The request is admitted only paused/drained. Stop all other DB writers.
                     barrier = lifetime.enter_context(psycopg.connect(
                         os.environ['DATABASE_URL'], autocommit=True, connect_timeout=10))
@@ -596,11 +615,11 @@ def main():
                         continue
                 config=effective()
                 logfiles.configure(config)
-                space.configure(config)
                 before = worker_runtime.snapshot()
                 pressure_signal = worker_runtime.pressure()
                 pool = space.pool_status()
                 pressure_signal.update(resources.sample())
+                space.configure(config, pressure_signal)
                 storage = space.snapshot()
                 pressure_signal.update(worker_scaling.workload(storage, before['tasks']))
                 # Same admission as claim(), without locks, writes or whole-queue counts.
@@ -702,6 +721,8 @@ def main():
             maintenance.join()
             reporting.join()
             counters.join()
+            if preview:
+                preview.join()
             for thread, retire in workers.values():
                 retire.set()
                 thread.join()
@@ -711,6 +732,13 @@ def main():
                 web.kill()
                 web.wait()
             connections.close_all()
+        if erase_event and not restore_event and not fatal.is_set() and web.returncode == 0:
+            def require_reset_owner():
+                if shutdown.is_set():
+                    raise InterruptedError('Shutdown requested')
+                require_owner()
+            with retention.reconciliation_barrier(shared=False):
+                erase_service.execute(erase_event,require_reset_owner)
         if restore_event and not fatal.is_set():
             try:
                 require_owner()

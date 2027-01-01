@@ -64,11 +64,12 @@
       {% else %}No related jobs were still processing.{% endif %}</p>{% endif %}
     {% if group.provider_retries %}<p>Provider retries · {{ group.provider_retries }}</p>{% endif %}
     {% if group.second_pass %}<p>Reconsidered after waiting for related album evidence.</p>{% endif %}
-    {% if group.profile_preview and group.gate_input.version == 2 and group.gate_input.option.structured_version_exception != None %}<details><summary>How other profiles would treat this proposal</summary>
+    {% if group.gate_input.best_match_selected %}<p>Best match compared alternatives. A fixed proposal cannot reproduce that selection.</p>
+    {% elif group.profile_preview and group.gate_input.version == 2 and group.gate_input.option.structured_version_exception != None %}<details><summary>How other profiles would treat this proposal</summary>
     <p class="detail-help">Same evidence and placement at analysis time. Search and assignment are held fixed. Passing a profile check cannot approve a file.</p>
     {% for label,reason in group.profile_preview.items %}<p>{{ label }} · {{ reason|default:"Passes profile checks" }}</p>{% endfor %}</details>
     {% elif group.profile_preview or group.gate_input %}<p>Profile comparison unavailable. The saved inputs are incomplete. The original decision is unchanged.</p>{% endif %}
-    <p>{{ group.profile|capfirst }} · {{ group.decision }}</p>
+    <p>{% if group.profile == 'best_match' %}Best match{% else %}{{ group.profile|capfirst }}{% endif %} · {{ group.decision }}</p>
     {% if group.catalog_agreement %}<p>Catalog comparison · {{ group.catalog_agreement }}</p>{% endif %}
     {% if group.acoustic_comparison.neighbors %}<details><summary>Neighboring evidence · {{ group.acoustic_comparison.album_peer_count }} album claims, {{ group.acoustic_comparison.peer_count|default_if_none:"—" }} eligible recordings · Independent anchors {{ witnesses.independent|default_if_none:"Unavailable" }} · Anchors assigned as expected {{ witnesses.assigned|default_if_none:"Unavailable" }}</summary><p>Album evidence alone does not resolve a recording.</p><ul>{% for peer in group.acoustic_comparison.neighbors %}<li>Observation {{ forloop.counter }}{% if peer.disc and peer.position %} · Disc {{ peer.disc }}, track {{ peer.position }}{% endif %}{% if peer.basis == 'prior_direct' %} · Retained audio with an independent recording comparison{% elif peer.basis == 'prior_unique' %} · Retained audio with a unique fingerprint{% elif peer.basis == 'unique' %} · Unique fingerprint{% elif peer.basis == 'confirmed' %} · Previously confirmed{% endif %} · Album {% if peer.album %}supported{% else %}not supported{% endif %} · Recording {% if peer.recording %}eligible{% else %}not eligible{% endif %}{% if peer.anchor_assigned == True %} · Independent anchor{% elif peer.anchor_assigned == False %} · No independent assignment{% endif %}{% if peer.origin == 'recovered_event' %} · Recovered by an independent worker decision{% elif peer.origin == 'automatic_event' %} · Original worker decision{% elif peer.origin == 'first_snapshot' %} · First outcome confirmed{% endif %}
       {% if peer.engine %} · Engine {{ peer.engine }}{% endif %}
@@ -110,7 +111,7 @@
     {% elif group.remix_spelling %}<p>The remixer credit matches. A one-letter spelling difference in the mix name was corroborated by the recording IDs, fingerprint, duration and tracklist.</p>
     {% elif group.remix_exception %}<p>Remix names agree with the placement IDs, recording fingerprint, timing and tracklist. The original titles remain in the comparison.</p>{% endif %}
     {% if group.credit_exception %}<p>Track artist · {{ group.credit_exception }} credit corroborated by identifiers, fingerprint and tracklist. The original artist tag remains in the source evidence.</p>{% endif %}
-    {% if group.route %}<p>Decision route · {{ group.route }}</p>{% endif %}
+    {% if group.route %}<p>Decision route · {% if group.route == 'best_match' %}Best match{% else %}{{ group.route }}{% endif %}</p>{% endif %}
     {% if group.diagnostics %}
     <details><summary>Candidate diagnostics · {{ group.diagnostics.alternatives }} compared</summary>
     {% if group.diagnostics.missing %}<p>Missing tags · {{ group.diagnostics.missing|join:", " }}</p>{% endif %}

@@ -416,7 +416,7 @@ def decide(options, reports, summary, tags, config, keys, manifests, domestic=No
     by_release = {o['release_id']:o for o in viable}
     same_country = len(countries)==1 and '' not in countries
     if same_country:
-        if (config.get('IDENTIFY_PROFILE') not in ('balanced','permissive')
+        if (config.get('IDENTIFY_PROFILE') not in ('balanced','permissive','best_match')
                 or (len(set(dates))!=1 and not one_year) or not all(o.get('unique_acoustic') for o in viable)
                 or any(o.get('recording_fallback') or o.get('context_only') for o in viable)
                 or any(v and v not in countries for v in tags.get('releasecountry',[]))):
@@ -424,7 +424,7 @@ def decide(options, reports, summary, tags, config, keys, manifests, domestic=No
             return None
         keys = (domestic_year if one_year and len(set(dates))!=1 else domestic) or {}
     elif (not same_day or any(tags.get('releasecountry', [])) or '' in countries
-            or len(countries) != len(ids) and (config.get('IDENTIFY_PROFILE') not in ('balanced','permissive')
+            or len(countries) != len(ids) and (config.get('IDENTIFY_PROFILE') not in ('balanced','permissive','best_match')
                                                or not all(o.get('unique_acoustic') for o in viable))):
         summary['territory_check'] = 'territory'
         return None

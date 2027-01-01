@@ -1184,3 +1184,14 @@ main:has(.edition-workspace) {max-width:none}
 }
 #review-desk nav[aria-label="Review navigation"] .dashboard-button {white-space:nowrap}
 .ri-filters label:has(select[name="topic"]) {flex-basis:15rem}
+
+/* Keep the reason readable in both themes while desaturating the entire choice. */
+.db-page .reset-unavailable {
+  filter: grayscale(1);
+  color: var(--bs-secondary-color);
+  background-color: var(--bs-tertiary-bg);
+}
+.db-page .reset-unavailable :is(button, input) {
+  opacity: .55;
+  cursor: not-allowed;
+}

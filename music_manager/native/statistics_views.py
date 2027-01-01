@@ -320,7 +320,8 @@ def processing_report(data, stamp):
     return dict(outcomes=metrics, reasons=reasons, activity=finish_chart(data['attempt_days']),
                 activity_time=parse_datetime(data['attempt_counted_at']),
                 durations=[(r['kind'], number(r['n']), elapsed(r['mean']), number(r['succeeded']),
-                            number(r['failed'])) for r in data['durations']])
+                            number(r['failed']), number(r['search_wait']) if 'search_wait' in r else '—',
+                            number(r['provider_wait']) if 'provider_wait' in r else '—') for r in data['durations']])
 
 
 def storage_report(data, config):
@@ -462,7 +463,7 @@ def index(request):
                 ('methods','Decision routes','Automatic routes and cases sent to review.'),
                 ('reasons','Review reasons','One main obstacle per job. Candidate differences show the most frequent discrepancy.'),
                 ('absent','Missing fields in reviews','One file can lack several fields. These are observations, not necessarily the cause.'))]
-        context['id_tables']=[(label,[(k,number(a),number(n),percentage(a,n))
+        context['id_tables']=[(label,[('Best match' if key == 'profiles' and k == 'best_match' else k,number(a),number(n),percentage(a,n))
             for k,(a,n) in sorted(report.get(key,{}).items())]) for key,label in
             (('profiles','Identification profile'),('formats','Audio format'),('lookups','AcoustID status'))]
     elif tab == 'processing':

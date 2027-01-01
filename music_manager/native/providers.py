@@ -3,6 +3,7 @@ from concurrent.futures import Future
 from copy import deepcopy
 import hashlib
 import random
+import re
 from threading import Lock
 import json
 import time
@@ -12,6 +13,7 @@ from http.client import HTTPException
 import math
 from urllib.parse import urlencode
 from urllib.request import Request
+from . import search_metrics, provider_outage
 from urllib.error import HTTPError
 from django.db import transaction,connections
 from django.utils import timezone
@@ -33,7 +35,7 @@ OUTAGES = ('unavailable', 'rate limited', 'service delay', 'error')
 def lookup_context(provider, config, *, revision=None):
     """Only ordinary network lookups receive a recovery-eligible reservation."""
     scope = tuple(config[key] for key in MB_SCOPE) if provider == 'musicbrainz' else revision
-    return {'provider': provider, 'scope': scope}
+    return {'provider': provider, 'scope': scope, 'timeout':config.get('PROVIDER_REQUEST_TIMEOUT_SECONDS',30)}
 
 
 def _current_lookup(provider, lookup):
@@ -109,13 +111,22 @@ def retry_seconds(header,now):
         return 60
 
 
-@transaction.atomic
 def reserve(provider='musicbrainz',interval=mb.PUBLIC_INTERVAL,*,lookup=None):
+    delay = _reserve(provider, interval, lookup)
+    if isinstance(delay, ProviderWait):
+        raise delay
+    return delay
+
+
+@transaction.atomic
+def _reserve(provider, interval, lookup):
     row,_=ProviderLimit.objects.select_for_update().get_or_create(provider=provider,
         defaults={'next_request':timezone.now()})
     now=timezone.now()
     if row.next_request>now:
         if row.health.get('cooldown_until') or row.health.get('retry_after_seconds'):
+            if lookup and provider in RECOVERY_PROVIDERS:
+                search_metrics.count(provider+'_suppressed')
             raise ProviderWait(provider,row.next_request)
         return (row.next_request-now).total_seconds()
     if provider == 'musicbrainz':
@@ -125,6 +136,11 @@ def reserve(provider='musicbrainz',interval=mb.PUBLIC_INTERVAL,*,lookup=None):
             remaining = interval - (now.timestamp() - last)
             if remaining > 0:
                 return remaining
+    if provider in RECOVERY_PROVIDERS and lookup:
+        deadline = provider_outage.admit(row,lookup,now)
+        if deadline:
+            return ProviderWait(provider,deadline)
+    if provider == 'musicbrainz':
         row.health['mb_last_slot'] = now.timestamp()
     row.next_request=now+timedelta(seconds=interval)
     if provider in RECOVERY_PROVIDERS:
@@ -152,6 +168,7 @@ def observe(provider,status,*,endpoint='',code=None,delay=None,throttled=False,l
     row=ProviderLimit.objects.select_for_update().get(pk=provider)
     now=timezone.now()
     stamp=now.isoformat()
+    search_metrics.provider_result(provider,status,code,lookup)
     health=outcome(row.health,status,endpoint,code,stamp)
     health['requests'] = row.health.get('requests', 0)
     if provider == 'musicbrainz':
@@ -195,16 +212,18 @@ def observe(provider,status,*,endpoint='',code=None,delay=None,throttled=False,l
         # A response already in flight must not cancel another worker's pause.
         health['cooldown_until']=row.health['cooldown_until']
     if provider in RECOVERY_PROVIDERS:
+        current = _current_lookup(provider, lookup)
+        provider_outage.record(row,health,lookup,status,code,now,current)
         pending = _pending(row.health)
         recovery=row.health.get('recovery_revision')
         # Freeze out *all* in-flight reservations on failure. A later slot
         # can only be issued once any shared provider pause has elapsed.
         # Credential checks participate in pacing but never prove recovery.
-        if delay is not None or (status in OUTAGES and _current_lookup(provider, lookup)):
+        if delay is not None or (status in OUTAGES and current):
             pending = health['requests']
             recovery=None
         elif (pending is not None and status == 'ok' and not health.get('cooldown_until')
-                and lookup and lookup.get('reservation', 0) > pending and _current_lookup(provider, lookup)):
+                and lookup and lookup.get('reservation', 0) > pending and current and not health.get('circuit',{}).get('open_until')):
             from .identity_progress import signal, fingerprint
             key='provider/'+provider
             recovery=lookup['reservation']
@@ -361,7 +380,30 @@ def source(sources,resource,via,origin='',*,expires_at=None):
         sources.append(entry)
 
 
+def canonical_params(resource,params):
+    # Normalize equivalent include sets. Preserve literal searches, pagination,
+    # provider scopes and the historical full-manifest key used by certificates.
+    inc = params.get('inc')
+    if isinstance(inc,str) and inc and '/' in resource:
+        items = set(inc.replace('+',' ').split())
+        if items and all(token.replace('-','').isalnum() for token in items):
+            full = 'artist-credits+recordings+release-groups+media+labels+isrcs+discids'
+            canonical = full if items==set(full.split('+')) else '+'.join(sorted(items))
+            params = dict(params,inc=canonical)
+    # Reordered AND clauses generated by discovery may safely share one flight.
+    # Keep complex expressions and quoted values (including embedded AND) intact.
+    expression = params.get('query')
+    if isinstance(expression,str) and resource in ('release','recording') and ' AND ' in expression:
+        parts = expression.split(' AND ')
+        if len(parts)<=5 and all(re.fullmatch(r'(?:release|recording|artist|date|label|barcode):"[^"\\]*"',v)
+                                 for v in parts):
+            order = ('recording','release','artist','date','label','barcode')
+            params = dict(params,query=' AND '.join(sorted(parts,key=lambda v:order.index(v.partition(':')[0]))))
+    return params
+
+
 def request_key(config,resource,params):
+    params=canonical_params(resource,params)
     query=urlencode(sorted({**params,'fmt':'json'}.items()))
     urls=[config['MUSICBRAINZ_SERVER_URL'],config['MUSICBRAINZ_SERVER_BACKUP_URL']]
     key=hashlib.sha256(('musicbrainz:'+urls[0]+':'+urls[1]+':'+resource+'?'+query).encode()).hexdigest()
@@ -369,7 +411,7 @@ def request_key(config,resource,params):
 
 
 def cached_response(key,resource,params,sources):
-    cached=ProviderCache.objects.filter(pk=key,provider='musicbrainz',expires_at__gt=timezone.now()).first()
+    cached=ProviderCache.objects.only('response','expires_at').filter(pk=key,provider='musicbrainz',expires_at__gt=timezone.now()).first()
     if not cached:return None
     body=cached.response
     origin=''
@@ -388,6 +430,8 @@ def cached_response(key,resource,params,sources):
         ProviderCache.objects.filter(pk=key,provider='musicbrainz',expires_at=cached.expires_at,
                                      response=cached.response).delete()
         return None
+    search_metrics.count('musicbrainz_cache_hits')
+    search_metrics.count(search_metrics.strategy(resource,params)+'_cached')
     source(sources,resource,'cache',origin if origin in ('primary','backup') else 'unknown',
            expires_at=cached.expires_at)
     return body
@@ -402,13 +446,17 @@ def get(config,resource,params,*,sources=None):
         raise ValueError('Correct the primary MusicBrainz URL in Settings before requesting evidence.')
     first = provider_slots.take_first()
     query,urls,key=request_key(config,resource,params)
-    cached=cached_response(key,resource,params,sources)
+    # Join a known leader directly. Keep its future even if it finishes
+    # before the second lock. A join still receives its own evidence copy.
+    with _flight_lock:
+        pending=_flights.get(key)
+    cached=None if pending is not None else cached_response(key,resource,params,sources)
     cache_probe('musicbrainz', cached is not None)
     if cached is not None:
         mb.count('hits')
         return cached
 
-    if first and provider_slots.congested(config):
+    if pending is None and first and provider_slots.congested(config):
         with _flight_lock:
             shared = key in _flights
         if not shared and provider_slots.capacity_available(config):
@@ -418,7 +466,7 @@ def get(config,resource,params,*,sources=None):
                     raise provider_slots.YieldSlot()
 
     with _flight_lock:
-        flight = _flights.get(key)
+        flight = pending or _flights.get(key)
         leader = flight is None
         if leader:
             flight = _flights[key] = Future()
@@ -426,7 +474,7 @@ def get(config,resource,params,*,sources=None):
         connections.close_all()
         started = time.monotonic()
         try:
-            with space.activity('Waiting for identical MusicBrainz lookup'):
+            with space.activity('Waiting for identical MusicBrainz lookup'), search_metrics.measure('joined_ms'):
                 limit = config['PROVIDER_REQUEST_TIMEOUT_SECONDS']
                 if first and limit > 2:
                     from concurrent.futures import wait
@@ -441,6 +489,8 @@ def get(config,resource,params,*,sources=None):
             raise TimeoutError('Timed out waiting for the shared MusicBrainz lookup.') from None
         finally:
             mb.count('join_seconds', time.monotonic() - started)
+        search_metrics.count('musicbrainz_joined')
+        search_metrics.count(search_metrics.strategy(resource,params)+'_joined')
         mb.count('joined')
         for entry in trace:
             release_pages.observe_source(entry)
@@ -516,11 +566,14 @@ def _fetch(config, resource, params, sources, query, urls, key):
         endpoint='backup' if index else 'primary'
         interval = mb.interval(config, base)
         lookup = lookup_context('musicbrainz', config)
-        with provider_slots.turn('musicbrainz') as waited:
+        lookup.update(source=key,fallback=not index and backup)
+        strategy=search_metrics.strategy(resource,params)
+        with provider_slots.turn('musicbrainz',broad=strategy in ('membership','artist_browse','release_group')) as waited:
             while True:
                 if waited:
                     cached=cached_response(key,resource,params,sources)
                     if cached is not None:
+                        search_metrics.count('slot_cache_recovery')
                         mb.count('hits')
                         return cached
                 delay = reserve(interval=interval, lookup=lookup)
@@ -529,7 +582,8 @@ def _fetch(config, resource, params, sources, query, urls, key):
                 connections.close_all()
                 with space.activity('Waiting for MusicBrainz pacing'):
                     started = time.monotonic()
-                    time.sleep(min(delay,5))
+                    with search_metrics.measure('pacing_ms'), search_metrics.measure('slot_sleep_ms'):
+                        time.sleep(min(delay,5))
                     mb.count('pace_seconds', time.monotonic() - started)
                 waited = True
         connections.close_all()
@@ -537,11 +591,13 @@ def _fetch(config, resource, params, sources, query, urls, key):
             request=Request(base.rstrip('/')+'/ws/2/'+resource+'?'+query,
                 headers={'User-Agent':config['MUSICBRAINZ_USER_AGENT'],'Accept':'application/json'})
             with space.activity('Contacting MusicBrainz '+endpoint):
+                search_metrics.count('musicbrainz_requests')
+                search_metrics.count(search_metrics.strategy(resource,params)+'_requests')
                 mb.count('requests')
                 mb.count('slot_seconds', interval)
                 timeout = config['PROVIDER_REQUEST_TIMEOUT_SECONDS']
                 deadline = time.monotonic()+timeout
-                with mb.open_request(request,timeout=timeout) as response:
+                with search_metrics.measure('network_ms'), mb.open_request(request,timeout=timeout) as response:
                     body=read_json(response,deadline)
                 if not valid_response(body,resource,params,explain=True):raise ValueError()
         except HTTPError as exc:
@@ -550,17 +606,31 @@ def _fetch(config, resource, params, sources, query, urls, key):
             if not index and backup and exc.code in (500,502,504):continue
             # Callers use 400 for reduced includes and 404 for missing entities.
             raise HTTPError('',exc.code,'MusicBrainz request failed',{},None) from None
-        except InvalidResponse:
+        except InvalidResponse as exc:
+            from .identity import ReleaseEvidenceError
+            if isinstance(exc,ReleaseEvidenceError) and resource.startswith('release/') and lookup.get('fallback'):
+                lookup['error_category']='malformed_response'
+                lookup['manifest_backup']=True
             observe('musicbrainz','invalid response',endpoint=endpoint,lookup=lookup)
+            # An invalid full manifest is a provider failure. Obtain a whole
+            # alternative under normal admission, never combine two responses.
+            if not index and backup and isinstance(exc,ReleaseEvidenceError) and resource.startswith('release/'):
+                search_metrics.count('manifest_failovers')
+                continue
+            if index and isinstance(exc,ReleaseEvidenceError):
+                exc.backup_attempted = True
             raise
         except (ValueError,RecursionError):
             observe('musicbrainz','invalid response',endpoint=endpoint,lookup=lookup)
             raise InvalidResponse('MusicBrainz returned invalid or mismatched evidence.') from None
-        except (OSError,HTTPException):
+        except (OSError,HTTPException) as exc:
+            if isinstance(getattr(exc,'reason',exc),TimeoutError):
+                lookup['error_category']='timeout'
             observe('musicbrainz','unavailable',endpoint=endpoint,lookup=lookup)
             if not index and backup:continue
             raise OSError('MusicBrainz '+endpoint+' unavailable.') from None
-        observe('musicbrainz','ok',endpoint=endpoint,lookup=lookup)
+        search_metrics.response(resource,body,params)
+        observe('musicbrainz','ok',code=200,endpoint=endpoint,lookup=lookup)
         expires=cache_expiry(config['PROVIDER_CACHE_TTL_SECONDS'])
         from .identity import manifest_key
         envelope={'music_manager_cache':1,'origin':endpoint,'body':body,'manifest_digest':manifest_key(body)}

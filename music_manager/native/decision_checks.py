@@ -153,6 +153,8 @@ def profile_inputs(facts):
 def profile_trial(snapshot, legacy, profile, automatic):
     """Replay a fixed proposal only. Never interpret a missing gate as permission."""
     from . import identification_policy as policy
+    if profile=='best_match':
+        return 'Unavailable', 'Use the Best match preview in Reviews to compare actual candidates.', None
     if snapshot is None:
         if not legacy:
             return 'Unavailable', 'No saved profile inputs.', None
@@ -241,6 +243,8 @@ def combined_trial(facts, timing, profile, *, album_screen=False):
         if lead.get('acoustic_class') == 'Unavailable' and not lead.get('single_without_hit'):
             return 'No acoustic support'
         return 'Outside shared comparison'
+    if profile=='best_match':
+        return 'Requires a new placement comparison'
     if profile not in ('balanced', 'permissive'):
         return 'Profile requires review'
     if any(not proof.get(key) or proof[key] != lead.get(field) for key,field in

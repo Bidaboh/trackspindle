@@ -69,7 +69,11 @@
     <div class="edition-actions">{% if user.is_staff %}<a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request-scope' 'edition' edition.pk %}">Enrich or apply album metadata</a>{% endif %}<a class="dashboard-button" href="{{ request.get_full_path }}">Refresh status</a></div>
   </div>
   {% if edition.local_state == 'draft' %}<section class="album-panel"><div class="album-notice"><strong>Draft tracklist · expected total unknown; publication unavailable.</strong><p>List every expected position before confirmation. Attach audio using Review's local placement search.</p>{% if user.is_staff %}<div class="edition-actions"><a class="dashboard-button dashboard-button-primary" data-way-related="Manage tracklist" href="{% url 'local-tracklist' edition.pk %}">Manage / confirm tracklist</a><a class="dashboard-button" href="{% url 'reviews' %}">Open Reviews to attach audio</a></div>{% endif %}</div></section>{% endif %}
+  {% if edition.inactive %}<p class="album-notice"><strong>Inactive edition</strong> · A recording moved to another edition in this group. This edition has no retained tracks. Its tracklist and history remain available on the Identity &amp; history tab.</p>{% endif %}
   <section class="album-panel" id="album-completion" aria-labelledby="completion-title">
+    {% if extra %}<aside class="alert alert-info"><strong>Possible extended edition</strong>
+    <p>{{ extra|length }} tracks in review follow the last listed track. You can preview a separate local draft. The provider edition and its audio will stay in place.</p>
+    <a href="{% url 'local-copy' edition.pk %}?extend=1">Preview extra tracks</a></aside>{% endif %}
     <div class="album-section-head"><h2 id="completion-title">Edition status</h2>{% if edition.local_state == 'draft' %}<span class="album-status album-status-neutral">Draft · expected total unknown</span>{% elif complete %}<span class="album-status album-status-good">All expected sources retained</span>{% elif counts.total %}<span class="album-status album-status-warning">Incomplete retention</span>{% else %}<span class="album-status album-status-neutral">No expected tracklist</span>{% endif %}</div>
     <div class="album-metrics">
       <a class="album-metric" href="{{ summary_links.retained }}"><span>Eligible lossless retained</span><strong>{{ counts.retained }} / {% if edition.local_state == 'draft' %}?{% else %}{{ counts.total }}{% endif %}</strong><small>{% if edition.local_state == 'draft' %}{{ counts.total }} listed positions{% else %}Cataloged pre-share sources{% endif %}</small></a>
@@ -85,6 +89,12 @@
     <p class="detail-help mb-0">Cataloged eligible lossless sources are validated GENUINE or INCONCLUSIVE scans with required technical properties, not proof of live file availability or genuine origin. A Jellyfin copy alone does not count. Publication independently checks actual files, competing versions and profile compatibility. <a data-way-related="Publication sources" href="{% url 'publication-sources' edition.pk %}">Preview current source decisions</a>.</p>
   </section>
   <div role="navigation" aria-label="Edition views" class="edition-tabs">{% for item in tabs %}<a {% if not item.selected %}data-way-related="{{ item.label }}"{% endif %} href="{{ item.url }}" {% if item.selected %}class="active" aria-current="page"{% endif %}>{{ item.label }}</a>{% endfor %}</div>
+{% if withdrawal_pending or withdrawal_blocked %}
+  <div class="alert alert-warning" role="status">
+    <strong>Withdrawal from Share</strong> · {{ withdrawal_pending }} pending · {{ withdrawal_blocked }} blocked.
+    Files may still be visible until processing finishes. <a href="{{ publication_url }}">Check profile outcomes and withdrawal jobs</a>.
+  </div>
+{% endif %}
 {% if tab == 'tracks' %}
   <section class="album-panel" id="expected-tracks" aria-labelledby="tracklist-title">
     <div class="album-section-head"><h2 id="tracklist-title">{% if edition.local_state == "draft" %}Draft tracklist{% else %}Expected tracks{% endif %}</h2><span class="small text-body-secondary">{{ counts.total }} track{{ counts.total|pluralize }}</span></div>
@@ -110,6 +120,9 @@
               {% if track.jellyfin_copy and track.retained %}<small class="album-subtext text-body-secondary">Jellyfin copy cataloged</small>{% endif %}
             </td>
             <td class="album-track-work">
+              {% if track.automatic_source %}
+                <div><a class="album-status album-status-info" href="{% url 'file-detail' track.automatic_source.pk %}#automatic-choice">Automatic · {% if track.automatic_source.edition_inferred %}Edition inferred{% else %}Best match{% endif %}</a></div>
+              {% endif %}
               {% for pk in track.possible_reviews %}<div><a href="{% url 'review' pk %}">Possible match · awaiting identification</a></div>{% endfor %}
               {% if track.more_possible %}<small>More possible matches in Reviews</small>{% endif %}
               {% if track.pending_review %}<div><a class="album-status album-status-warning" href="{% url 'review' track.pending_review.pk %}">Needs review</a><small class="album-subtext">{{ track.pending_review.reason }}</small></div>{% endif %}
@@ -123,6 +136,7 @@
             <td><div class="edition-actions">
               {% if track.playback %}{% include 'native/playback_button.html' with source=track.playback title=track.edit_title quick_play=True %}{% elif track.jellyfin_copy or track.retained %}<a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}?track={{ track.pk }}">Choose audio version</a>{% endif %}
               <a class="dashboard-button dashboard-button-small" href="{% url 'catalog' %}?track={{ track.pk }}">Locations</a>
+              {% if user.is_staff and track.returnable %}<a class="dashboard-button dashboard-button-small" href="{% url 'return-review' track.pk %}{% if track.automatic_source %}?location={{ track.automatic_source.pk }}{% endif %}">Send back to review<span class="visually-hidden"> · {{ track.edit_title }}</span></a>{% endif %}
               <button class="dashboard-button dashboard-button-small" type="button" data-at-subject="{{ track.edit_title }}" data-library-toggle="track-{{ track.pk }}" aria-expanded="true" aria-controls="track-context-{{ track.pk }}" hidden>Details ▾</button>
             </div></td>
           </tr><tr id="track-context-{{ track.pk }}" data-library-context><td colspan="5"><div class="edition-context"><div><strong>Recorded source details</strong><p class="edition-subline">Placement UUID: <code>{{ track.pk }}</code></p>
@@ -179,6 +193,7 @@
     <div class="album-action-bar">
       <a class="dashboard-button dashboard-button-primary" data-way-related="Publication sources" href="{% url 'publication-sources' edition.pk %}">Preview current publication sources</a>
       {% if user.is_staff %}
+      <a class="dashboard-button" href="{{ summary_links.all }}">Choose a track to send back to review</a>
 
       {% if writes %}
 {% if edition.local_state != 'draft' %}      <form method="post" action="{% url 'publish-album' edition.pk %}">{% csrf_token %}<button type="submit" class="dashboard-button">Queue publication</button></form>{% endif %}
@@ -207,7 +222,7 @@
 
   <section class="album-panel" aria-labelledby="album-publication">
     <div class="album-section-head"><h2 id="album-publication">Recorded profile outcomes</h2><span class="small text-body-secondary">Automatic publication: {% if automatic_publication %}on{% else %}off{% endif %}</span></div>
-    {% if not complete %}<p class="album-notice">Lossless completion is not yet established. Missing eligible sources prevent complete-album publication; previously published versions are not removed by this display.</p>{% endif %}
+    {% if not complete %}<p class="album-notice">This album needs an eligible lossless source for every position before it can publish. When a track goes back to review, check the profile outcomes below for any withdrawals.</p>{% endif %}
     {% if inspection %}
     <section id="destination-review" class="album-panel">
       <h3>Current destination · {{ inspection.profile }}</h3>
@@ -223,7 +238,16 @@
       <p>Check <a href="{% url 'permanent' %}">permanent library findings</a> for missing or changed audio and <a href="{% url 'publication-sources' edition.pk %}">compare sources</a>. Resolve uncertain placements before requesting one publication for this edition. Queue publication can write eligible profiles at other destinations.</p>
     </section>
     {% endif %}
-    <p class="detail-help">Last recorded evaluation only. Enabled profiles without a record are not evaluated; disabled profiles retain any prior result. Use the explicit current source preview to inspect catalog source decisions; workers recheck files, ownership and profile requirements.</p><div class="table-responsive"><table class="table edition-table"><thead><tr><th scope="col">Profile</th><th scope="col">Last recorded state</th><th scope="col">Recorded source check / details</th></tr></thead><tbody>{% for profile,p in profile_rows %}<tr><td class="text-nowrap">{{ profile.pk }}<span class="edition-subline">{% if profile.enabled %}Enabled{% else %}Disabled{% endif %}</span></td><td>{% if p %}<span class="album-status {% if p.state == 'published' or p.state == 'external' %}album-status-good{% elif p.state == 'failed' or p.state == 'conflict' or p.state == 'incomplete' %}album-status-danger{% elif p.state == 'upgrade_pending' %}album-status-warning{% elif p.state == 'installing' or p.state == 'pending' %}album-status-info{% else %}album-status-neutral{% endif %}">{% if p.state == 'external' %}Satisfied externally{% else %}{{ p.state }}{% endif %}</span><span class="edition-subline">{{ p.updated_at }}</span>{% else %}<span class="album-status album-status-neutral">Not evaluated</span>{% endif %}</td><td>{% if p %}<div>Publication status · {{ p.ownership_label }}</div>
+    <p class="detail-help">Last recorded evaluation only. Enabled profiles without a record are not evaluated; disabled profiles retain any prior result. Use the explicit current source preview to inspect catalog source decisions; workers recheck files, ownership and profile requirements.</p><div class="table-responsive"><table class="table edition-table"><thead><tr><th scope="col">Profile</th><th scope="col">Last recorded state</th><th scope="col">Recorded source check / details</th></tr></thead><tbody>{% for profile,p in profile_rows %}<tr><td class="text-nowrap">{{ profile.pk }}<span class="edition-subline">{% if profile.enabled %}Enabled{% else %}Disabled{% endif %}</span></td><td>{% if p %}<span class="album-status {% if p.state == 'published' or p.state == 'external' %}album-status-good{% elif p.state == 'failed' or p.state == 'conflict' or p.state == 'incomplete' or p.state == 'withdrawal_blocked' %}album-status-danger{% elif p.state == 'upgrade_pending' or p.state == 'withdrawal_pending' %}album-status-warning{% elif p.state == 'installing' or p.state == 'pending' %}album-status-info{% else %}album-status-neutral{% endif %}">{% if p.state == 'external' %}Satisfied externally{% elif p.state == 'withdrawal_pending' %}Withdrawal pending{% elif p.state == 'withdrawal_blocked' %}Withdrawal blocked{% elif p.state == 'withdrawn' %}Withdrawn from Share{% else %}{{ p.state }}{% endif %}</span><span class="edition-subline">{{ p.updated_at }}</span>{% else %}<span class="album-status album-status-neutral">Not evaluated</span>{% endif %}</td><td>{% if p %}<div>Publication status · {{ p.ownership_label }}</div>
+{% with withdrawal=p.details.review_withdrawal %}
+  {% if withdrawal %}
+    {% url 'job' withdrawal.job as withdrawal_job %}{% url 'review' withdrawal.review as withdrawal_case %}
+    <div>
+      {% if withdrawal_job %}<a href="{{ withdrawal_job }}">{% if p.state == 'withdrawal_pending' or p.state == 'withdrawal_blocked' %}Withdrawal job{% else %}Last withdrawal job{% endif %}</a>{% endif %}
+      {% if withdrawal_case %} · <a href="{{ withdrawal_case }}">Related review</a>{% endif %}
+    </div>
+  {% endif %}
+{% endwith %}
 {% if user.is_staff and p.copy_ticket %}
 <div class="album-notice">
   <strong>Review the changed share path</strong>
@@ -254,11 +278,26 @@
   <section class="album-panel" aria-labelledby="album-artwork">
     <h2 id="album-artwork">Artwork</h2>{% if cover_record %}<p><img src="{% url 'album-cover' edition.pk %}?size=large" alt="Recorded cover for {{ edition.edit_title }}" class="edition-artwork-cover rounded"></p>{% endif %}
     {% if user.is_staff %}<p><a class="dashboard-button dashboard-button-primary" data-way-related="Artwork review" href="{% url 'artwork-review' edition.pk %}">Review artwork, choose or upload a front cover</a></p>{% endif %}
-    {% if cover_warning %}<p class="alert alert-warning">{{ cover_warning }}</p>{% elif cover_record %}<p>Verified Jellyfin cover at <span class="text-break">{{ cover_record.relative_path }}</span> ({{ cover_record.source.kind|default:"Recorded cover" }}).</p>{% else %}<p>No cover recorded for this edition. Missing artwork does not block audio publication.</p>{% endif %}
+    {% if cover_warning %}<p class="alert alert-warning">{{ cover_warning }}</p>{% elif cover_record %}<p>Verified Jellyfin cover at <span class="text-break">{{ cover_record.relative_path }}</span>.</p>{% else %}<p>No cover recorded for this edition. Missing artwork does not block audio publication.</p>{% endif %}
+    {% if edition.artwork_search %}<p>Last search · {% if edition.artwork_search.outcome == 'found' %}A usable front was found{% elif edition.artwork_search.outcome == 'conflict' %}Conflicting front covers need review{% elif edition.artwork_search.outcome == 'rejected' %}Artwork evidence failed validation{% elif edition.artwork_search.outcome == 'provider_error' %}The artwork provider could not complete the request{% else %}No suitable front was found{% endif %}{% if edition.artwork_search.exact_fronts != None %} · Approved fronts on this release {{ edition.artwork_search.exact_fronts }}{% endif %}{% if edition.artwork_search.compared %} · Other releases checked {{ edition.artwork_search.compared }}{% endif %}</p>{% endif %}
+    {% if cover_record.source.origin %}<p>Cover source · {% if cover_record.source.origin == "group" %}Album group{% elif cover_record.source.origin == "sibling" %}Equivalent edition{% elif cover_record.source.origin == "exact" %}Exact release{% elif cover_record.source.origin == "embedded" %}Embedded artwork{% else %}Staff upload{% endif %}{% if cover_record.source.borrowed %} · Borrowed from release {{ cover_record.source.release }}{% endif %}</p>{% endif %}
+    {% if can_search_artwork %}<form method="post" action="{% url 'artwork-review' edition.pk %}">{% csrf_token %}<button name="action" value="search" class="dashboard-button">Search for artwork again</button></form>{% endif %}
     {% if edition.artwork_retry_at %}<p>Next scheduled artwork retry: {{ edition.artwork_retry_at }} (when automatic publication and processing are enabled).</p>{% endif %}
   </section>
 
 {% elif tab == 'identity' %}
+{% if reconciliations %}
+<section class="album-panel" aria-labelledby="album-reconciliation">
+  <h2 id="album-reconciliation">Recent edition reconciliation</h2>
+  <p class="detail-help">These corrections keep the same recording and track position. The latest ten decisions are shown. Check current availability on the Tracks tab.</p>
+  <ul>{% for item in reconciliations %}<li>
+    {{ item.when }} · Disc {{ item.disc }}, track {{ item.position }} ·
+    {% if item.automatic %}Best Match favored the more complete edition with the same recording sequence.{% else %}Staff selected a matching position on a sibling edition.{% endif %}
+    {% if item.other %}<a href="{% url 'album' item.other %}?tab=identity#album-reconciliation">{% if item.incoming %}Source{% else %}Destination{% endif %} edition {{ item.other|truncatechars:9 }}</a> · {% endif %}
+    <a href="{% url 'job' item.job %}">Correction job · {{ item.state }}</a>
+  </li>{% endfor %}</ul>
+</section>
+{% endif %}
 <section class="album-panel" aria-labelledby="album-identity"><h2 id="album-identity">Identity &amp; catalog history</h2><dl class="edition-kv"><dt>Edition title</dt><dd>{{ edition.edit_title }}</dd><dt>Album artist credit</dt><dd>{{ edition.edit_credit }}</dd><dt>Canonical album artist</dt><dd>{% if edition.album_artist %}<a data-way-related="Album artist" href="{% url 'artist' edition.album_artist_id %}">{{ edition.display_artist|default:"Unnamed artist" }}</a>{% else %}Unassigned{% endif %}</dd><dt>Edition UUID</dt><dd><code>{{ edition.pk }}</code></dd><dt>Album group UUID</dt><dd><a href="{{ group_url }}"><code>{{ edition.album_id }}</code></a></dd><dt>Edition origin</dt><dd>{% if edition.local_state %}Local {{ edition.local_state }}{% else %}Provider edition{% endif %}</dd><dt>Recorded MusicBrainz release</dt><dd>{% for value in release_ids %}<div><code>{{ value }}</code></div>{% empty %}No recorded release ID{% endfor %}{% if more_release_ids %}<p class="detail-help">Additional mappings recorded; review catalog metadata evidence.</p>{% endif %}</dd></dl>
 {% if user.is_staff %}<div class="edition-actions"><a class="dashboard-button" href="{% url 'metadata-facts' 'edition' edition.pk %}">Catalog Metadata Evidence</a><a class="dashboard-button" href="{% url 'metadata-requests' %}">Request history</a><a class="dashboard-button" href="{% url 'local-copy' edition.pk %}">Start separate edition from tracklist</a>{% if edition.local_state == 'draft' %}<a class="dashboard-button" href="{% url 'local-tracklist' edition.pk %}">Manage / confirm draft</a><a class="dashboard-button" href="{% url 'reviews' %}">Attach audio in Reviews</a>{% endif %}</div>      <details class="album-action-details" id="correct-release-date"{% if date_only %} open{% endif %}><summary>{% if date_only %}Correct release date{% else %}Correct album title, album artist or release date{% endif %}</summary>
         <p>Only changed fields receive manual protection. Use Audio Locations to apply metadata to existing managed files. Existing directories are not moved. Changed publication paths require reconciliation.</p>

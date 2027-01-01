@@ -15,7 +15,7 @@ from django.views.decorators.http import require_POST, require_safe
 from .configuration import effective
 from .models import Artwork,Control,Edition,Event,Job,Location,Profile,Publication,Track,FileOperation,MaintenanceEvent,Review
 from . import publication,conversion
-from .album_browse import albums, safe_return, url, ISSUES
+from .album_browse import albums, jellyfin_sources, safe_return, url, ISSUES
 from .library_browse import library_page, page_size
 from django.views.decorators.cache import never_cache
 
@@ -30,6 +30,13 @@ def linked_reviews(config):
     held=base.filter(held_location__role='hold',held_location__root=config['PRE_SHARE_DIRECTORY_PATH'],
         held_location__present=True).annotate(recorded_track=KeyTextTransform('track_id','job__result'))
     return current,held
+
+
+def returned_reviews(**tracks):
+    # Detached locations no longer point at a track. Use the explicit rejected
+    # placement rather than inferring the track from candidate evidence.
+    return Review.objects.filter(state='pending', job__state='review',
+        placementreturn__restored_at=None, **tracks)
 
 
 def possible_reviews(rows, edition, config):
@@ -70,8 +77,7 @@ def possible_reviews(rows, edition, config):
 def edition_tracks(edition,config):
     """Availability and explicitly linked source work, not guessed placements."""
     eligible=publication.eligible_sources(config).filter(track_id=OuterRef('pk'))
-    jellyfin=Location.objects.filter(track_id=OuterRef('pk'),role='jellyfin',
-        root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'],present=True,asset__isnull=False)
+    jellyfin=jellyfin_sources(config)
     roots=Q()
     for role,setting in (('raw','RAW_FILES_DIRECTORY_PATH'),('pre-share','PRE_SHARE_DIRECTORY_PATH'),
                          ('jellyfin','JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'),('share','SHARE_DIRECTORY_PATH')):
@@ -84,6 +90,7 @@ def edition_tracks(edition,config):
     # current raw path. Use an uncorrelated active-review membership set
     # instead of scanning all review history for every expected track.
     current_review=Exists(current.filter(job__location__track_id=OuterRef('pk')))
+    returned=Exists(returned_reviews(placementreturn__track_id=OuterRef('pk')))
     held_tracks=held.order_by().values('recorded_track')
     # A completed better-version rejection is an expected quality-protection
     # decision, not a defect in the retained album. Do not let a newer rejected
@@ -100,7 +107,7 @@ def edition_tracks(edition,config):
         verified_source=Exists(eligible.filter(asset__quality__lossless__verified_genuine=True)),
         inconclusive_source=Exists(eligible.filter(asset__quality__lossless__verdict='INCONCLUSIVE',
                                                   asset__quality__lossless__scan_validated=True)),
-        has_review=Case(When(current_review,then=True),
+        has_review=Case(When(current_review | returned,then=True),
             When(track_key__in=Subquery(held_tracks),then=True),default=False,output_field=BooleanField()),
         blocked_id=Subquery(blocked.values('pk')[:1]),
         failed_id=Subquery(failed.values('pk')[:1]),
@@ -133,7 +140,9 @@ def page_reviews(rows,config):
     ids=[row.pk for row in rows]
     current,held=linked_reviews(config)
     latest={}
+    detached=returned_reviews(placementreturn__track_id__in=ids)
     for field,qs in (('job__location__track_id',current.filter(job__location__track_id__in=ids)),
+                     ('placementreturn__track_id',detached.distinct()),
                      ('recorded_track',held.filter(recorded_track__in=[str(pk) for pk in ids]))):
         for item in qs.order_by('-created_at','pk').values('pk','reason','created_at',field).iterator(chunk_size=200):
             key=str(item[field])
@@ -184,11 +193,13 @@ def destination_preview(request, edition, pid, config, history):
 def detail(request,pk):
     from .metadata_fields import safe_display
     edition=get_object_or_404(Edition.objects.select_related('album_artist','album'),pk=pk)
+    from . import edition_status
     edition.edit_title=safe_display(edition.title) or ''
     edition.edit_credit=safe_display(edition.album_artist_credit) or ''
     edition.display_artist=safe_display(edition.album_artist.name) if edition.album_artist else ''
     edition.edit_date=safe_display(edition.date) or ''
     config=effective()
+    edition.inactive = edition_status.inactive(config).filter(pk=edition.pk).exists()
     tracks=edition_tracks(edition,config)
     attention=Q(has_review=True)|Q(blocked_id__isnull=False)|Q(failed_id__isnull=False)
     blocked_or_failed=Q(blocked_id__isnull=False)|Q(failed_id__isnull=False)
@@ -196,6 +207,7 @@ def detail(request,pk):
     no_linked_issue=Q(retained=False)&~(attention|in_progress)
     filters=[
         ('all','All tracks',Q()),('retained','Retained',Q(retained=True)),
+        ('unavailable','No playback source',Q(retained=False,jellyfin_copy=False)),
         ('not_retained','Not retained',Q(retained=False)),('review','Needs review',Q(has_review=True)),
         ('blocked','Blocked / failed',blocked_or_failed),('processing','In progress',in_progress),
         ('missing','No lossless source — no actionable linked work',no_linked_issue),
@@ -207,6 +219,7 @@ def detail(request,pk):
         blocked_count=Count('pk',filter=blocked_or_failed),processing_count=Count('pk',filter=in_progress),
         missing_count=Count('pk',filter=no_linked_issue),attention_count=Count('pk',filter=attention))
     counts={key.removesuffix('_count'):value for key,value in aggregate.items()}
+    counts['unavailable'] = counts['total'] - counts['playable']
     tab = request.GET.get('tab', 'tracks')
     if tab not in ('tracks', 'publication', 'artwork', 'identity'):
         tab = 'tracks'
@@ -253,6 +266,8 @@ def detail(request,pk):
                'completion_percent': counts['retained']*100//counts['total'] if counts['total'] else 0,
                'complete': bool(edition.local_state != 'draft' and counts['total'] and not counts['not_retained']),
                'cover_record': Artwork.objects.filter(edition=edition).order_by('-pk').first()}
+    context['can_search_artwork']=bool(request.user.is_staff and not context['cover_record']
+        and not edition.local_state and edition.provenance.get('artwork_review',{}).get('choice','automatic')=='automatic')
     if tab=='artwork' and context['cover_record']:
         from . import artwork
         try:
@@ -270,10 +285,17 @@ def detail(request,pk):
     context['published_count'] = sum(profile.enabled and pub_states.get(profile.pk)=='published' for profile in profile_rows)
     context['external_count'] = sum(profile.enabled and pub_states.get(profile.pk)=='external' for profile in profile_rows)
     context['publication_issues'] = sum(profile.enabled and pub_states.get(profile.pk) in ISSUES for profile in profile_rows)
+    # Disabled profiles can still have managed copies from earlier publication.
+    context['withdrawal_pending'] = sum(state == 'withdrawal_pending' for state in pub_states.values())
+    context['withdrawal_blocked'] = sum(state == 'withdrawal_blocked' for state in pub_states.values())
     context['publication_url'] = '?' + urlencode({**track_params, 'tab':'publication'}) + '#album-publication'
     if tab == 'tracks':
         predicate = next(condition for key, _, condition in filters if key == selected)
         qs = tracks.filter(predicate).select_related('recording__artist')
+        from .file_details import current_sources, decision_locations
+        sources = current_sources(config)
+        if request.user.is_staff:
+            qs = qs.annotate(returnable=Exists(sources.filter(track_id=OuterRef('pk'))))
         if q:
             qs = qs.filter(Q(title__icontains=q) | Q(recording__title__icontains=q))
         context.update(library_page(request, qs, ('disc','position','pk'), {'tab':'tracks', **track_params}))
@@ -286,6 +308,11 @@ def detail(request,pk):
         # A bounded visible-page projection. Only offer an unambiguous role source;
         # competing versions remain explicit choices in Audio catalog.
         ids=[row.pk for row in rows]
+        # Surface a specific source. A different copy of the same track can
+        # have a different decision, including a manual one.
+        choices = decision_locations(sources.filter(track_id__in=ids), 'best_match').order_by(
+            'track_id', '-edition_inferred', 'source_rank', 'pk').distinct('track_id')
+        accepted = {loc.track_id:loc for loc in choices.only('id','track_id')}
         candidates=(Location.objects.filter(present=True,asset__isnull=False,role='jellyfin',
             root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH']) |
             publication.eligible_sources(config)).filter(track_id__in=ids)
@@ -305,6 +332,7 @@ def detail(request,pk):
         from .catalog_views import track_editor
         for row in rows:
             track_editor(row,edition,request.user)
+            row.automatic_source=accepted.get(row.pk)
             row.pending_review=review_details.get(str(row.pk))
             row.blocked_job=job_details.get(row.blocked_id)
             row.failed_job=job_details.get(row.failed_id)
@@ -327,7 +355,7 @@ def detail(request,pk):
             rule=naming.policy(config,'share')
             placements=Track.objects.filter(edition=edition).select_related('edition__album_artist','recording__artist')
             for pub in publications:
-                if not pub.profile.enabled:
+                if not pub.profile.enabled or pub.state in ('withdrawal_pending', 'withdrawal_blocked', 'withdrawn'):
                     continue
                 if (pub.profile_id in conversion.PROFILES and pub.details.get('external_destination')
                         and not pub.details.get('manifest')):
@@ -368,10 +396,13 @@ def detail(request,pk):
             context['edit_snapshot'] = signing.dumps(
                 album_revision(edition),
                 salt=f'native.album-edit.{request.user.pk}.{edition.pk}')
-        context.update(release_ids=ids[:3], more_release_ids=len(ids)>3,
+        context.update(reconciliations=list(edition_status.history(edition)),release_ids=ids[:3], more_release_ids=len(ids)>3,
             metadata_requests=MaintenanceEvent.objects.filter(kind='album_metadata_request',details__edition=str(edition.pk)).order_by('-pk')[:5],
             enrichment_requests=MaintenanceEvent.objects.filter(kind='album_enrichment_request',details__edition=str(edition.pk)).order_by('-pk')[:5],
             recent_jobs=Job.objects.filter(edition=edition,kind__in=['publish','metadata_update','enrich']).order_by('-created_at')[:10])
+    if request.user.is_staff and tab in ('tracks','identity') and not edition.local_state:
+        from .extended_editions import proposal
+        context['extra']=proposal(edition)
     return render(request, 'native/album.html', context)
 
 

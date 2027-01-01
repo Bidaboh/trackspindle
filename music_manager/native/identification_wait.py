@@ -60,7 +60,7 @@ def _active_peers(kind, scope):
     return Job.objects.filter(identification_scope=scope,
         kind=kind,state__in=('queued','running'),location__present=True,
         generation=F('location__generation'),signature=F('location__signature')
-    ).exclude(result__has_key='album_wait').exclude(step='waiting_for_identity_search')
+    ).exclude(result__has_key='album_wait').exclude(step__in=('waiting_for_identity_search','waiting_for_provider'))
 
 
 def pending(job):
@@ -141,6 +141,9 @@ def defer(row,review):
 
 
 def still_waiting(job,config):
+    if job.step=='waiting_for_provider' and job.result.get('waiting_provider'):
+        from .provider_outage import postpone
+        return postpone(job,config)
     saved=job.result.get('album_wait')
     if not saved or job.step!='waiting_for_album' or not enabled(job,config):
         return False
@@ -177,7 +180,9 @@ def retry_provider(row, review, config, data):
             or constrained(row)):
         return False
     provider=summary.get('temporary_provider')
-    if not provider and config.get('IDENTIFY_ACOUSTID') and acoustic.get('transient'):
+    from . import provider_outage
+    if not provider and config.get('IDENTIFY_ACOUSTID') and (
+            acoustic.get('transient') or provider_outage.acoustic_gap(data)):
         provider='acoustid'
     if not provider:
         return False
@@ -192,17 +197,27 @@ def retry_provider(row, review, config, data):
         if deadline and timezone.is_naive(deadline):
             deadline=None
     shared = bool(deadline and wait.get('requested') is False)
-    if not shared and count>=config['PROCESSING_MAX_RETRIES']:
-        return False
     now=timezone.now()
     from .models import ProviderLimit
-    until=ProviderLimit.objects.filter(pk=provider).values_list('next_request',flat=True).first()
+    limit=ProviderLimit.objects.filter(pk=provider).first()
+    until=limit.next_request if limit else None
+    circuit=provider_outage.until(limit.health.get('circuit',{})) if limit else None
+    if circuit and circuit>now:
+        shared=True
+        deadline=max(deadline or now,circuit)
+    if not shared and count>=config['PROCESSING_MAX_RETRIES']:
+        return False
+    end=parse_datetime(row.result.get('provider_deadline','')) or now+provider_outage.MAX_WAIT
+    if now>=end:
+        return False
     row.available_at=max(until or now,deadline or now,now+timedelta(seconds=min(300,15*2**min(count,5))))
     review.state='retrying'
     review.save(update_fields=['state','updated_at'])
     if not shared:
         count += 1
-    row.result={**row.result,'provider_retries':count}
+    row.available_at=min(end,row.available_at)
+    row.result={**row.result,'provider_retries':count,'waiting_provider':provider,
+                'provider_poll':row.available_at.isoformat(),'provider_deadline':end.isoformat()}
     row.step='waiting_for_provider'
     row.worker=''
     row.retry_baseline=min(row.attempts,row.retry_baseline+1)
@@ -211,6 +226,32 @@ def retry_provider(row, review, config, data):
                          data={'provider':provider,'retry':count,'shared':shared,'until':row.available_at.isoformat()})
     queue.finish_locked(row,'queued',attempt_outcome='provider_wait')
     return True
+
+
+SEARCH_LIMITS={'standard':64,'thorough':192,'exhaustive':None}
+
+
+def effort(config):
+    value=config.get('IDENTIFY_SEARCH_EFFORT')
+    return value if value in SEARCH_LIMITS else 'standard'
+
+
+FINISH_EXTENSION=12
+
+
+def allowance(config,job,campaign=None):
+    from .identification_evidence import ENGINE
+    prior=job.result.get('frontier_search') or {}
+    used=prior.get('spent',0) if isinstance(prior,dict) and prior.get('engine')==ENGINE else 0
+    limit=SEARCH_LIMITS[effort(config)]
+    if limit is None:
+        return 96
+    if (used==limit and campaign and prior.get('campaign')==campaign
+            and prior.get('effort')==effort(config)):
+        extra=prior.get('extension')
+        if type(extra) is int and 0<extra<=FINISH_EXTENSION:
+            return extra
+    return max(0,limit-used)
 
 
 def defer_frontier(row, review, config, data):
@@ -224,7 +265,9 @@ def defer_frontier(row, review, config, data):
     # prevent acquisition of other manifests. No continuation for wider gaps.
     permitted={'fallback_limit','tracklist_shape','invalid_manifest','missing_release'}
     work=summary.get('frontier_work') or {}
-    if (row.kind != 'raw' or not enabled(row,config) or constrained(row)
+    best = (config.get('IDENTIFY_PROFILE')=='best_match' and config.get('IDENTIFY_SECOND_PASS',True)
+            and config.get('IDENTIFY_MUSICBRAINZ','standard')=='standard')
+    if (row.kind != 'raw' or not (best or enabled(row,config)) or constrained(row)
             or summary.get('conflicts') or summary.get('temporary_provider')
             or 'fallback_limit' not in gaps or not gaps <= permitted
             or not work.get('searchable')
@@ -248,18 +291,58 @@ def defer_frontier(row, review, config, data):
         started=parse_datetime(saved['started'])
         count=saved['windows']
         prior=saved['covered']
-        if (saved['campaign']!=campaign or started is None or started.tzinfo is None
+        # A sibling may settle while a large search is queued. Only carry
+        # the time and work budget over. Coverage always comes from the
+        # current pass, whose comparisons have independently revalidated.
+        changed=saved['campaign']!=campaign
+        resets=saved.get('scope_changes',0)
+        if (type(resets) is not int or resets<0
+                or (changed and (not best or resets>=2 or not positive.get('built')))
+                or started is None or started.tzinfo is None or started>now
                 or now>=started+FRONTIER_DEADLINE or type(count) is not int
                 or not 0<=count<FRONTIER_WINDOWS or type(prior) is not int
-                or covered<=prior):
+                or (not changed and covered<=prior)):
             return False
     except (KeyError,TypeError,ValueError):
         return False
+    spent=saved.get('spent',0)
+    if type(spent) is not int or spent<0:
+        return False
+    spent+=max(1,positive.get('charged',max(positive.get('live',0),positive.get('built',0))))
+    level=effort(config)
+    limit=SEARCH_LIMITS[level]
+    extension=0
+    # Do not chase large unchanged membership lists after a full unproductive
+    # window. Never call the remaining unexamined editions negative evidence.
+    dry = (saved.get('dry_windows',0) if not changed else 0)
+    dry = dry if type(dry) is int and dry>=0 else 0
+    dry = dry+1 if positive.get('new_hypotheses')==0 and positive.get('charged',0)>=16 else 0
+    no_leads=(work.get('remaining_supported')==0 and work.get('remaining_layout_match')==0
+              and not work.get('defective') and gaps=={'fallback_limit'})
+    if (best and level=='standard' and required-covered>FINISH_EXTENSION
+            and (dry>=2 or dry and ((no_leads and required-covered>16)
+                 or positive.get('viable_hypotheses')==0 and required-covered>64))):
+        summary['search_stop']='unproductive_window'
+        return False
+    if limit is not None and spent>=limit:
+        # A single small final window only when every comparison can
+        # still be accounted for. No extension for gaps, churn or defects.
+        if (spent!=limit or saved.get('extension') or changed
+                or gaps!={'fallback_limit'} or work.get('defective')
+                or not 0<required-covered<=FINISH_EXTENSION
+                or positive.get('uncertified') or positive.get('not_stored')
+                or not positive.get('built')):
+            summary['search_stop']='effort_limit'
+            return False
+        extension=required-covered
     count+=1
-    row.available_at=now+DELAY
+    # Yield the worker immediately. A provider cooldown is governed by
+    # retry_provider and shared request admission, never by this transaction.
+    row.available_at=now
     review.state='retrying'
     review.save(update_fields=['state','updated_at'])
-    row.result={**row.result,'frontier_search':dict(saved,windows=count,covered=covered,required=required,
+    row.result={**row.result,'frontier_search':dict(saved,windows=count,dry_windows=dry,spent=spent,effort=level,campaign=campaign,scope_changes=resets+int(changed),
+                covered=covered,required=required,extension=extension,components=positive.get('components',{}),
                 defective=work.get('defective',0),searchable=work.get('searchable',0)),
                 'frontier_retries':count}
     row.step='waiting_for_identity_search'
@@ -269,6 +352,5 @@ def defer_frontier(row, review, config, data):
         message='Continuing identification evidence search (not a provider error)',
         data={'window':count,'covered':covered,'required':required,'remaining':required-covered,'defective':work.get('defective',0),
               'searchable':work.get('searchable',0)})
-    # Retain the existing attempt outcome category for old statistics.
-    queue.finish_locked(row,'queued',attempt_outcome='provider_wait')
+    queue.finish_locked(row,'queued',attempt_outcome='search_wait')
     return True

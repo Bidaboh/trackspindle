@@ -81,7 +81,7 @@ def record(row, choice=None, track_id=None):
         return
     tags=data.get('tags',{})
     route=(choice.get('route') or choice.get('method') or 'Embedded IDs' if choice else 'Review')
-    route={'exact_pcm':'Exact decoded audio','exact_bytes':'Identical file'}.get(route,route)
+    route={'exact_pcm':'Exact decoded audio','exact_bytes':'Identical file','best_match':'Best match'}.get(route,route)
     from .diagnostics import observation
     observed = (observation(data, '', [choice], choice) if choice else
                 Review.objects.filter(pk=row.result.get('review_id'), job=row).values(
@@ -159,27 +159,36 @@ def gate_input(option, data, summary):
             editions[0]['distinct_separation'] = match['distinct_separation']
     if len(reports)>len(editions):
         editions.append({'release':'other','incomplete':True})
-    return dict(version=GATE_VERSION,option=candidate,data=source,summary=dict(editions=editions,context_limited=bool(summary.get('context_limited')),
+    facts=dict(version=GATE_VERSION,option=candidate,data=source,summary=dict(editions=editions,context_limited=bool(summary.get('context_limited')),
         incomplete=bool(summary.get('incomplete')),conflicts=bool(summary.get('conflicts'))))
+    if option.get('best_match'):
+        facts['best_match_selected'] = True
+    return facts
+
+
+def fixed_profiles():
+    # Best match can change which candidate wins. The historical gate projection
+    # retains one proposal and cannot reproduce a comparison between releases.
+    from . import identification_policy as policy
+    return {key:label for key,label in policy.CHOICES['IDENTIFY_PROFILE'].items() if key != 'best_match'}
 
 
 def compare_profiles(config, facts):
     from . import identification_policy as policy
     inputs = profile_inputs(facts)
-    if inputs is None:
+    if inputs is None or facts.get('best_match_selected'):
         return None
     try:
         return {label:policy.review_reason({**config,'IDENTIFY_PROFILE':key},**inputs)
-                for key,label in policy.CHOICES['IDENTIFY_PROFILE'].items()}
+                for key,label in fixed_profiles().items()}
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):
         return None
 
 
 def recent_profiles():
     from .configuration import effective
-    from . import identification_policy as policy
     config=effective()
-    totals={label:[0,0,0,0] for label in policy.CHOICES['IDENTIFY_PROFILE'].values()}
+    totals={label:[0,0,0,0] for label in fixed_profiles().values()}
     for facts,route in IdentificationOutcome.objects.order_by('-created_at','job').values_list('gates','route')[:500]:
         comparisons = compare_profiles(config,facts)
         if comparisons is None:
@@ -196,12 +205,14 @@ def recent_profiles():
 
 def preview(before, after):
     from . import identification_policy as policy
+    if 'best_match' in (before['IDENTIFY_PROFILE'], after['IDENTIFY_PROFILE']):
+        return {'best_match': True, 'enabling': after['IDENTIFY_PROFILE'] == 'best_match'}
     counts=Counter(total=0,measured=0,passed=0,additional=0,held=0,unavailable=0)
     sample=IdentificationOutcome.objects.order_by('-created_at','job').values_list('gates','route')[:500]
     for facts,route in sample:
         counts['total']+=1
         inputs = profile_inputs(facts)
-        if inputs is None:
+        if inputs is None or facts.get('best_match_selected'):
             counts['unavailable'] += 1
             continue
         try:

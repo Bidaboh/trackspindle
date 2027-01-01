@@ -1,13 +1,30 @@
 {% load static %}
+{% if gnudb_id %}
+<details class="detail-panel"><summary>Compare the extraction log with GnuDB</summary>
+<p>Opening this link sends the CDDB ID calculated from the extraction log to GnuDB. The site may use a different ID or show another disc. Check the tracklist. TrackSpindle sends no audio and stores no results.</p>
+<a href="https://gnudb.org/cd/{{ gnudb_id }}" target="_blank" rel="noopener noreferrer">Look up {{ gnudb_id }} on GnuDB</a>
+</details>
+{% endif %}
 <details class="detail-panel" id="discogs" hx-history="false"><summary><strong>Compare releases with Discogs</strong></summary>
 {% include 'native/discogs_notice.html' %}
 {% if discogs_ready %}
-<p>Search sends the artist and album below to Discogs. Check them before sending. Choose a release or enter its numeric ID. Select up to two MusicBrainz editions on this page for a track comparison. Leave both blank to view Discogs alone.</p>
+<p>Check the selected fields before searching. Only those search terms go to Discogs. Choose a result or enter its numeric release ID to compare against the original file locally. You can also select up to two MusicBrainz editions.</p>
 <form id="discogs-form" action="{% url 'discogs-preview' review.pk %}" method="post" autocomplete="off">
 {% csrf_token %}
+<label class="mb-2">Search by
+<select name="mode" class="form-select">
+<option value="album">Album artist and album</option>
+<option value="song">Track artist and track title</option>
+<option value="album_track">Album and track title</option>
+<option value="release">Album alone</option>
+<option value="barcode">Barcode alone</option>
+</select></label>
 <div class="row g-2">
-<label class="col-sm-6">Artist<input class="form-control" maxlength="200" name="artist" value="{{ discogs_artist }}"></label>
+<label class="col-sm-6">Album artist<input class="form-control" maxlength="200" name="artist" value="{{ discogs_artist }}"></label>
 <label class="col-sm-6">Album<input class="form-control" maxlength="200" name="album" value="{{ prefill.album }}"></label>
+<label class="col-sm-6">Track artist<input class="form-control" maxlength="200" name="track_artist" value="{{ prefill.artist }}"></label>
+<label class="col-sm-6">Track title<input class="form-control" maxlength="200" name="track" value="{{ prefill.title }}"></label>
+<label class="col-sm-6">Barcode<input class="form-control" maxlength="200" name="barcode" value="{{ discogs_barcode }}"></label>
 </div>
 <button class="mt-2 mb-3" type="submit" value="search" disabled>Search Discogs</button>
 <div class="row g-2">
@@ -25,6 +42,6 @@
 <noscript>Enable JavaScript to view temporary comparisons.</noscript>
 <p class="small mt-2">Results clear when you change the search or comparison, leave this page or reach one hour. To accept a placement, return to the original MusicBrainz candidate in Placements.</p>
 <div id="discogs-result" aria-live="polite" class="text-break"></div>
-<script defer src="{% static 'discogs.js' %}?v=rf1"></script>
+<script defer src="{% static 'discogs.js' %}?v=rf2"></script>
 {% else %}<p><a href="{% url 'settings' %}#credentials">Add a Discogs personal access token in Settings</a> to enable optional tracklist comparisons.</p>{% endif %}
 </details>

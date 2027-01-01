@@ -6,7 +6,8 @@ from .models import AlbumObservation
 def remember(row,choice):
     # Called under the identity commit lock. Never turn an inference from this
     # group, a manual approval or a suggestion into a vote for the next file.
-    if (choice.get('shared_resolution') or choice.get('album_supported')
+    from .placement_proof import best_match
+    if (best_match(choice) or choice.get('shared_resolution') or choice.get('album_supported')
             or choice.get('consensus_jobs') or choice.get('provisional_assignment')):
         return
     if choice.get('route') not in ('Embedded IDs','Complete metadata','Release ID and position',
@@ -52,7 +53,10 @@ def discover(config,rows,summary,budget):
     # Deterministic sample for discovery. Every recorded witness is checked
     # against the validated tracklist before any consensus can be used.
     memberships=[]
-    for recording,peer in sorted(peers,key=lambda p:p[0])[:4]:
+    sample=sorted(peers,key=lambda p:p[0])[:4]
+    for recording,peer in sorted(sample,key=lambda p:not p[1].get('confirmed')):
+        if memberships and not set.intersection(*memberships):
+            break
         if peer.get('confirmed'):
             memberships.append({peer['confirmed'][0]})
             continue
@@ -153,7 +157,7 @@ def select(options,summary,common,rows):
     return winner
 
 
-def fence(choice, context, job):
+def fence(choice, context, job, release=None):
     """Fence fresh and reused inputs, retaining separate witness checks."""
     from . import album_context
     from .identity import SelectedPlacementError
@@ -166,6 +170,31 @@ def fence(choice, context, job):
             or not required.issubset(peers) or not required.issubset(states)
             or (witnesses and len(witnesses)<2)):
         raise ValueError('Album evidence changed before placement. Retry identification.')
+    if choice.get('best_match'):
+        claimed = choice['best_match'].get('peers')
+        if (not isinstance(claimed, list) or len(claimed) != len(set(claimed))
+                or not set(claimed) <= peers.keys() & states.keys()):
+            raise SelectedPlacementError('Best match album witnesses changed.')
+        from .album_support import remaster_witnesses
+        scoped = remaster_witnesses(choice,summary,rows,release)
+        if choice.get('remaster_family') and (not scoped or set(scoped)!=set(claimed)):
+            raise SelectedPlacementError('Remaster position witnesses changed.')
+        seen = set(rows[0].get('acoustic_ids',())) if scoped else set()
+        seen.add(choice['recording_id'])
+        roots = set(rows[0]['roots'])
+        for key in claimed:
+            peer = peers[key]
+            hits = peer.get('acoustic_ids') or []
+            raw = peer.get('vote_history') == 'raw' and peer.get('independent_raw') is True
+            if raw and key in scoped and peer.get('remaster_hits'):
+                hits=peer['remaster_hits']
+            if (not (raw or witness_history.permits_vote(peer))
+                    or peer.get('acoustic_complete') is not True or not hits
+                    or (len(hits)!=1 and scoped.get(key) not in hits)
+                    or seen.intersection(hits) or not peer.get('roots') or roots.intersection(peer['roots'])):
+                raise SelectedPlacementError('Best match requires distinct, independent recording evidence.')
+            seen.update(hits)
+            roots.update(peer['roots'])
     shared = choice.get('shared_basis')=='album' or bool(choice.get('album_supported'))
     anchors = choice.get('retained_anchors') or {}
     if ((shared or choice.get('route')=='Album consensus') and len(witnesses)<2
@@ -365,6 +394,8 @@ def retained_anchors(rows, release, config, *, lock=False, audit=None, traces=No
     retained = Location.objects.filter(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'],
         present=True, track_id__in=[v[0] for v in history.values()],
         asset__quality__lossless__album_eligible=True,asset__pcm_sha256__in=[p['audio'] for p in peers.values()])
+    from .placement_proof import independent_locations
+    retained = independent_locations(retained)
     if lock:
         retained = retained.select_for_update(of=('self',),skip_locked=True)
     sources = {(loc.track_id,loc.asset.pcm_sha256):loc for loc in retained.select_related(

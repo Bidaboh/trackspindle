@@ -23,9 +23,11 @@
       Allow the next inventory and source check to finish before retiring a directory.</p>
   {% endif %}
   {% if request.user.is_staff and not sweeping %}
-  <form class="dashboard-actions flex-wrap" method="post" action="{% url 'reconsider' %}?inbox={{ inbox|urlencode }}">{% csrf_token %}
+  <form id="best-match-preview" class="dashboard-actions flex-wrap" method="post" action="{% url 'reconsider' %}?inbox={{ inbox|urlencode }}">{% csrf_token %}
     <a class="dashboard-button dashboard-button-small" href="{% url 'reconsider' %}">Reconsider Identification</a>
+    {% if previews.best_match %}<button class="dashboard-button dashboard-button-small" name="scope" value="best_match">Preview Best match</button>{% endif %}
     {% if previews.filtered %}<button class="dashboard-button dashboard-button-small" name="scope" value="filtered">Preview filtered identities</button>{% endif %}
+    {% if previews.provider_pause %}<button class="dashboard-button dashboard-button-small" name="scope" value="provider_pause">Preview provider interruptions</button>{% endif %}
     {% if previews.changed %}<button class="dashboard-button dashboard-button-small" name="scope" value="changed">Preview identities with new evidence</button>{% endif %}
     {% if previews.all %}<button class="dashboard-button dashboard-button-small" name="scope" value="discovery">Preview new artist searches</button>{% endif %}
     {% if previews.all %}<button class="dashboard-button dashboard-button-small" name="scope" value="all">Preview all pending identities</button>{% endif %}
@@ -34,7 +36,8 @@
     {% if not previews.all %}No identity reviews are pending. For a quality review, choose Open review to inspect the audio checks.
     {% else %}
       {% if state == 'pending' and not previews.filtered %}No pending identity reviews match these filters. {% endif %}
-      Identity previews exclude quality reviews. The all-pending, new-evidence and artist search previews ignore inbox filters. Artist searches target earlier raw reviews with no candidates or limited search results. You can inspect the selection before queuing anything.
+      {% if previews.best_match %}Best match compares saved evidence and the local catalog across eligible pending identities. It leaves settings, jobs, prior approvals and manual returns unchanged.{% endif %}
+      Identity previews exclude quality reviews. {% if previews.provider_pause %}Provider interruptions covers the whole inbox. Use it after AcoustID or MusicBrainz recovers.{% endif %} Best match, all-pending, new-evidence and artist search previews ignore inbox filters. Artist searches target earlier raw reviews with no candidates or limited search results. You can inspect the selection before queuing anything.
       {% if not previews.changed %}No pending identities have new evidence.{% endif %}
     {% endif %}
   </p>

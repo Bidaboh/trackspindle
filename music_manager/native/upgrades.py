@@ -153,7 +153,9 @@ def previous_layout(track,old):
 
 @transaction.atomic
 def plan(job,old,source,asset,role,relative,config,track,metadata_only=False,*,layout=None):
+    from .placement_proof import require_uncontested
     queue.owned(job)
+    require_uncontested(track.pk, asset.pk, old.asset_id, job.result.get('asset_id'))
     if not old.managed or old.track_id!=track.pk or not old.present or not old.asset_id:
         raise ValueError('Previous path is not an explicitly manager-installed current track')
     naming.require_discoverable(relative,config)
@@ -228,6 +230,52 @@ def _file_record(source, dest, sha, observation):
             'signature': observation, 'sha256': sha}
 
 
+def arrival_signature(op, phase):
+    """A live rename can produce a separate target observation. Hardlinks cannot."""
+    from .publication import manifest_hash
+    key = 'file_' + phase
+    evidence = op.details.get(key, {})
+    record = op.details.get(key + '_arrival')
+    if key + '_arrival' not in op.details:
+        return evidence.get('signature')
+    if (not isinstance(record,dict) or not evidence.get('signature')
+            or not isinstance(record.get('signature'),str) or len(record['signature']) != 64
+            or record.get('binding') != manifest_hash([str(op.pk),phase,evidence,record['signature']])):
+        raise ValueError('Invalid track arrival receipt. Inspect the operation.')
+    return record['signature']
+
+
+def _archive_owner(previous):
+    return [str(previous.pk),previous.generation,previous.signature,previous.portable_signature]
+
+
+def _matches_departure(op, previous):
+    if 'archive_owner' in op.details:
+        return op.details['archive_owner'] == _archive_owner(previous)
+    return previous.portable_signature == op.details['file_archive']['signature']
+
+
+def _check_archived(op, archive, previous):
+    if 'file_archive_arrival' not in op.details:
+        _check_original(archive, previous)
+    elif (not _matches_departure(op,previous)
+            or portable_signature(archive.lstat()) != arrival_signature(op,'archive')):
+        raise ValueError('Archive does not match the original managed observation.')
+
+
+def refresh_restored_location(op):
+    """Under the final cancellation lock, only rebind the original managed row."""
+    previous = _previous(op,lock=True)
+    restored = Path(previous.root) / previous.relative_path
+    info = restored.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not _matches_departure(op,previous)
+            or portable_signature(info) != arrival_signature(op,'restore')):
+        raise ValueError('Restored track identity changed. Keep the operation open.')
+    previous.signature,previous.portable_signature = signature(info),portable_signature(info)
+    previous.generation += 1
+    previous.save(update_fields=['signature','portable_signature','generation','updated_at'])
+
+
 def _validate_moves(op, dest, old, stage, archive):
     """Version 0 is the unversioned journal. Never infer a missing leg from content."""
     d = op.details
@@ -244,6 +292,7 @@ def _validate_moves(op, dest, old, stage, archive):
         ('restore', archive, old, d['old_sha']),
     ):
         key = 'file_' + leg
+        arrival_signature(op,leg)
         if key in d:
             record = d[key]
             if (not isinstance(record, dict) or not record.get('signature')
@@ -261,7 +310,7 @@ def _validate_moves(op, dest, old, stage, archive):
             # Earlier interrupted two-name rollbacks recorded the reverse
             # link before advancing the archive phase.
             phases.add('archive_prepared')
-        if d['file_restore']['signature'] != d.get('file_archive', {}).get('signature'):
+        if d['file_restore']['signature'] != arrival_signature(op,'archive'):
             raise ValueError('Missing matching archive evidence for track restoration.')
     elif 'file_install' in d:
         phases = {'install_prepared', 'install_synced'}
@@ -279,7 +328,8 @@ def archive_matches(op, archive):
     d = op.details
     prior = Path(d['root']) / d['old_relative']
     return (same(archive, d['old_sha']) and d.get('file_archive') ==
-            _file_record(prior, archive, d['old_sha'], portable_signature(archive.lstat())))
+            _file_record(prior, archive, d['old_sha'], d.get('file_archive',{}).get('signature'))
+            and arrival_signature(op,'archive') == portable_signature(archive.lstat()))
 
 
 def require_completed_moves(op, dest, old, stage, archive):
@@ -326,12 +376,17 @@ def require_cancellable(op, dest, old, stage, archive):
             raise ValueError('Track names disagree with the completed move. Preserve both copies.')
         if not archive_matches(op, archive):
             raise ValueError('Previous track archive lacks a matching move record.')
-        _check_original(archive, previous)
+        _check_archived(op, archive, previous)
     else:
         if 'file_archive' in d and 'file_restore' not in d and d.get('install_phase') != 'archive_prepared':
             raise ValueError('Recorded track archive is missing. Preserve the operation.')
         if not same(old, d['old_sha']):
             raise ValueError('Previous managed track is missing or changed.')
+        if 'file_restore_arrival' in d:
+            if (not _matches_departure(op,previous)
+                    or portable_signature(old.lstat()) != arrival_signature(op,'restore')):
+                raise ValueError('Restored identity changed.')
+            return
         _check_original(old, previous)
         if 'file_archive' in d and portable_signature(old.lstat()) != d['file_archive']['signature']:
             raise ValueError('Original does not match the recorded archive move.')
@@ -431,13 +486,15 @@ def _admit_archive(op, source, archive, staged):
 
 def move_file(op, source, dest, sha, phase, *, previous=None, staged=None):
     """Journal the source observation before a no-replace move, including both-link recovery."""
-    from .publication import _rename_exclusive, _record_move
+    from .publication import _rename_exclusive, _record_move, manifest_hash
+    from contextlib import ExitStack
     if (op.details.get('kind') != 'track_upgrade' or op.details.get('role') not in ('pre-share','jellyfin')
             or source == dest or phase not in ('archive', 'install', 'restore')):
         raise ValueError('Unexpected track move')
     key = 'file_' + phase
     evidence = op.details.get(key)
-    with retention.open_directory(source.parent) as src, retention.open_directory(dest.parent) as dst:
+    with retention.open_directory(source.parent) as src, retention.open_directory(dest.parent) as dst, ExitStack() as pins:
+        moved = False
         original = retention.entry_info(src, source.name)
         target = retention.entry_info(dst, dest.name)
         if original:
@@ -446,20 +503,22 @@ def move_file(op, source, dest, sha, phase, *, previous=None, staged=None):
             if phase == 'archive' and (not previous or not observation_matches(
                     original, previous.signature, previous.portable_signature)):
                 raise ValueError('Archive source no longer matches the managed track.')
-            if phase == 'restore' and op.details.get('file_archive') != _file_record(
-                    dest, source, sha, current['signature']):
+            if phase == 'restore' and not archive_matches(op,source):
                 raise ValueError('Restoration requires the original archive receipt.')
             if phase == 'install' and op.details.get('file_stage', current)['signature'] != current['signature']:
                 raise ValueError('Installation source is not the recorded stage.')
             if evidence is None:
                 if target is not None:
                     raise ValueError('Occupied track destination without a recorded move')
-                _record_move(op, **{key: current}, install_phase=phase + '_prepared')
+                owner = {'archive_owner':_archive_owner(previous)} if phase=='archive' else {}
+                _record_move(op, **{key: current}, **owner, install_phase=phase + '_prepared')
                 evidence = current
             elif evidence != current:
                 raise ValueError('Track move no longer matches its recorded source')
             if target is None:
                 if phase == 'archive':
+                    if 'archive_owner' in op.details and not _matches_departure(op,previous):
+                        raise ValueError('Original catalog observation changed before archival.')
                     _admit_archive(op, source, dest, staged)
                 retention.require_claim(operation=op)
                 _require_current(op)
@@ -468,13 +527,35 @@ def move_file(op, source, dest, sha, phase, *, previous=None, staged=None):
                         or not os.path.samestat(os.fstat(src), source.parent.lstat())
                         or not os.path.samestat(os.fstat(dst), dest.parent.lstat())):
                     raise ValueError('Track path changed before installation')
+                pin = os.open(source.name,os.O_PATH | os.O_NOFOLLOW,dir_fd=src)
+                pins.callback(os.close,pin)
+                if not os.path.samestat(original,os.fstat(pin)):
+                    raise ValueError('Track source changed before the rename.')
                 code = _rename_exclusive(src, source.name, dst, dest.name)
+                moved = code == 0
                 if code in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
                     os.link(source.name, dest.name, src_dir_fd=src, dst_dir_fd=dst, follow_symlinks=False)
                 elif code:
                     raise OSError(code, os.strerror(code), str(dest))
         observed = _verified_file(dst, dest.name, sha)
-        if evidence != _file_record(source, dest, sha, portable_signature(observed)):
+        updates = {}
+        expected = arrival_signature(op,phase)
+        actual = portable_signature(observed)
+        if not evidence or evidence != _file_record(source,dest,sha,evidence['signature']):
+            raise ValueError('Track move evidence changed')
+        if moved:
+            held = os.fstat(pin)
+            if (not os.path.samestat(os.fstat(src),source.parent.lstat())
+                    or not os.path.samestat(os.fstat(dst),dest.parent.lstat())
+                    or not (os.path.samestat(held,original) or os.path.samestat(held,observed))
+                    or (not os.path.samestat(held,observed) and os.readlink(f'/proc/self/fd/{pin}') != str(dest))
+                    or original.st_size != observed.st_size or original.st_mtime_ns != observed.st_mtime_ns
+                    or key+'_arrival' in op.details):
+                raise ValueError('Track rename lost its original identity.')
+            if actual != expected or (phase=='restore' and 'file_archive_arrival' in op.details):
+                updates[key+'_arrival'] = {'signature':actual,
+                    'binding':manifest_hash([str(op.pk),phase,evidence,actual])}
+        elif actual != expected:
             raise ValueError('Cannot prove the destination belongs to this track move')
         os.fsync(dst)
         remaining = retention.entry_info(src, source.name)
@@ -484,7 +565,7 @@ def move_file(op, source, dest, sha, phase, *, previous=None, staged=None):
             retention.require_claim(operation=op)
             _require_current(op)
             remaining = retention.entry_info(src, source.name)
-            if (not original or not remaining or signature(remaining) != signature(original)
+            if (moved or not original or not remaining or signature(remaining) != signature(original)
                     or not os.path.samestat(remaining, observed)
                     or not os.path.samestat(observed, dest.lstat())
                     or not os.path.samestat(os.fstat(src), source.parent.lstat())
@@ -494,7 +575,7 @@ def move_file(op, source, dest, sha, phase, *, previous=None, staged=None):
         os.fsync(src)
         if not os.path.samestat(observed, dest.lstat()):
             raise ValueError('Installed track changed before registration')
-        _record_move(op, install_phase=phase + '_synced')
+        _record_move(op, install_phase=phase + '_synced', **updates)
 
 
 def execute(job,op,config,source_override=None):
@@ -504,6 +585,8 @@ def execute(job,op,config,source_override=None):
     with retention.resource_lock('native-album-folder:'+str(dest.parent)),destination_locks(dest,oldpath,stage,archive):
         if op.job_id != job.pk or op.state != 'pending' or 'file_restore' in d:
             raise ValueError('Invalid or reversing track operation. Inspect before retrying.')
+        from .placement_proof import require_uncontested
+        require_uncontested(d['track'], d['asset'], d['old_asset'], job.result.get('asset_id'))
         _require_current(op)
         _validate_moves(op, dest, oldpath, stage, archive)
         previous = _previous(op)
@@ -513,7 +596,7 @@ def execute(job,op,config,source_override=None):
         if archived:
             if not archive_matches(op, archive):
                 raise ValueError('Occupied archive without matching move evidence. Preserve both versions.')
-            _check_original(archive, previous)
+            _check_archived(op, archive, previous)
         elif 'file_archive' in d and d.get('install_phase') != 'archive_prepared':
             raise ValueError('Recorded track archive disappeared. Preserve the operation.')
         installed = same(dest,op.expected_sha256)
@@ -551,13 +634,14 @@ def execute(job,op,config,source_override=None):
                 or _present(stage) or (dest != oldpath and _present(oldpath))):
             raise ValueError('Upgrade recovery bytes do not match intent')
         info = dest.lstat()
-        if not stat.S_ISREG(info.st_mode) or portable_signature(info) != op.details['file_install']['signature']:
+        if not stat.S_ISREG(info.st_mode) or portable_signature(info) != arrival_signature(op,'install'):
             raise ValueError('Installed track no longer matches the recorded move.')
         with retention.claim_guard(job, operation=op):
             from .association_guard import fence
             fence()
             _require_current(op, lock=True)
             previous = _previous(op, lock=True)
+            _check_archived(op, archive, previous)
             if previous.path_key!=op.resource_key:
                 previous.present=False;previous.managed=False;previous.save(update_fields=['present','managed','updated_at'])
             loc,created=Location.objects.select_for_update().get_or_create(path_key=op.resource_key,defaults={
@@ -574,6 +658,8 @@ def execute(job,op,config,source_override=None):
             loc.portable_signature=portable_signature(info)
             if not created:loc.generation+=1
             loc.save()
+            from .placement_proof import inherit
+            inherit([(d['track'], job.result.get('asset_id'), d['asset'])])
             op.state='done';op.save(update_fields=['state','updated_at'])
             if not d.get('metadata_only'):
                 from .identity_progress import permanent_audio
@@ -638,7 +724,11 @@ def retain_best(job,source,role,relative,asset,config,track,reasons,comparisons=
     if not same(oldpath,old.asset.sha256):
         raise ValueError('Existing catalog file changed')
     from .metadata import equivalent
-    if old.asset_id==asset.pk or equivalent(old.asset,asset,track.pk):
+    from .return_review import restored_copy
+    if (old.asset_id==asset.pk or equivalent(old.asset,asset,track.pk)
+            or restored_copy(job,old) and not authenticity_downgrade(asset,old.asset)
+               and not authenticity_downgrade(old.asset,asset)):
+
         # A previously ineligible separate tag revision cannot satisfy newly
         # eligible retention merely through lineage. Keep its bytes protected.
         if eligible_lossless(asset) and not eligible_lossless(old.asset):

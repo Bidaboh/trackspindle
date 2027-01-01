@@ -8,6 +8,8 @@
     {% else %}<p>Inspect the recorded evidence. Ask an administrator about any changes or retry.</p>{% endif %}
     {% if job and not compact %}
       {% if recovery.target == 'audio' and track %}<a href="{% url 'catalog' %}?track={{ track|urlencode }}">Compare current audio locations</a>
+      {% elif recovery.target == 'move_review' and user.is_staff %}<a href="{% url 'system' %}?tab=recovery">Open System recovery</a>
+      {% elif recovery.target == 'move_review' %}<a href="#job-file-operations" data-job-tab-link>Inspect file operations</a>
       {% elif recovery.target == 'operations' or recovery.target == 'system' %}<a href="#job-file-operations" data-job-tab-link>Inspect file operations</a>
       {% elif recovery.target == 'container' %}<a href="#job-results" data-job-tab-link>Inspect container findings</a>
       {% elif recovery.target == 'source' %}<a href="#job-source" data-job-tab-link>Check source</a>

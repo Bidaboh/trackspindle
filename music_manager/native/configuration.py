@@ -267,7 +267,7 @@ HELP={
     'PRE_SHARE_DIRECTORY_PATH':'Eligible lossless tracks (validated GENUINE or INCONCLUSIVE) and optional hidden review holds.',
     'SHARE_DIRECTORY_PATH':'Six publication profile directories. Changing this setting never moves existing media.',
     'JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH':'Permanent playback audio and album artwork.',
-    'MAX_CONCURRENT_CONVERSIONS':'Simultaneous publication track builds, including audio verification. 0 uses the available workers. Lower this if conversions compete for CPU. Running builds finish normally.',
+    'MAX_CONCURRENT_CONVERSIONS':'Maximum simultaneous track builds across albums, including verification. 0 uses the worker limit. Up to four tracks per album can run together. CPU, memory and storage pressure can reduce concurrency. Running builds finish normally.',
     'MAX_SCRATCH_MIB':'Maximum combined estimated scratch space in MiB for publication builds and temporary lossless scans. 0 disables this extra limit. If one track exceeds this limit, raise it before retrying. An initial adoption failure holds raw processing until retried or deferred. This is an estimate, not a filesystem quota.',
     'NUMBER_OF_WORKERS':'Concurrent processing jobs (maximum in adaptive mode); 0 stops new worker slots after active jobs finish. More workers require additional CPU, memory, scratch space and PostgreSQL connections.',
     'ADAPTIVE_WORKERS':'Check ready work and resource pressure about every five seconds. Active jobs drain after reductions. Zero keeps workers off.',

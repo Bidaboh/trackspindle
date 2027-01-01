@@ -78,6 +78,10 @@
             <p data-reuse hidden>Existing recording details stay unchanged. Track title and credit apply to this placement only.</p>
           {% else %}
             <h2 class="mt-3">Edition details</h2>
+            {% if extra %}<fieldset><legend>Possible extended edition</legend>
+            <label>{{ form.extend }} Include these extra tracks in the new draft</label>
+            <ol start="{{ extra.0.position }}">{% for row in extra %}<li>{{ row.title }} · {{ row.artist }}</li>{% endfor %}</ol>
+            <p>These titles and credits come from files in review. They do not establish an official release. Audio stays unassigned until you approve it separately.</p></fieldset>{% endif %}
             {% include 'native/manual_field.html' with field=form.name %}
             {% include 'native/manual_field.html' with field=form.credit %}
             {% include 'native/manual_field.html' with field=form.credit_identity %}

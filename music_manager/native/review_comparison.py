@@ -13,6 +13,7 @@ FIELDS = {
     'date':'Release date', 'releasecountry':'Country', 'discnumber':'Disc', 'tracknumber':'Track',
 }
 METHODS = {'approved_association':'Saved suggestion','catalog_lookup':'Established catalog tracklist','catalog_consensus':'Catalog consensus', 'exact_bytes':'Identical file bytes', 'exact_pcm':'Identical decoded audio',
+           'retained_acoustic':'Acoustic match to a retained position',
            'acoustic':'Acoustic similarity', 'manual_catalog':'Manual catalog search', 'manual_local':'Approved manual placement'}
 
 
@@ -989,6 +990,27 @@ def candidate_id(value):
     if value and value.isascii() and value.isdigit() and len(value) <= 19 and 0 < int(value) < 2**63:
         return int(value)
     return None
+
+
+def recording_rows(choices, recording):
+    """Filter an existing candidate set without changing approval or rank."""
+    return choices.filter(Q(evidence__recording_id=recording) |
+                          Q(evidence__provider_link__recording_id=recording) |
+                          Q(evidence__evidence_recording_id=recording))
+
+
+def recording_focus(choices, analysis):
+    context = analysis.get('album_context') or {}
+    support = context.get('supported_recording') or context.get('provisional_recording')
+    if not isinstance(support, dict) or not identity.valid_external_id(support.get('recording')):
+        return None
+    recording = support['recording']
+    first = recording_rows(choices, recording).order_by(*RANKING).values('evidence__text').first()
+    text = (first or {}).get('evidence__text') or {}
+    return dict(id=recording, provisional=support.get('provisional') is True, available=bool(first), position=support.get('position') is True,
+                reason=metadata_fields.safe_display(support.get('reason')),
+                artist=metadata_fields.safe_display(text.get('artist')),
+                title=metadata_fields.safe_display(text.get('title')))
 
 
 def matching_records(choices, params):

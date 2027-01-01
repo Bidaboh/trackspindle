@@ -38,10 +38,11 @@ FLAGS = ('version_conflict','recording_conflict','id_conflict','placement_confli
          'whole_release_total','short_track_exact','year_equivalent','copyright_label_hint','single_without_hit','country_equivalent','repeated_guest','confirmed_single','remix_exception','dateless_exact','structured_version_exception','release_event_date')
 NUMBERS = ('score','duration_delta_ms','recording_delta_ms','release_track_delta_ms','provider_recording_delta_ms','disc','position','album_rank',
            'assignment_margin','disc_count','track_count','album_track_count','peer_count','source_track_total','source_disc_total')
-CODES = {name for name, _ in RULES} | {'AUTOMATIC','PLACEMENT_REQUIREMENTS','TIMING_MISSING',
+CODES = {name for name, _ in RULES} | {'AUTOMATIC','MANUAL_RETURN','PLACEMENT_REQUIREMENTS',
+        'INVALID_SOURCE_IDENTIFIER','BEST_MATCH_EVIDENCE_CHANGED','PLACEMENT_PREREQUISITE','RECORDING_SUPPORTED','FILENAME_CONFLICT','TIMING_MISSING',
         'COMPETITOR_ISRC_MISSING','FILENAME_DIFFERENCE','ALBUM_ASSIGNMENT_WAITING',
         'ACOUSTIC_CONFLICT','TAGGED_SLOT_UNSUPPORTED','RECORDING_AMBIGUOUS','CATALOG_ISRC_MISSING','NO_DECISION','OTHER'}
-PROFILES = ('balanced','permissive','strict','custom','review')
+PROFILES = ('balanced','permissive','best_match','strict','custom','review')
 
 
 # Before diagnostic codes, first outcomes stored the category produced by
@@ -105,7 +106,7 @@ def checks(option):
                   'mismatches':[field for field,state in local.items() if state=='different']}
     for key, code in (('assignment_tied','ALBUM_ASSIGNMENT_AMBIGUOUS'),
                       ('version_conflict','VERSION_CONFLICT'), ('totals_conflict','TRACK_POSITION_CONFLICT'),
-                      ('id_conflict','IDENTIFIER_CONFLICT'), ('code_conflict','IDENTIFIER_CONFLICT'),
+                      ('invalid_identifiers','INVALID_SOURCE_IDENTIFIER'), ('id_conflict','IDENTIFIER_CONFLICT'), ('code_conflict','IDENTIFIER_CONFLICT'),
                       ('recording_conflict','ACOUSTIC_CONFLICT'), ('conflicting_tags','SOURCE_CONFLICT')):
         if key == 'code_conflict' and 'identifier_disagreement' in option:
             # The worker also blocks on totals through code_conflict. Report the
@@ -149,6 +150,7 @@ def leader(options):
 
 SEARCH_GAPS = {
     'artist_browse':'Artist release list was incomplete or exceeded the search budget',
+    'membership_limit':'Recording membership lookups left unexamined',
     'sparse_limit':'Sparse discovery exceeded the advisory budget',
     'sparse_advisory':'Sparse discovery results require manual comparison',
     'membership_changed':'Recording membership cache version changed',
@@ -285,6 +287,30 @@ def placement_explanation(options, summary, reason):
             if hint:
                 return 'PROVIDER_NO_CANDIDATES', 'No matching placement found. ' + hint + ' Search by recording or release.'
         return None
+    if summary.get('profile')=='best_match':
+        # The final gate inspected the actual winner. A different display
+        # leader must never replace its reason, even if it ranks higher.
+        stage = summary.get('replay_stage')
+        if stage in ('profile','prerequisite'):
+            code = reason_code(reason)
+            if reason.startswith('Invalid source identifiers'):
+                code = 'INVALID_SOURCE_IDENTIFIER'
+            elif reason.startswith('Best match evidence changed'):
+                code = 'BEST_MATCH_EVIDENCE_CHANGED'
+            elif reason.startswith('Filename'):
+                code = 'FILENAME_CONFLICT'
+            elif code=='PLACEMENT_REQUIREMENTS':
+                code = 'POLICY_REVIEW' if stage=='profile' else 'PLACEMENT_PREREQUISITE'
+            detail = summary.get('best_match_review',{}).get('reason')
+            return code, reason + ('. '+detail if detail and detail!=reason else '')
+        result = summary.get('best_match_review')
+        if result and not summary.get('catalog_agreement'):
+            if result['status']=='recording':
+                return 'RECORDING_SUPPORTED', result['reason']
+            if result['status']=='incomplete':
+                return 'PROVIDER_INCOMPLETE', result['reason']
+            if reason_code(reason)=='PLACEMENT_REQUIREMENTS':
+                return (checks(leader(options))['failed'] or ['PLACEMENT_PREREQUISITE'])[0], result['reason']
     if 'placements fit the evidence' in reason:
         viable = [o for o in options if o.get('eligible') and o.get('recording_id')
                   and o.get('release_id') and not o.get('local_track_id')]
@@ -382,6 +408,9 @@ def observation(data, reason, options, choice=None):
     diagnostic = group.get('diagnostics') or {}
     lead = choice or leader(options)
     facts = checks(lead) if lead else dict(failed=[],missing=[],waiting=[],advisory=[])
+    if choice and choice.get('best_match'):
+        facts['advisory'] = sorted(set(facts['advisory'] + facts['failed']))
+        facts['failed'] = []
     primary = reason_code(reason)
     if choice:
         primary = 'AUTOMATIC'
@@ -412,6 +441,8 @@ def observation(data, reason, options, choice=None):
     requirements.update({key:group[key] for key in ('context_limited','incomplete','second_pass')
                          if type(group.get(key)) is bool})
     if options:
+        for field in ('barcode','isrc','label','catalognumber'):
+            requirements['invalid_'+field] = field in (data.get('identifiers') or {}).get('invalid',[])
         requirements['profile_evaluated'] = bool(group.get('gate_input'))
         requirements['album_compared'] = bool(group.get('editions'))
         requirements['source_conflict'] = bool(group.get('conflicts'))
@@ -419,7 +450,9 @@ def observation(data, reason, options, choice=None):
         requirements.update({'acoustic_' + k:proof[k] for k in ('resolved','over_budget','catalog_conflict','delayed')
                              if type(proof.get(k)) is bool})
     from .identification_evidence import dimensions
-    values = dict(schema=1, evidence_dimensions=dimensions(lead,group), pass_reason=group.get('pass_reason'),arrangement_editions=group.get('arrangement_editions'), arrangement_hits=group.get('arrangement_hits'),
+    from .provider_report import decision
+    values = dict(schema=1, provider_evidence=decision(data,group,not choice and primary!='QUALITY_REVIEW'),
+                  evidence_dimensions=dimensions(lead,group), pass_reason=group.get('pass_reason'),arrangement_editions=group.get('arrangement_editions'), arrangement_hits=group.get('arrangement_hits'),
                   shared_checks=group.get('shared_checks',{}),
                   assignment_differences=group.get('assignment_differences',[]),
                   rejected_inputs=[dict(job=i.get('job'),note=i.get('note'),provisional=i.get('provisional')) for r in group.get('editions') or []
@@ -427,16 +460,18 @@ def observation(data, reason, options, choice=None):
                   territory_check=group.get('territory_check'),
                   manifest_differences=group.get('manifest_differences',[]),
                   edition_comparison=group.get('edition_comparison',{}),
-                  search_gaps=group.get('search_gaps', {}),
-                  fallback=group.get('fallback', {}), positive_comparisons=group.get('positive_comparisons',{}), membership_reuse=group.get('membership_reuse',{}), targeted_discovery=group.get('targeted_discovery',{}), frontier_work=group.get('frontier_work',{}), frontier_defects=group.get('frontier_defects',{}), sparse_discovery=group.get('sparse_discovery',{}), evidence_graph=group.get('evidence_graph',{}), profile=group.get('profile'), checks=facts, requirements=requirements,
+                  remaster_checks=[dict(r['remaster_check'],edition=r.get('release'))
+                      for r in group.get('editions',[]) if r.get('remaster_check')],
+                  registration=group.get('registration',{}), search_gaps=group.get('search_gaps', {}),
+                  album_search=group.get('album_search',{}), fallback=group.get('fallback', {}), positive_comparisons=group.get('positive_comparisons',{}), membership_reuse=group.get('membership_reuse',{}), targeted_discovery=group.get('targeted_discovery',{}), frontier_work=group.get('frontier_work',{}), frontier_defects=group.get('frontier_defects',{}), sparse_discovery=group.get('sparse_discovery',{}), evidence_graph=group.get('evidence_graph',{}), profile=group.get('profile'), checks=facts, requirements=requirements,
                   missing_fields=[k for k in FIELDS if not tags.get(k)],
                   alternatives=diagnostic.get('alternatives', len(options)), policy=group.get('limits'), second_pass=group.get('second_pass'),
                   comparison=proof, recording_competition=group.get('recording_competition',{}), acoustic=acoustid.evidence(data.get('acoustid'))['scores'],
                   provider=group.get('acoustic_status'), incomplete=group.get('incomplete'),
                   transient=bool(group.get('temporary_provider')), album=[
-                      {key:report[key] for key in ('release','rank','coverage','margin','separation',
+                      dict({key:report[key] for key in ('release','rank','coverage','margin','separation',
                        'matched','provisional_count','potential_positions','potential_coverage','missing_tagged_track','collisions','order_breaks','tied','competing','incomplete','isolated')
-                       if key in report} for report in group.get('editions') or []],
+                       if key in report}, collision_evidence=(report.get('best_match_inputs') or {}).get('collision_evidence',[])) for report in group.get('editions') or []],
                   family=(data.get('technical') or {}).get('format_family'),
                   lead={k:lead[k] for k in FLAGS+NUMBERS+('recording_id','release_id','track_id',
                         'evidence_recording_id','identifiers','matched_fields','mismatches','acoustic_class',
@@ -446,6 +481,32 @@ def observation(data, reason, options, choice=None):
                   quality=(data.get('quality') or {}).get('lossless',{}).get('verdict') if
                           isinstance((data.get('quality') or {}).get('lossless'),dict) else None,
                   fields={k:tags[k] for k in FIELDS+('isrc',) if tags.get(k)})
+    if not reason.startswith('Quality'):
+        values['exceptions']=((choice or {}).get('best_match') or {}).get('exceptions',[])
+        values['manifest_recovery']=group.get('manifest_recovery')
+        gaps = group.get('search_gaps') or {}
+        values['search_stop']=group.get('search_stop') or (
+            'provider_wait' if group.get('temporary_provider') or group.get('provider_wait') else
+            'fallback_limit' if 'fallback_limit' in gaps else 'sparse_limit' if 'sparse_limit' in gaps else
+            'incomplete' if gaps or group.get('incomplete') else 'accepted' if choice else
+            'no_candidates' if not options else 'unresolved')
+        values['copy_comparison']=group.get('copy_comparison',{})
+        hint=group.get('supported_recording') or group.get('provisional_recording') or {}
+        values['recording_state']=('accepted' if choice else 'supported' if group.get('supported_recording')
+                                   else 'provisional' if hint else 'unresolved')
+        values['recording_hint']=hint.get('recording') if not choice else choice.get('recording_id')
+        if choice and choice.get('best_match'):
+            selected = choice.get('recording_id')
+            report = next((v for v in group.get('editions',[]) if v.get('release')==choice.get('release_id')), {})
+            members = (report.get('best_match_inputs') or {}).get('release_hits',[])
+            if members and selected in members:
+                values['rival_decisions'] = {mid:('different_slot_code_timing' if mid in members
+                    else 'outside_selected_release') for mid in values['acoustic'] if mid!=selected}
+        values['edition_state']=('unresolved' if not choice else 'inferred'
+                if (choice.get('best_match') or {}).get('inferred') or (choice.get('best_match') or {}).get('edition_inferred')
+                else 'explicit' if choice.get('edition_match') else 'accepted')
+    if group.get('match_trace') and not reason.startswith('Quality'):
+        values['match_trace'] = group['match_trace']
     if group.get('replay_policy') and not reason.startswith('Quality'):
         # A passed profile followed by a rejected registration is still a review.
         stage = group.get('replay_stage', 'upstream')
@@ -476,8 +537,11 @@ def bind_review(review, job, local=None):
         'review':str(review.pk), 'attempt':job.attempts, 'policy':policy,
         'base':original.pk if original else None, 'keys':list(data), 'extra':extra,
         'local':local.pk if local else None, 'album_from_local':album})
+    # A staff return opens before the first worker attempt, without a local
+    # comparison yet. Its protected source still needs an identity decision.
+    purpose = 'identity' if local or review.diagnostic_code=='MANUAL_RETURN' else 'quality'
     review.diagnostic = {**(review.diagnostic or {}), 'review_evidence':{
-        'attempt':job.attempts, 'record':saved.pk, 'purpose':'identity' if local else 'quality'}}
+        'attempt':job.attempts, 'record':saved.pk, 'purpose':purpose}}
     review.save(update_fields=['diagnostic'])
 
 
@@ -502,8 +566,12 @@ def review_inputs(review, *, preloaded=None):
         if not entry or entry.job_id!=review.job_id or entry.kind!='review_analysis':
             return unknown
         data = entry.payload
+    attempt = reference.get('attempt')
+    initial_return = (type(attempt) is int and attempt==0 and review.diagnostic_code=='MANUAL_RETURN'
+                      and reference.get('purpose')=='identity')
     if (not isinstance(data,dict) or data.get('review')!=str(review.pk)
-            or not valid_id(data.get('attempt')) or data['attempt']!=reference.get('attempt')
+            or not (valid_id(attempt) or initial_return)
+            or type(data.get('attempt')) is not int or data['attempt']!=attempt
             or not isinstance(data.get('extra'),dict) or not isinstance(data.get('keys'),list)):
         return unknown
     ids = {k:data[k] for k in ('base','local') if data.get(k) is not None}
@@ -517,6 +585,8 @@ def review_inputs(review, *, preloaded=None):
                            or not isinstance(entry.payload,dict)):
             return unknown
         parts[key] = entry.payload if entry else {}
+    if initial_return and parts['base'].get('return_source_checkpoint') is not True:
+        return unknown
     inputs = {**parts['base'], **data['extra']}
     if data.get('album_from_local'):
         if 'album_context' not in parts['local']:
@@ -613,5 +683,8 @@ def review_step(review):
                              if isinstance(extra,list) and k in extra and k != code],
                 gaps=[label for key,label in SEARCH_GAPS.items() if key in gaps],
                 peers=trial.get('independent') if trial.get('status')=='consistent' else None,
+                album_pages=sparse.get('album_pages'), cached=sparse.get('album_cache_hits'),
+                groups=sparse.get('release_groups'), scoped=sparse.get('artist_scoped'),
+                extended=sparse.get('extended_editions'),
                 pages=sparse.get('artist_pages'), editions=sparse.get('new_editions'),
                 candidates=sparse.get('new_candidates'), engine=review.diagnostic_engine)

@@ -347,6 +347,8 @@ def case_state(row, versions, revision):
                    or loc.signature != job.signature)
     if job.state != 'review' or job.step != 'identity_review' or row.state != 'pending':
         row.block = 'This file is no longer awaiting identification. Reload Reviews.'
+    elif job.result.get('manual_return'):
+        row.block = 'Confirm the returned placement individually in Reviews.'
     elif unavailable and (job.kind == 'adopt' or
                           not (row.held_location and row.held_location.present or job.result.get('track_id'))):
         row.block = 'Source changed or unavailable. Open Review Audio.'

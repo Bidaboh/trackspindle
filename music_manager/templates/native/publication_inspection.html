@@ -13,10 +13,15 @@
     <h2>{{ op.job.edition.title }} · {{ op.details.profile }}</h2>
     <p>Job {{ op.job_id }} · {{ op.job.state }} · {{ op.job.attempts }} attempt{{ op.job.attempts|pluralize }}</p>
     <p>Operation {{ op.pk }} · {{ op.state }}</p>
+    {% if op.details.kind == 'review_withdrawal' %}
+    <p>Staff returned a placement to Review. This job moves the verified Share album into a hidden recovery directory. Keep both paths intact.</p>
+    <p>Last recorded phase · {{ op.details.install_phase|default:"No move recorded" }}</p>
+    {% else %}
     <p>Manager installation flag · {% if op.details.manager_installed %}Recorded{% else %}Unconfirmed{% endif %}</p>
     <p>Last recorded phase · {{ op.details.install_phase|default:"No phase recorded" }}</p>
     <p>Move records · Previous album {% if op.details.archive_evidence %}recorded{% else %}unconfirmed{% endif %} · New album {% if op.details.install_evidence %}recorded{% else %}unconfirmed{% endif %}</p>
     <p>A move record can precede the actual rename. Keep the operation open if a copy is missing or changed. Cancellation checks the staging journal and both locations again.</p>
+    {% endif %}
     <p>Expected manifest · <code>{{ op.expected_sha256 }}</code></p>
     {% if warnings %}<div class="alert alert-warning"><strong>Review required</strong>
     <ul>{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul></div>{% endif %}
@@ -28,9 +33,25 @@
       {% endfor %}</tbody>
     </table></div>
     {% endif %}
+    {% if op.details.kind == 'review_withdrawal' %}
+    <p>Matching filenames and hashes alone cannot establish ownership. After resolving any reported problem, open the job to retry. The worker checks the publication history, file identities and permissions again.</p>
+    {% else %}
     <p>Each match covers the recorded filenames and file hashes. A match does not establish ownership or authorize a retry. The worker must still check the current sources, settings and permissions.</p>
     <p>Keep prepared files and archives intact. Stop if a directory is empty, contents differ, both prepared and final copies match the new album, or the expected copy is missing from both locations.</p>
-    {% if op.rollback_revision %}
+    {% endif %}
+    {% if op.adoption %}
+    <section class="detail-panel">
+      <h2>Adopt verified tracks as read-only</h2>
+      <p>The album matches the recorded files, but its installation could not be confirmed. Keep processing paused and wait for active jobs and maintenance to finish.</p>
+      <p>Adoption checks the files again, records the tracks in place and closes this operation. It leaves the media untouched and grants no permission to replace or remove it. The job stays blocked until staff separately retry it to evaluate the profile.</p>
+      <form data-confirm method="post" action="{% url 'cancel-operation' op.pk %}">{% csrf_token %}
+        <input type="hidden" name="action" value="adopt">
+        <input type="hidden" name="intent" value="{{ op.adoption_intent }}">
+        <input type="hidden" name="adoption" value="{{ op.adoption }}">
+        <button type="submit" class="dashboard-button">Review read-only adoption</button>
+      </form>
+    </section>
+    {% elif op.rollback_revision %}
     <section class="detail-panel">
       <h2>Roll back an unregistered album</h2>
       <p>Pause and drain processing first. This separate action moves the verified album back to staging, restores a verified previous version if archived and cancels the operation. The conflicting catalog entry stays intact. An uncertain installation or occupied path stops recovery.</p>

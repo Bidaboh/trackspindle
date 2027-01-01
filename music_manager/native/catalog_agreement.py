@@ -102,7 +102,7 @@ def reconcile(options,choice,data,policy):
     if not rows:
         return True
     rid=recording(rows)
-    if (not rid or rid!=choice['recording_id'] or not authorized(rows,data,policy,rid, resolved=choice.get('shared_resolution'))
+    if (not rid or rid!=choice['recording_id'] or not authorized(rows,data,policy,rid, resolved=bool(choice.get('shared_resolution') or choice.get('best_match')))
             or choice.get('recording_conflict') or choice.get('code_conflict')):
         return False
     same=[o for o in rows if choice['release_id'] in o['catalog_releases']]
@@ -146,14 +146,16 @@ def catalog_proof(options, choice):
         selected = {k:choice.get(k) for k in fields + (
             'assessment','title_relation','filename_conflicts','folder_year_match',
             'identifiers','identifier_values','provider_link','compared_facts')}
+        if choice.get('copy_proof'):
+            selected['copy_proof']=choice['copy_proof']
     return digest([rows,any(o.get('exact_overflow') for o in options),selected])
 
 
-def recheck(choice,asset,location_id,data,policy):
+def recheck(choice,asset,location_id,data,policy,*,config=None):
     """Recreate the proposal under the catalog lock without altering saved proof."""
     from . import catalog_search, identification_policy
     expected=choice.get('catalog_basis') or []
-    if choice.get('method') in ('exact_bytes','exact_pcm'):
+    if not choice.get('copy_proof') and choice.get('method') in ('exact_bytes','exact_pcm'):
         expected=[choice['local_track_id']]
     fresh=local_identity.matches(asset,data,location_id,expected=expected)
     if fresh is None:
@@ -164,6 +166,11 @@ def recheck(choice,asset,location_id,data,policy):
                 and reconcile(fresh,current,data,policy)
                 and current['catalog_basis']==choice.get('catalog_basis')
                 and current.get('catalog_agreement')==choice.get('catalog_agreement'))
+    if choice.get('copy_proof'):
+        from . import accepted_copy
+        current=config and accepted_copy.propose(asset,data,policy,config,fresh,{},lock=True)
+        return bool(current and current['copy_proof']==choice['copy_proof']
+                    and catalog_proof(fresh,current)==choice['catalog_proof'])
     if choice['method']=='catalog_lookup':
         _,current=catalog_search.find(data,policy,fresh)
     elif choice['method']=='catalog_consensus':
@@ -300,7 +307,9 @@ def local_block(choice,data,policy):
     disc=data['disc_evidence']
     codes=data['identifiers']
     if (disc['ids'] or any('offsets' in c and c.get('crc')!='differ' for c in disc['claims'])
-            or codes['invalid'] or codes['multiple'] or codes.get('label') and codes.get('catalognumber')):
+            or codes['invalid'] and not (policy.get('IDENTIFY_PROFILE')=='best_match'
+                and (choice.get('copy_proof') or {}).get('malformed') and codes['invalid']==['catalognumber'])
+            or codes['multiple'] or codes.get('label') and codes.get('catalognumber')):
         return 'Additional disc or identifier evidence requires comparison'
     from .identifiers import canonical
     for field in ('isrc','barcode','label','catalognumber'):
@@ -461,6 +470,8 @@ def prerequisite_reason(choice,data,policy,summary):
             return blocked
     elif choice.get('track_isrc_conflict'):
         return TRACK_ISRC_CONFLICT
+    elif data['identifiers']['invalid']:
+        return 'Invalid source identifiers in ' + ', '.join(data['identifiers']['invalid'])
     elif (not choice.get('eligible') or not identification_routes.compatible(choice)
           or identifiers.unresolved(data['identifiers'], choice.get('identifiers', {}))
           or data['identifiers']['invalid']):
@@ -508,6 +519,14 @@ def prerequisite_reason(choice,data,policy,summary):
 
 def final_reason(choice,data,policy,summary, *, observe=False):
     from .identification_policy import review_reason
+    if choice.get('best_match'):
+        from .best_match import block
+        reason = block(choice,data,policy,summary)
+        if observe:
+            summary['replay_stage'] = 'prerequisite' if reason else 'passed'
+            from .diagnostics import position
+            summary['replay_position'] = position(choice)
+        return reason
     prerequisite = prerequisite_reason(choice,data,policy,summary)
     block = prerequisite or review_reason(policy,choice,data,summary)
     if observe:

@@ -114,7 +114,7 @@ def recorded_dependencies(facts, engine):
     """Only read evidence for the original automatic proposal."""
     lead = obj(facts.get('lead'))
     requirements = obj(facts.get('requirements'))
-    if (type(engine) is not int or not 54 <= engine <= 71
+    if (type(engine) is not int or not 54 <= engine <= 80
             or type(facts.get('schema')) is not int or facts['schema'] != 1):
         return []
     sources = [lead, requirements]
@@ -123,7 +123,7 @@ def recorded_dependencies(facts, engine):
     if (type(replay.get('version')) is int and replay['version'] == 1
             and replay.get('stage') == 'passed'):
         option = obj(gates.get('option'))
-        if engine == 71 and gates.get('version') == 2:
+        if engine in (71,72,73,74,75,76,77,78,79,80,81,82,83) and gates.get('version') == 2:
             sources.append(option)
         elif (engine == 70 and gates.keys() == {'option','data','summary'}
               and isinstance(gates['data'],dict) and isinstance(gates['summary'],dict)

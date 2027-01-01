@@ -1,0 +1,3 @@
+{% if user.is_staff and location.track_id and location.asset_id and location.present and current_root and location.role != 'hold' %}
+  <a class="dashboard-button dashboard-button-small" href="{% url 'return-review' location.track_id %}{% if decision_source %}?location={{ decision_source }}{% elif location.role != 'share' %}?location={{ location.pk }}{% endif %}">Send back to review<span class="visually-hidden"> · {{ location.relative_path }}</span></a>
+{% endif %}

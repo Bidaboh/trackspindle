@@ -161,6 +161,8 @@ def matches(asset,data,location_id,acoustic_matches=(),*,expected=None):
     """Deduplicate in SQL before enriching. Under lock stop at the first extra placement."""
     rows=Location.objects.filter(role__in=['pre-share','jellyfin','share'],
         present=True,track__isnull=False).exclude(pk=location_id)
+    from .placement_proof import independent_locations
+    rows=independent_locations(rows)
     limit=EXACT_WINDOW if expected is None else len(expected)
     if limit>EXACT_WINDOW:
         return None

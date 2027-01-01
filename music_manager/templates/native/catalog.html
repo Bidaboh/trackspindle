@@ -13,9 +13,15 @@
       <label>Recorded presence<select name="present"><option value="">Any</option><option value="yes"{% if present == 'yes' %} selected{% endif %}>Present</option><option value="no"{% if present == 'no' %} selected{% endif %}>Unavailable</option></select></label>
       <label>Directory<select name="directory"><option value="">Any</option><option value="current"{% if directory == 'current' %} selected{% endif %}>Current</option><option value="previous"{% if directory == 'previous' %} selected{% endif %}>Previous</option></select></label>
       <label>File registration<select name="ownership"><option value="">Any</option><option value="managed"{% if ownership == 'managed' %} selected{% endif %}>Manager owned</option><option value="unmanaged"{% if ownership == 'unmanaged' %} selected{% endif %}>No ownership recorded</option></select></label>
+      <label>Identification<select name="decision">
+        <option value="">Any decision</option>
+        <option value="inferred"{% if decision == 'inferred' %} selected{% endif %}>Automatic · Edition inferred</option>
+        <option value="best_match"{% if decision == 'best_match' %} selected{% endif %}>All Best match selections</option>
+      </select></label>
       <label>Rows per page<select name="size">{% for n in sizes %}<option value="{{ n }}"{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>
       <button class="dashboard-button dashboard-button-primary">Apply filters</button><a class="dashboard-button" href="{% url 'catalog' %}">Clear filters</a>
     </form>
+    {% if decision %}<p class="library-scope">Showing recorded locations for {% if decision == 'inferred' %}automatically inferred editions{% else %}placements resolved by Best match rules{% endif %}. A song may have several copies. Open a decision to see the evidence{% if user.is_staff %} or send it back to review{% endif %}.</p>{% endif %}
     {% if track_filter %}<p class="library-scope"><strong>Track locations</strong> · Showing one confirmed track. <a href="{{ clear_track_url }}">Clear track filter</a></p>{% endif %}
     <p class="detail-help">This catalog lists locations with recorded assets, not a live disk inventory. Unanalyzed permanent paths appear in <a href="{% url 'permanent' %}">reconciliation</a>. Recorded presence is not a guarantee that a file is accessible now. Play checks the current source when requested.</p>
     <div class="table-responsive"><table class="table library-table">
@@ -24,7 +30,11 @@
       <tr data-library-row="{{ location.pk }}">
         <td class="library-path"><a href="{% url 'file-detail' location.pk %}">{{ location.relative_path }}</a>{% if not location.current_root %}<span class="library-subline">Previous directory</span>{% endif %}</td>
         <td class="text-nowrap">{{ location.role_label }}{% if location.role == 'hold' %}<span class="library-subline">Protected</span>{% endif %}</td>
-        <td>{% if location.track_id %}<strong>{{ location.track.title|default:location.track.recording.title }}</strong><span class="library-subline">{{ location.track.edition.album_artist_credit }}</span><a href="{% url 'album' location.track.edition_id %}">{{ location.track.edition.title }}</a>{% elif location.placement_pending %}<span class="text-body-secondary">Identity under review</span>{% else %}<span class="text-body-secondary">Unresolved</span>{% endif %}</td>
+        <td>{% if location.track_id %}<strong>{{ location.track.title|default:location.track.recording.title }}</strong><span class="library-subline">{{ location.track.edition.album_artist_credit }}</span><a href="{% url 'album' location.track.edition_id %}">{{ location.track.edition.title }}</a>{% elif location.placement_pending %}<span class="text-body-secondary">Identity under review</span>{% else %}<span class="text-body-secondary">Unresolved</span>{% endif %}
+          {% if location.edition_inferred != None %}
+            <div><a class="album-status album-status-info" href="{% url 'file-detail' location.pk %}#automatic-choice">Automatic · {% if location.edition_inferred %}Edition inferred{% else %}Best match{% endif %}</a></div>
+          {% endif %}
+        </td>
         <td class="text-nowrap">{{ location.asset.technical.codec|default:"Unknown" }}</td>
         <td>{% if not location.current_root %}<span class="album-status album-status-warning">Previous directory</span><span class="library-subline">{{ location.availability }}</span>{% elif location.present %}<span class="album-status album-status-good">Recorded present</span>{% else %}<span class="album-status album-status-warning">{{ location.availability }}</span>{% endif %}
           {% if location.current_root and location.present and location.role == 'raw' %}{% if location.has_permanent %}<span class="library-subline">Permanent copy recorded</span>{% elif location.has_normalized %}<span class="library-subline">Verified tag-only copy recorded</span>{% endif %}{% endif %}
@@ -34,6 +44,8 @@
       <tr data-library-context="{{ location.pk }}" id="library-context-{{ location.pk }}"><td colspan="6">
         <div class="library-context"><div><strong>Location context</strong><div class="library-path">{{ location.root }}/{{ location.relative_path }}</div>
           {% if location.role == 'hold' %}<p class="detail-help">Protected review source. Open file details for the linked reviews; do not preview or edit it directly here.</p>{% elif location.role == 'raw' and location.current_root and location.present %}<p class="detail-help">{% if location.has_permanent %}Permanent copy recorded.{% elif location.has_normalized %}Verified tag-only copy recorded.{% else %}No matching permanent-copy evidence recorded for this asset and track.{% endif %} This is recorded evidence, not authorization to delete raw files.</p>{% if not location.preview_available %}<p class="detail-help">Raw playback needs a confirmed track placement without an active review. Open the source’s processing details or review for protected playback.</p>{% endif %}{% elif not location.current_root %}<p class="detail-help">The configured directory has changed. This path is not a current source.</p>{% endif %}
+          {% if location.return_review_id %}<a href="{% url 'review' location.return_review_id %}">Open the pending review</a>{% endif %}
+          {% include 'native/return_review_action.html' with current_root=location.current_root %}
           {% if location.track_id %}<a href="{% url 'catalog' %}?track={{ location.track_id }}">All track locations</a> · <a href="{% url 'album' location.track.edition_id %}">Open album</a>{% endif %}
           {% if location.role == 'pre-share' or location.role == 'share' or location.role == 'jellyfin' %}<div><a href="{% url 'permanent' %}?view=history&amp;location={{ location.pk }}">Change history</a> · <a href="{% url 'permanent' %}?{% if location.current_root %}view=all{% else %}view=previous{% endif %}&amp;location={{ location.pk }}">Reconciliation record</a></div>{% endif %}
         </div><div>

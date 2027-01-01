@@ -14,6 +14,9 @@ WATCH_SETTINGS={
     'Recording link':'IDENTIFY_WATCH_RULES',
     'Manual placement':'IDENTIFY_WATCH_ALBUM',
     'Related placement':'IDENTIFY_WATCH_ALBUM',
+    'Album completed':'IDENTIFY_WATCH_ALBUM',
+    'Short track slot ready':'IDENTIFY_WATCH_ALBUM',
+    'Edition regrouped':'IDENTIFY_WATCH_ALBUM',
     'Local edition confirmed':'IDENTIFY_WATCH_ALBUM',
 }
 
@@ -50,12 +53,36 @@ def embedded_keys(tags):
             yield digest(label,key)
 
 
+PLACEMENT_RECHECK = {'RECORDING_SUPPORTED','EDITION_AMBIGUOUS','TRACK_POSITION_CONFLICT',
+                     'ALBUM_ASSIGNMENT_AMBIGUOUS','PLACEMENT_PREREQUISITE','INVALID_SOURCE_IDENTIFIER'}
+
+
+def placement_watch(group):
+    # Missing discovery and a completed yet unresolved placement are different
+    # reasons to listen for a newly established tracklist.
+    return (group.get('profile')=='best_match' and not group.get('conflicts') and
+            (group.get('placement_code') in PLACEMENT_RECHECK or
+             (group.get('match_trace') or {}).get('status')=='recording'))
+
+
 def keys_for(data):
     from .associations import scopes
     tags=data.get('tags',{})
     group=data.get('album_context') or {}
     keys=list(scopes(data).values())
     keys.extend(embedded_keys(tags))
+    if group.get('profile')=='best_match' and (data.get('acoustid') or {}).get('status')=='too_short':
+        from .catalog_search import single
+        album=edition_key(single(tags,'album'),single(tags,'albumartist'))
+        if album:
+            keys.append(digest('short-slot',album))
+    if group.get('profile')=='best_match' and data.get('canonical_pcm'):
+        keys.append(digest('copy-pcm',pcm.key(data['canonical_pcm'])))
+    if group.get('profile')=='best_match' and (group.get('search_gaps') or group.get('sparse_discovery') or placement_watch(group)):
+        from .catalog_search import single
+        alias=edition_key(single(tags,'album'),single(tags,'albumartist'))
+        if alias:
+            keys.append(digest('discovered-edition',alias))
     if data.get('original_folder'):
         keys.append(data['original_folder'])
     keys.extend(album_key(v) for v in tags.get('album',[]))
@@ -63,7 +90,8 @@ def keys_for(data):
     keys.extend(digest('recording',hit['recording_id']) for hit in (data.get('acoustid') or {}).get('matches',[])[:16])
     if group.get('temporary_provider'):
         keys.append('provider/'+group['temporary_provider'])
-    if (data.get('acoustid') or {}).get('transient'):
+    from .provider_outage import acoustic_gap
+    if (data.get('acoustid') or {}).get('transient') or acoustic_gap(data):
         keys.append('provider/acoustid')
     return sorted(set(filter(None,keys)))
 
@@ -249,6 +277,8 @@ def record(job,review=None,choice=None,manual=False,track_id=None):
                 scoped.append(digest(kind,mbid(external)))
         alias=edition_key(text.get('album'),text.get('albumartist'))
         folder=data.get('original_folder')
+        if alias and mbid(release):
+            scoped.append(digest('discovered-edition',alias))
         if folder and alias:
             scoped.append(digest('continuous',folder,alias))
         # Replaying the same placement is not new evidence. Bind the internal
@@ -264,6 +294,119 @@ def record(job,review=None,choice=None,manual=False,track_id=None):
                    scoped=scoped,fact=dict(job=str(job.pk),track=str(track_id),revision=revision,
                                            awaiting_audio=keys_for_audio(data)))
     dirty()
+
+
+def short_slot(edition,config):
+    # The missing short source cannot itself complete the album. Demand
+    # three independent recordings and exactly one empty position.
+    from .models import Track
+    from .publication import eligible_sources
+    from .placement_proof import independent_locations
+    retained=eligible_sources(config).filter(track__edition=edition,managed=True)
+    slots=list(Track.objects.filter(edition=edition).exclude(
+        pk__in=retained.values('track_id')).values('pk','disc','position','title')[:2])
+    if len(slots)!=1 or independent_locations(retained).order_by().values(
+            'track__recording_id').distinct()[:3].count()<3:
+        return
+    return slots[0]
+
+
+def album_notice(job,track_id,config,*,regrouped=False):
+    """Look only for pending sources sharing exact audio or a specific album."""
+    from . import accepted_copy
+    from .models import Track
+    from .publication import eligible_sources
+    if (not eligible(config,'IDENTIFY_WATCH_ALBUM') or not config['IDENTIFY_CATALOG']
+            or config['IDENTIFY_PROFILE']!='best_match'):
+        return
+    track=Track.objects.select_related('edition').filter(pk=track_id,edition__local_state='').first()
+    if not track:
+        return
+    edition=track.edition
+    complete=accepted_copy.complete(edition.pk,config)
+    if not complete:
+        alias=edition_key(edition.title,edition.album_artist_credit)
+        slot=alias and short_slot(edition,config)
+        if slot:
+            key=digest('short-slot',alias)
+            signal([key],'Short track slot ready',scoped=[key],fact=dict(
+                edition=str(edition.pk),job=str(job.pk),track=str(track.pk),slot=str(slot['pk']),
+                revision=fingerprint([str(edition.pk),edition.roster_revision])))
+        if not regrouped:
+            return
+    reason='Album completed' if complete else 'Edition regrouped'
+    alias=edition_key(edition.title,edition.album_artist_credit)
+    keys=[digest('discovered-edition',alias)] if alias and complete else []
+    copies=eligible_sources(config).filter(track__edition=edition,managed=True)
+    # A successful correction can also establish a new copy before the
+    # album is complete. Only signal the exact bytes or samples it retained.
+    if not complete:
+        copies=copies.filter(track=track)
+    fact=dict(edition=str(edition.pk),job=str(job.pk),track=str(track.pk),
+              revision=fingerprint([str(edition.pk),edition.roster_revision]))
+    for sha,audio in copies.values_list('asset__sha256','asset__pcm_sha256').iterator():
+        if config['IDENTIFY_EXACT_BYTES']:
+            keys.append(digest('bytes',sha))
+        if config['IDENTIFY_EXACT_PCM'] and audio:
+            keys.append(digest('copy-pcm',audio))
+        if len(keys)>=64:
+            signal(keys,reason,scoped=keys,fact=fact)
+            keys=[]
+    signal(keys,reason,scoped=keys,fact=fact)
+
+
+def album_change(job,data,fact,keys,config,*,regrouped=False,short=False):
+    from . import accepted_copy
+    from .catalog_search import single
+    from .models import Edition,Track
+    from .publication import eligible_sources
+    if (config.get('IDENTIFY_PROFILE')!='best_match' or not config['IDENTIFY_CATALOG']
+            or str(job.pk)==fact.get('job') or not mbid(fact.get('edition'))):
+        return False
+    ed=Edition.objects.filter(pk=fact['edition'],local_state='',album__merged_into_id=None).first()
+    if (not ed or fingerprint([str(ed.pk),ed.roster_revision])!=fact['revision']
+            or not Job.objects.filter(pk=mbid(fact.get('job')) or None,state='succeeded',
+                result__track_id=fact.get('track')).exists()
+            or not short and not regrouped and not accepted_copy.complete(ed.pk,config)):
+        return False
+    if short:
+        if (data.get('acoustid') or {}).get('status')!='too_short':
+            return False
+        slot=short_slot(ed,config)
+        tags=data.get('tags') or {}
+        alias=edition_key(single(tags,'album'),single(tags,'albumartist'))
+        return bool(slot and alias and alias==edition_key(ed.title,ed.album_artist_credit)
+            and digest('short-slot',alias) in keys and str(slot['pk'])==fact.get('slot')
+            and matching.number_key(single(tags,'tracknumber'))==str(slot['position'])
+            and (matching.number_key(single(tags,'discnumber')) or '1')==str(slot['disc'])
+            and matching.discovery_text(single(tags,'title'))==matching.discovery_text(slot['title'])
+            and not Location.objects.filter(track_id=slot['pk'],role='pre-share',present=True).exists())
+    if regrouped and not Event.objects.filter(job_id=fact['job'],kind='edition_reconciliation',
+            data__outcome='retained').exists():
+        return False
+    asset=AudioAsset.objects.filter(pk=mbid(job.result.get('asset_id')) or None,sha256=data.get('sha256')).first()
+    if not asset:
+        return False
+    copies=eligible_sources(config).filter(track__edition=ed,managed=True)
+    if regrouped:
+        copies=copies.filter(track_id=mbid(fact.get('track')) or None)
+    if config['IDENTIFY_EXACT_BYTES'] and digest('bytes',asset.sha256) in keys and copies.filter(asset=asset).exists():
+        return True
+    if (config['IDENTIFY_EXACT_PCM'] and asset.pcm_sha256 and digest('copy-pcm',asset.pcm_sha256) in keys
+            and pcm.key(data.get('canonical_pcm'))==asset.pcm_sha256
+            and copies.filter(asset__pcm_sha256=asset.pcm_sha256).exclude(asset=asset).exists()):
+        return True
+    if regrouped:
+        return False
+    tags=data.get('tags') or {}
+    alias=edition_key(single(tags,'album'),single(tags,'albumartist'))
+    disc=matching.number_key(single(tags,'discnumber')) or '1'
+    number=matching.number_key(single(tags,'tracknumber'))
+    title=single(tags,'title')
+    return bool(alias and alias==edition_key(ed.title,ed.album_artist_credit)
+        and digest('discovered-edition',alias) in keys and title
+        and all(v.isascii() and v.isdecimal() and len(v)<=9 and int(v)>0 for v in (disc,number))
+        and Track.objects.filter(edition=ed,disc=int(disc),position=int(number),title__iexact=title).exists())
 
 
 def keys_for_audio(data):
@@ -464,6 +607,10 @@ def current_change(trigger,job,review,config,*,suggestion=None):
     fact=evidence['fact']
     keys=set(evidence['scoped'])
     revision=fact['revision']
+    if reason=='Short track slot ready':
+        return album_change(job,data,fact,keys,config,short=True)
+    if reason in ('Album completed','Edition regrouped'):
+        return album_change(job,data,fact,keys,config,regrouped=reason=='Edition regrouped')
     if reason=='Provider recovered':
         provider=fact.get('provider')
         if provider not in providers.RECOVERY_PROVIDERS or 'provider/'+provider not in keys_for(data):
@@ -513,6 +660,39 @@ def current_change(trigger,job,review,config,*,suggestion=None):
             linked.add(scopes.get('album'))
         if config['IDENTIFY_CATALOG'] or config['IDENTIFY_MUSICBRAINZ']=='standard':
             linked.add(scopes.get('continuous'))
+    if (reason in ('Manual placement','Related placement') and config['IDENTIFY_CATALOG']
+            and config.get('IDENTIFY_PROFILE')=='best_match' and not keys.intersection(linked)):
+        from .catalog_search import single
+        alias=edition_key(single(tags,'album'),single(tags,'albumartist'))
+        key=digest('discovered-edition',alias)
+        producer_track=mbid(fact.get('track'))
+        if alias and key in keys and producer_track and key in keys_for(data):
+            # The discovery key can schedule one re-evaluation only when
+            # the new catalog actually supplies this source's missing slot.
+            disc=matching.number_key(single(tags,'discnumber')) if tags.get('discnumber') else '1'
+            pos=matching.number_key(single(tags,'tracknumber'))
+            title=single(tags,'title')
+            if title and all(v.isdecimal() and len(v)<10 and int(v)>0 for v in (disc,pos)):
+                sibling=Track.objects.filter(pk=producer_track,edition__local_state='',
+                    edition__album__merged_into__isnull=True).values('edition_id')
+                slot=Track.objects.filter(edition_id__in=sibling,disc=int(disc),position=int(pos),
+                    title__iexact=title,edition__title__iexact=single(tags,'album'),
+                    edition__album_artist_credit__iexact=single(tags,'albumartist')).exclude(
+                        pk=producer_track).values_list('pk',flat=True).first()
+                seen = slot and review.reviewcandidate_set.filter(evidence__local_track_id=str(slot)).exists()
+                if seen and placement_watch(data.get('album_context') or {}):
+                    # A known track can gain real support after initial import.
+                    # A title or a single pending placement alone cannot spend
+                    # the one automatic retry on an already-known target.
+                    from .placement_proof import independent_locations
+                    retained = independent_locations(Location.objects.filter(
+                        track__edition_id__in=sibling,role='pre-share',managed=True,
+                        present=True,root=config['PRE_SHARE_DIRECTORY_PATH'],asset__isnull=False))
+                    seen = not (retained.filter(track_id=producer_track).exists() and
+                                retained.exclude(track_id=slot).values('track__recording_id')
+                                .order_by().distinct()[:3].count()>=3)
+                if slot and not seen:
+                    linked.add(key)
     if not keys.intersection(linked):
         hits=acoustid.competition(data.get('acoustid'),config)['hits']
         if (not keys.intersection(digest('recording',mid) for mid in hits)
@@ -628,7 +808,10 @@ def tick(stop):
         active=effective()
         if (not permitted or not eligible(active,setting) or policy_revision(active)!=trigger['policy']
                 or trigger.get('restore')!=restore_marker(latest_restore()) or current.automatic
-                or current.outcome!='Pending' or current.retry_event_id or locked.job_id!=job.pk
+                or (active.get('IDENTIFY_PROFILE')=='best_match' and (
+                    job.result.get('staff_placement') or
+                    (job.result.get('identification_policy') or {}).get('IDENTIFY_PROFILE')!='best_match'))
+                or job.result.get('manual_return') or current.outcome!='Pending' or current.retry_event_id or locked.job_id!=job.pk
                 or locked.state!='pending' or job.state!='review' or job.step!='identity_review'
                 or case_revision(current,locked,job)!=trigger['case'] or identification_wait.constrained(job)):
             current.status='Case changed'

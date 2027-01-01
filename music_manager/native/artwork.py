@@ -1,4 +1,4 @@
-"""Exact-release Cover Art Archive, with a single master in Jellyfin."""
+"""Release-first Cover Art Archive, with a single master in Jellyfin."""
 import hashlib
 from . import space
 import json
@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from http.client import HTTPException
 from PIL import Image
 from .models import Artwork, Location, ProviderCache, MaintenanceEvent
-from . import retention, embedded_art, providers
+from . import retention, embedded_art, providers, provider_slots
 
 MAX_IMAGE=25*1024*1024
 MAX_INDEX=2*1024*1024
@@ -338,6 +338,30 @@ def install_reference(edition):
 
 
 def candidates(edition,config,*,remote=True,targets=False):
+    from . import artwork_discovery as discovery
+    trace={}
+    result,status=_candidates(edition,config,remote,targets,trace)
+    if not remote or not trace:
+        return result,status
+    if not result and trace.get('automatic') and not trace.get('conflicting'):
+        try:
+            pic=discovery.embedded(edition,config,trace)
+            if pic:
+                result,status=[pic],'Verified embedded front'
+        except (OSError,ValueError,AttributeError,TypeError,Image.DecompressionBombError,
+                Image.DecompressionBombWarning,EOFError,SyntaxError,struct.error):
+            trace['embedded_rejected']=True
+    if trace.get('conflicting') and not result:
+        status='Conflicting front covers. Review artwork on the album page.'
+    outcome=('found' if result else 'conflict' if trace.get('conflicting') else
+             'rejected' if trace.get('rejected') else 'provider_error' if trace.get('error')
+             or status in ('approved front unavailable','cover retrieval unavailable')
+             or 'requested a delay' in status else 'no_front')
+    discovery.audit(edition,trace,outcome)
+    return result,status
+
+
+def _candidates(edition,config,remote,targets,trace):
     result=[];status='unavailable'
     try:
         path=cover_path(edition,config)
@@ -375,37 +399,65 @@ def candidates(edition,config,*,remote=True,targets=False):
     if choice!='automatic' and decision.get('release')!=mid:return [],CHANGED_RELEASE
     now=time.monotonic()
     try:
+        trace.update(automatic=choice=='automatic',origin='exact',release=mid,borrowed=False)
         index=cached_index(mid,config)
+        trace['exact_fronts']=len(index['choices'])
         selected,status=select(index['choices'],choice)
+        if not selected and choice!='automatic':trace['rejected']=True
+        if not selected and status==MULTIPLE_FRONTS:
+            trace['conflicting']=True
+        if (not selected and not index['choices'] and choice=='automatic' and not result
+                and config.get('IDENTIFY_MUSICBRAINZ','standard')!='off'):
+            from .artwork_discovery import artwork_source
+            try:
+                selected=artwork_source(edition,mid,config,trace)
+            except provider_slots.YieldSlot:
+                trace['error']=True
+            except (TypeError,KeyError,IndexError,AttributeError,ValueError):
+                trace['rejected']=True
+            if not selected and trace.get('conflicting'):
+                status=MULTIPLE_FRONTS
         if not selected:return result,status
         cache_key=(mid,targets,selected['image_id'],selected['image_url'],tuple(selected['thumbnails']))
         cached=_candidate_cache.get(cache_key)
         if cached and now-cached[0]<300:
             return result+cached[1],cached[2]
         downloaded=[]
-        for url in [selected['image_url']]+(selected['thumbnails'] if targets else []):
+        # Try the original first, then the largest validated thumbnail on
+        # decoding failure. Size-targeted policies may need several sizes.
+        thumbs=sorted(selected['thumbnails'],key=lambda url:int(re.search(r'-(250|500|1200)(?:\.|$)',url)[1]),reverse=True)
+        for url in [selected['image_url']]+thumbs:
+            if downloaded and not targets:
+                break
             try:
                 body,_=paced(url,MAX_IMAGE,'image/jpeg,image/png',config)
                 try:pic=embedded_art.picture(body)
                 except (OSError,ValueError,TypeError,Image.DecompressionBombError,Image.DecompressionBombWarning,
                         EOFError,SyntaxError,AttributeError,struct.error):
+                    trace['rejected']=True
                     providers.observe('coverartarchive','invalid image')
                     continue
                 providers.observe('coverartarchive','ok')
+                pic['art_origin']={'origin':trace['origin'],'release':trace['release'],'borrowed':trace['borrowed']}
                 downloaded.append(pic)
             except providers.ProviderWait:
                 if not downloaded:return result,'Cover Art Archive requested a delay. See System.'
                 break
             except (OSError,ValueError):continue
+        if not downloaded:trace['error']=True
         if downloaded:status='staff-selected front' if choice!='automatic' else 'approved exact-release front'
         elif selected:status='approved front unavailable'
+        if downloaded and trace['borrowed']:
+            status='Approved front from '+trace['origin']
         _candidate_cache.clear()
         if downloaded and sum(len(q['data']) for q in downloaded)<=32*1024*1024:
             _candidate_cache[cache_key]=(now,downloaded,status)
         return result+downloaded,status
     except providers.ProviderWait:
-        return result,'Cover Art Archive requested a delay. See System.'
+        trace['error']=True
+        return result,'Artwork provider requested a delay. See System.'
     except (OSError,ValueError,TypeError,KeyError,Image.DecompressionBombError,Image.DecompressionBombWarning,EOFError,SyntaxError,AttributeError,struct.error):
+        trace['error']=True
         return result,'cover retrieval unavailable'
 
 
@@ -519,6 +571,9 @@ def complete_install(row,edition,config,path):
                 raise ProtectedCover('The cover attempt changed. Reload Review artwork.')
             source={'kind':MASTER_KIND,'root':str(root),'width':pic['width'],'height':pic['height'],
                     'installation':row.pk}
+            origin=d.get('art_origin')
+            if isinstance(origin,dict) and origin.get('origin') in ('exact','group','sibling','embedded'):
+                source.update({k:origin[k] for k in ('origin','release','borrowed') if k in origin})
             if d.get('decision',{}).get('choice')=='upload':
                 source.update(origin='staff upload',actor=d['decision'].get('actor'),decision_event=d['decision'].get('event'))
                 # Ordinary eligibility and publication scheduling remain in
@@ -563,7 +618,7 @@ def master(edition,config,available=None):
                 raise FrontDecisionNeeded(status)
         best=embedded_art.select(available,{'mode':'force_embed','size_kb':0,'dimensions':0})
         if not best:return None
-        return stage_install(edition,config,path,folder_jpeg(best))
+        return stage_install(edition,config,path,folder_jpeg(best),origin=best.get('art_origin'))
 
 
 def folder_jpeg(picture):
@@ -622,7 +677,7 @@ def upload_target(edition,path,anchor):
     return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
-def stage_install(edition,config,path,data,*,reviewed_target=None):
+def stage_install(edition,config,path,data,*,reviewed_target=None,origin=None):
     """Caller holds the destination lock. Journal before writing any bytes."""
     anchor=installation_copy(edition,config,path)
     if not anchor or cover_path(edition,config)!=path:
@@ -640,6 +695,7 @@ def stage_install(edition,config,path,data,*,reviewed_target=None):
         'stage':'.mm-art-'+uuid.uuid4().hex+'.tmp','sha256':digest,
         'workspace':str(retention.workspace_root(config)),
         'release':install_reference(edition),'decision':edition.provenance.get('artwork_review',{})}
+    if origin:details['art_origin']={k:origin[k] for k in ('origin','release','borrowed') if k in origin}
     if reviewed_target is not None:
         if upload_target(edition,path,anchor)!=reviewed_target:
             raise ProtectedCover('The managed Jellyfin destination changed. Review the album again.')

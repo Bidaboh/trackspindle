@@ -31,10 +31,12 @@
 
 <section class="detail-panel">
   <h2>Location &amp; related actions</h2>
+  {% if location.return_review_id %}<p role="status">Sent back to review. <a href="{% url 'review' location.return_review_id %}">Open the pending review</a>.</p>{% endif %}
   <dl class="file-inspection-kv"><dt>Recorded presence</dt><dd>{{ location.present|yesno:"Recorded present,Recorded unavailable" }}</dd><dt>Configured directory</dt><dd>{{ current_root|yesno:"Current,Previous" }}</dd><dt>File registration</dt><dd>{% if location.role == 'hold' %}Protected review hold{% elif location.role == "raw" %}Original source{% else %}{{ location.ownership_label }}{% if location.role == "share" %} · Each write requires a current installation check.{% endif %}{% endif %}</dd><dt>Path</dt><dd class="file-path">{{ location.root }}/{{ location.relative_path }}</dd></dl>
   <div class="dashboard-actions">
     {% if location.role == 'pre-share' or location.role == 'share' or location.role == 'jellyfin' %}<a class="dashboard-button" href="{% url 'permanent' %}?view={% if current_root %}all{% else %}previous{% endif %}&amp;location={{ location.pk }}">Permanent source status{% if current_root %} &amp; file check{% endif %}</a><a class="dashboard-button" href="{% url 'permanent' %}?view=history&amp;location={{ location.pk }}">Change history</a>{% endif %}
     {% if location.role == 'raw' and not preview_available %}<a class="dashboard-button" href="{% url 'reviews' %}">Reviews</a>{% endif %}
+    {% if not automatic_choice %}{% include 'native/return_review_action.html' %}{% endif %}
     {% if user.is_staff and location.track_id and location.role != 'hold' %}<a class="dashboard-button dashboard-button-primary" href="{% url 'metadata-request-scope' 'track' location.track_id %}">Enrich or apply track metadata</a><a class="dashboard-button" href="{% url 'metadata-facts' 'track' location.track_id %}">Catalog metadata evidence</a>{% endif %}
   </div>
   {% if user.is_staff and location.track_id and location.role != 'hold' %}<p class="detail-help">A metadata request targets the recorded track and eligible managed copies, not just this selected path. Existing write settings and confirmations still govern application.</p>{% endif %}

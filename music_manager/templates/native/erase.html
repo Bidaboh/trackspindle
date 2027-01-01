@@ -1,0 +1,166 @@
+{% extends 'base.html' %}{% load music_privacy %}
+{% block page_title %}Reset &amp; erase · {% endblock %}
+{% block content %}
+<div class="detail-page db-page" data-reset-review="{{ state }}" data-progress-url="{% url 'erase-progress' %}">
+  <div class="section-head flex-wrap mb-3">
+    <h1 class="page-heading m-0">Reset &amp; erase</h1>
+    <a class="dashboard-button" href="{% url 'database' %}">Back to Database</a>
+  </div>
+  {% if problem %}
+    <p class="alert alert-warning" role="alert">{{ problem|safe_diagnostic }}</p>
+    <a class="dashboard-button" href="{% url 'erase' %}">Review current reset</a>
+  {% elif choices %}
+    {% if last.state == 'failed' %}
+      <p class="alert alert-warning" role="alert">The last reset stopped. {{ last.details.error|safe_diagnostic }}{% if last.details.backup_id %} Safety backup ID <code class="text-break">{{ last.details.backup_id }}</code>{% endif %}</p>
+    {% elif last.state == 'cancelled' %}
+      <p role="status">Reset discarded.{% if last.details.started %} Deleted files remain deleted. Inspect the library before restarting processing.{% endif %}</p>
+    {% elif last.state == 'succeeded' %}
+      <p role="status">Last reset completed {{ last.updated_at|date:"M j, Y H:i T" }}.{% if last.details.summary.backup_id %} Safety backup ID <code class="text-break">{{ last.details.summary.backup_id }}</code>{% endif %}</p>
+    {% endif %}
+    <p>Every reset clears the catalog, jobs, reviews, file operation records, history, cache and sign-ins. Keep Settings preserves all saved settings, publication profiles and provider credentials. Clear it to return to startup defaults. Factory reset always clears saved settings. Processing stays paused.</p>
+    <div class="alert alert-warning">
+      <strong>Back up your media separately.</strong> A database backup includes private account data and settings. It cannot recover music or artwork.
+      Development and factory resets permanently delete all pre-share, share and Jellyfin contents, including hidden review holds, adopted files and files whose ownership cannot be verified. Some may be your only copies. They also clear recognized application logs and temporary work.
+    </div>
+    <section class="detail-panel">
+      <h2>Choose a preview</h2>
+      <p>Previewing counts records and inspects the selected folders. No files or records are erased until a separate confirmation.</p>
+      {% if not paused or running %}
+        <p class="alert alert-warning" role="status">
+          {% if not paused %}Processing is enabled. <a href="{% url 'workers' %}">Pause processing</a> before previewing a reset.
+          {% else %}Processing is paused. Wait for active jobs to finish before previewing a reset.{% endif %}
+          <a href="{% url 'erase' %}">Check again</a>
+        </p>
+      {% endif %}
+      {% if not media %}<p class="detail-help">Media previews require <code>MEDIA_WRITE_ENABLED=true</code>.</p>{% endif %}
+      <p class="detail-help">Switches show what the app received at startup. If you changed the environment file, recreate the app container to load the changes.</p>
+      <div class="db-pair">
+        {% for option,enabled,switch in choices %}
+          <div{% if not enabled %} class="reset-unavailable"{% endif %}>
+            <form method="post" action="{% url 'erase' %}">
+              {% csrf_token %}<input type="hidden" name="decision" value="plan">
+              <input type="hidden" name="mode" value="{{ option.key }}">
+              <fieldset {% if not enabled %}disabled{% endif %}>
+                <legend class="h5">{{ option.title }}
+                  {% if not enabled %}<span class="badge text-bg-secondary">Disabled</span>
+                  {% elif option.media and not media %}<span class="badge text-bg-warning">Media writes off</span>
+                  {% elif not paused %}<span class="badge text-bg-warning">Pause required</span>
+                  {% elif running %}<span class="badge text-bg-warning">Waiting for jobs</span>{% endif %}
+                </legend>
+                <p>{{ option.description }}</p>
+                <p><code class="text-break">{{ option.flag }}</code> · {{ switch }}</p>
+                <label><input type="checkbox" name="backup" value="1" checked> Create a safety backup of the database first</label>
+                {% if option.key != 'factory' %}
+                  <label class="d-block"><input type="checkbox" name="keep_settings" value="1" checked> Keep Settings</label>
+                {% endif %}
+                {% if option.key == 'development' %}
+                  <p class="detail-help">Verify that raw contains all inputs you want to process again.</p>
+                {% elif option.key == 'factory' %}
+                  <label{% if not raw_enabled %} class="reset-unavailable"{% endif %}><input type="checkbox" name="raw" value="1" {% if not raw_enabled %}disabled{% endif %}> Also erase raw inputs</label>
+                  <p><code class="text-break">RAW_ERASE_ENABLED</code> · {{ raw_switch }}</p>
+                  <label><input type="checkbox" name="backups" value="1"> Also erase recognized database backups</label>
+                  <p class="detail-help">To erase backups, clear the safety backup checkbox. Each extra removal requires its own typed confirmation.</p>
+                {% endif %}
+                <button type="submit" class="dashboard-button" {% if not enabled or not paused or running or option.media and not media %}disabled{% endif %}>Preview {{ option.title|lower }}</button>
+              </fieldset>
+            </form>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+  {% elif state == 'planning' or state == 'building' %}
+    <section class="detail-panel">
+      <div data-preview-counts>
+        <h2>Preparing preview · {{ mode.title }}</h2>
+        <p role="status">{{ data.progress.phase }}{% if data.progress.current %} · {{ data.progress.current }}{% endif %}</p>
+        <progress class="w-100" aria-label="Building reset preview"></progress>
+        {% if data.progress.files != None %}<p>{{ data.progress.files }} files · {{ data.progress.directories }} directories · {{ data.progress.bytes|filesizeformat }} inspected</p>{% endif %}
+      </div>
+      <p>Nothing has been approved for erasure. <a data-reset-preview href="{% url 'erase' %}">Refresh preview</a> <span role="status" data-watch-message>Checking every 4 seconds.</span></p>
+    </section>
+  {% elif state == 'queued' or state == 'running' %}
+    <p role="status">Reset already approved. Web access pauses during maintenance. Keep other applications away from the reviewed folders.</p>
+    <a href="{% url 'erase-progress' %}">Follow progress in the approving browser</a>
+  {% elif state == 'ready' or state == 'held' %}
+    {% if state == 'held' %}
+      <div class="alert alert-danger" role="alert">
+        <strong>Reset interrupted.</strong> {{ data.error|safe_diagnostic }}
+        <p>Files may already be gone. The preview below shows the original scope. Inspect the folders before continuing. Discarding leaves any deletions in place.</p>
+        {% if data.removed %}<p class="mb-0">Last recorded removal · {{ data.removed.files }} files · {{ data.removed.directories }} directories · {{ data.removed.bytes|filesizeformat }}{% if data.removed.remaining != None %} · {{ data.removed.remaining }} entries remaining{% endif %}</p>{% endif %}
+      </div>
+    {% endif %}
+    <section class="detail-panel">
+      <h2>Review · {{ mode.title }}</h2>
+      {% if expires %}<p>Preview expires {{ expires|date:"M j, Y H:i:s T" }}. Changes to settings, records or files can invalidate it.</p>{% endif %}
+      <div class="db-cards">
+        <div><small>Accounts</small><strong>{% if mode.keep_users %}Keep{% else %}Erase{% endif %} {{ data.database.counts.Users }}</strong><small>{% if mode.keep_users %}Sign in again{% else %}First setup required{% endif %}</small></div>
+        <div><small>Settings and profiles</small><strong>{{ data.options.keep_settings|yesno:"Keep all,Reset" }}</strong><small>{{ data.options.keep_settings|yesno:"Keep,Clear" }} saved provider credentials</small></div>
+        <div><small>Safety backup</small><strong>{% if data.backup_id %}Reuse and verify{% else %}{{ data.options.backup|yesno:"Create,Skip" }}{% endif %}</strong><small>Database only</small></div>
+        <div><small>Database size</small><strong>{{ data.database.size|filesizeformat }}</strong><small>Includes indexes</small></div>
+      </div>
+      <p class="mt-3">The catalog, history, queue, reviews, cache, file operation records and all sign-ins will be cleared. Processing stays paused.</p>
+      {% if data.options.keep_settings and not mode.keep_users %}<p class="alert alert-warning">All accounts will be erased. The new administrator will inherit your saved configuration, including access to configured providers.</p>{% endif %}
+      <details>
+        <summary>Review database counts</summary>
+        <dl class="row my-2">{% for label,count in data.database.counts.items %}<dt class="col-8">{{ label }}</dt><dd class="col-4 text-end">{{ count }}</dd>{% endfor %}</dl>
+      </details>
+    </section>
+    <section class="detail-panel">
+      <h2>File impact</h2>
+      {% if mode.media %}
+        <p class="alert alert-danger">All contents and subdirectories of selected music folders will be permanently erased, including hidden holds, adopted media, unverifiable files and possible sole copies. Only recognized application logs, temporary work and selected backup archives are removed from auxiliary folders. Root directories stay in place.</p>
+        <p>Counts show logical size. Hard links may share storage. Catalog matches are advisory. Unregistered files can include artwork. A database backup cannot restore deleted media.</p>
+      {% else %}
+        <p>Existing files stay in place. The reset removes ownership and recovery records. Check your paths and scan the permanent library before resuming.</p>
+      {% endif %}
+      <div class="db-pair">
+        {% for row in rows %}
+          <div>
+            <h3>{{ row.label }} · {% if row.erase %}<span class="text-danger-emphasis">Erase contents</span>{% else %}Keep{% endif %}</h3>
+            <code class="text-break">{{ row.path }}</code>
+            {% if row.counts %}<p class="my-1">{{ row.counts.files }} files · {{ row.counts.directories }} directories · {{ row.counts.bytes|filesizeformat }}</p>{% endif %}
+            {% if row.counts.ownership %}<p class="detail-help mb-0">Catalog paths · {% for label,count in row.counts.ownership.items %}{{ label|capfirst }} {{ count }}{% if not forloop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+            {% if row.after != row.path %}<p class="mt-2 mb-0">After reset · <code class="text-break">{{ row.after }}</code></p>{% endif %}
+          </div>
+        {% endfor %}
+      </div>
+      {% if data.options.backup %}<p class="mt-3">The database safety archive stays in the current backup folder even if the configured path changes after reset.</p>{% endif %}
+      {% if data.backup_id %}<p>Safety backup ID <code class="text-break">{{ data.backup_id }}</code></p>{% endif %}
+    </section>
+    {% if token %}
+      <section class="detail-panel">
+        <h2>{% if state == 'held' %}Authorize remaining work{% else %}Confirm irreversible reset{% endif %}</h2>
+        <form data-reset-approval method="post" action="{% url 'erase' %}">
+          {% csrf_token %}<input type="hidden" name="decision" value="approve">
+          <input type="hidden" name="token" value="{{ token }}">
+          <label class="d-block mb-3"><input type="checkbox" required name="exclusive" value="1"> I have exclusive access to the database and reviewed folders. I stopped other applications and writers and checked my media backups.</label>
+          {% if not data.options.backup %}<label class="d-block mb-3"><input type="checkbox" required name="skip_confirm" value="1"> I accept proceeding without a new database safety backup.</label>{% endif %}
+          <label class="d-block mb-3">Type <code>{{ phrase }}</code><input class="form-control mt-1" name="phrase" required autocomplete="off" spellcheck="false"></label>
+          {% if data.options.raw %}<label class="d-block mb-3">To remove original inputs, type <code>DELETE RAW FILES</code><input class="form-control mt-1" name="raw_phrase" required autocomplete="off" spellcheck="false"></label>{% endif %}
+          {% if data.options.backups %}<label class="d-block mb-3">To remove backup archives, type <code>DELETE BACKUPS</code><input class="form-control mt-1" name="backup_phrase" required autocomplete="off" spellcheck="false"></label>{% endif %}
+          <label class="d-block mb-3">Your current password<input type="password" class="form-control mt-1" name="password" required autocomplete="current-password"></label>
+          <button class="dashboard-button dashboard-button-danger" type="submit">{% if state == 'held' %}Continue{% else %}Start{% endif %} {{ mode.title|lower }}</button>
+        </form>
+      </section>
+    {% else %}
+      <p class="alert alert-warning">{% if state == 'held' %}Only the original superuser can approve the remaining work.{% else %}Only the original signed-in session may confirm an unexpired preview. Discard it to start again.{% endif %}</p>
+    {% endif %}
+  {% endif %}
+  {% if discard %}
+    <section class="detail-panel">
+      <h2>Stop here</h2>
+      <form method="post" action="{% url 'erase' %}">
+        {% csrf_token %}<input type="hidden" name="decision" value="discard">
+        <input type="hidden" name="token" value="{{ discard }}">
+        {% if state == 'held' %}
+          <label class="d-block mb-3"><input type="checkbox" name="acknowledge" value="1" required> I understand that discarding permanently ends this reset and cannot recover deleted files. I will inspect the library before resuming processing.</label>
+        {% endif %}
+        <button type="submit" class="dashboard-button">{% if state == 'held' %}Discard remaining work{% else %}Discard preview{% endif %}</button>
+      </form>
+    </section>
+  {% endif %}
+</div>
+{% if token or state == 'planning' or state == 'building' %}
+  <script>{% include "native/reset_watch.js" %}</script>
+{% endif %}
+{% endblock %}

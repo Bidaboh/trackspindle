@@ -189,7 +189,7 @@ def completed_target(job, op, original, output, track, config, *, observations=N
         info = upgrades._verified_file(parent, dest.name, output.sha256)
         if (not os.path.samestat(os.fstat(parent), dest.parent.lstat())
                 or not observation_matches(info, loc.signature, loc.portable_signature)
-                or portable_signature(info) != d['file_install']['signature']):
+                or portable_signature(info) != upgrades.arrival_signature(op,'install')):
             raise ValueError('Completed metadata installation changed. No further replacements authorized.')
     if observations is not None:
         observations[loc.pk] = (loc, dest, info)

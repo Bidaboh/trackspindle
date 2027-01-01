@@ -13,7 +13,7 @@ from .models import ProviderCache
 PROVIDER='musicbrainz-membership-v2'
 PAGE_SIZE=100
 MAX_RESULTS=2000
-FIELDS=('id','title','date','country','barcode','release-group','track-count','medium-count','label-info','media')
+FIELDS=('id','status','title','date','country','barcode','release-group','track-count','medium-count','label-info','media')
 
 
 def projection(row):
@@ -26,6 +26,10 @@ def projection(row):
             {n:t[n] for n in ('position','length') if n in t} if isinstance(t,dict) else t
             for t in v[k]] if k=='tracks' and isinstance(v[k],list) else v[k])
             for k in ('position','track-count','tracks') if k in v} if isinstance(v,dict) else v for v in media]
+    from .discovery_priority import sequence
+    signature = sequence(row)
+    if signature:
+        compact['_sequence'] = signature
     return compact
 
 
@@ -135,6 +139,8 @@ def complete(config,recording,summary,budget,*,advisory=False):
             metrics['hits']+=1
             metrics['releases_reused']+=len(rows)
             metrics['pages_reused']+=pages
+            from . import search_metrics
+            search_metrics.count('membership_pages_reused',pages)
             return rows
         metrics['invalidated']+=1
     certificates={}

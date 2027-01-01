@@ -126,7 +126,7 @@ _CREDENTIAL_NAME = r"""(?:
     (?:[a-z0-9]+[_-])*(?:token|api[_-]?key|password[12]?|passwd|secret|secret[_-]key) |
     acoustid[_-](?:app|client|user)[_-]key | user[_-]key | credential |
     credential\.v1\.(?:acoustid(?:_user)?|discogs|creditsfm) |
-    database_url | pgpassword | backup_signing_key | mm_restore |
+    database_url | pgpassword | backup_signing_key | mm_restore | mm_erase |
     (?:proxy-)?authorization | (?:set-)?cookie | sessionid | csrfmiddlewaretoken | (?:x-)?csrftoken
 )"""
 _CREDENTIAL = re.compile(

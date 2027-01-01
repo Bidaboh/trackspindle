@@ -73,6 +73,60 @@ def ready_count(config, now, target):
     return qs.order_by()[:target].count()
 
 
+def provider_counts():
+    # Compute once per operations sample, never per browser poll. A review
+    # affected by both services contributes once to each provider.
+    from .reconsider import interrupted
+    from .providers import RECOVERY_PROVIDERS
+    pending = Review.objects.filter(state='pending', job__state='review',
+                                    job__step='identity_review', job__kind__in=['raw','adopt']).aggregate(
+        **{key:Count('pk', filter=interrupted(key)) for key in RECOVERY_PROVIDERS})
+    waiting = queue.current_jobs().filter(state='queued', step='waiting_for_provider').aggregate(
+        **{key:Count('pk', filter=Q(result__waiting_provider=key)) for key in RECOVERY_PROVIDERS})
+    return {key:dict(pending=pending[key], waiting=waiting[key]) for key in RECOVERY_PROVIDERS}
+
+
+def provider_notices(ops):
+    from .models import ProviderLimit
+    from .providers import RECOVERY_PROVIDERS, NAMES
+    from django.utils.dateparse import parse_datetime
+    from django.utils.formats import date_format
+    counts = ops.data.get('provider_counts', {}) if ops else {}
+    limits = ProviderLimit.objects.in_bulk(RECOVERY_PROVIDERS)
+    for key in RECOVERY_PROVIDERS:
+        circuit = (limits[key].health.get('circuit') or {}) if key in limits else {}
+        active = circuit.get('open_until')
+        sample = counts.get(key, {})
+        if not active and not sample.get('pending') and not sample.get('waiting'):
+            continue
+        title = NAMES[key] + (' · Lookups paused' if active else ' · Earlier interruptions')
+        credential = active and key=='acoustid' and circuit.get('category') in ('user_key_required','authentication')
+        message = ''
+        if credential:
+            message = ('AcoustID requires a user key.' if circuit['category']=='user_key_required'
+                       else 'Check the AcoustID application and user keys.')
+        elif active:
+            message = 'Workers can continue with independent evidence.'
+        else:
+            message = 'Check provider access before retrying affected reviews.'
+        if active:
+            try:
+                deadline = parse_datetime(active)
+            except (TypeError, ValueError, OverflowError):
+                deadline = None
+            if deadline and timezone.is_aware(deadline) and deadline > timezone.now():
+                when = date_format(timezone.localtime(deadline), 'SHORT_DATETIME_FORMAT')
+                message += ' Next lookup eligible from ' + when + '.'
+            else:
+                message += ' The next lookup can check for recovery.'
+        detail = 'Waiting for the next count sample.'
+        if sample:
+            when = date_format(timezone.localtime(ops.refreshed_at), 'SHORT_DATETIME_FORMAT')
+            detail = f"{sample['waiting']} waiting · {sample['pending']} pending reviews with interrupted lookups · Counted {when}"
+        yield dict(title=title, message=message, detail=detail, credential=credential,
+                   pending=sample.get('pending'), tone='warning' if active else 'info', key=key)
+
+
 class Collector:
     def __init__(self):
         self.next_sample = 0
@@ -110,6 +164,7 @@ class Collector:
         target=min(requested,actual) if type(actual) is int and actual>=0 else None
         Statistics.objects.update_or_create(pk='operations', defaults={'data': {
             'rows':rows,'timings':list(self.timing.values()),'counts':counts,
+            'provider_counts':provider_counts(),
             'ready':ready_count(config,now,target),'paused_types':config['PAUSED_JOB_TYPES'],
             'requested_workers':requested,'worker_target':target,'busy_workers':storage.get('busy'),
             'adoption_failed':queue.current_jobs().filter(kind='adopt',blocking_adoption=True,state='failed').exists(),

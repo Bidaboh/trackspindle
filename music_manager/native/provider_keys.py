@@ -153,7 +153,11 @@ def update(provider, action, value, user_key='', *, request):
             raise ValidationError('Wait for restore to finish.')
         if acoustic:
             # Serialize the new revision with live recovery decisions.
-            ProviderLimit.objects.select_for_update().filter(pk=provider).first()
+            limit=ProviderLimit.objects.select_for_update().filter(pk=provider).first()
+            if limit and limit.health.pop('circuit',None):
+                limit.save(update_fields=['health'])
+            from .provider_outage import wake
+            transaction.on_commit(lambda: wake('acoustid'), robust=True)
         reviewed_snapshot()
         if action != 'save':
             target = name('acoustid_user' if action == 'clear_user' else provider)

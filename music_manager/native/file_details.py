@@ -1,8 +1,11 @@
 """On-demand read-only inspection of actual embedded tags at one catalog location."""
 from collections import Counter
 from pathlib import Path
+from uuid import UUID
 
 from django.contrib.auth.decorators import login_required
+from django.core.exceptions import ValidationError
+from django.db.models import Case, Exists, OuterRef, Q, Subquery, When
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
@@ -11,7 +14,7 @@ from mutagen import MutagenError
 from . import metadata, tag_adapter, metadata_fields, metadata_facts, metadata_policy, portable_tags, output_metadata, embedded_art, artwork, measurements, structured_tags
 from .configuration import effective, ROLES
 from .discovery import checked_path, observation_matches, signature
-from .models import AudioAsset, Job, Location, Publication, Review
+from .models import AudioAsset, BestMatchPlacement, Job, Location, PlacementReturn, Publication, Review
 from .playback_views import catalog_preview_offers
 from .pagination import page as keyset_page
 
@@ -48,9 +51,58 @@ LABELS = {
     'lossless_check': 'LOSSLESS_CHECK',
 }
 
+def current_sources(config):
+    """Use the same source preference as the review preview."""
+    from .return_review import ROLES as source_roles
+    roots = Q()
+    order = []
+    for rank, role in enumerate(source_roles):
+        roots |= Q(role=role, root=config[ROLES[role]])
+        order.append(When(role=role, then=rank))
+    return Location.objects.filter(roots, present=True, asset__isnull=False).alias(source_rank=Case(*order))
+
+
+def decision_locations(locations, decision=''):
+    """Attribute the automatic choice to the exact audio and position together."""
+    chosen = BestMatchPlacement.objects.filter(asset_id=OuterRef('asset_id'), track_id=OuterRef('track_id'))
+    if decision:
+        if decision == 'inferred':
+            chosen = chosen.filter(inferred=True)
+        locations = locations.filter(Exists(chosen))
+    # A null subquery means no matching decision. False means Best match
+    # resolved a difference without inferring the release.
+    return locations.annotate(edition_inferred=Subquery(chosen.values('inferred')[:1]))
+
+
+def choice_context(loc, share_item, config):
+    if not loc.track_id or not loc.asset_id:
+        return {}
+    # A Share conversion may inherit the original decision. Only its verified
+    # manifest can tell us which source to offer for a return to review.
+    try:
+        source = UUID(str(share_item['source_asset'])) if loc.role == 'share' else None
+    except (ValueError, KeyError):
+        source = None
+    choices = {row.asset_id: row for row in BestMatchPlacement.objects.filter(
+        track_id=loc.track_id, asset_id__in=[loc.asset_id, source])}
+    original = choices.get(source)
+    context = {'automatic_choice': original or choices.get(loc.asset_id)}
+    if original:
+        context['decision_source'] = current_sources(config).filter(
+            asset_id=source, track_id=loc.track_id).order_by('source_rank','pk').values_list('pk', flat=True).first()
+    return context
+
+
 def pending_placements(locations):
-    """One indexed lookup for raw observations awaiting renewed identity."""
-    rows={loc.pk:loc for loc in locations if loc.role=='raw' and not loc.track_id}
+    """Link outstanding manual returns and raw observations on the visible page."""
+    detached={loc.pk:loc for loc in locations if not loc.track_id}
+    returned=PlacementReturn.objects.filter(location_id__in=detached, restored_at=None,
+        review__state='pending', review__job__state='review')
+    for pk,generation,asset,review in returned.values_list('location_id','generation','asset_id','review_id'):
+        loc=detached[pk]
+        if generation==loc.generation and asset==loc.asset_id:
+            loc.return_review_id=review
+    rows={pk:loc for pk,loc in detached.items() if loc.role=='raw'}
     if not rows:
         return
     jobs=Job.objects.filter(kind='raw',location_id__in=rows,state__in=['queued','running','review'],
@@ -107,8 +159,9 @@ def detail(request, pk):
             output = loc.relative_path.split('/', 1)[0]
             share_item, marker, source_lossless = share_evidence(loc, output)
             context.update(source_lossless=source_lossless, share_marker_unknown=marker is None)
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, ValidationError):
             context['share_marker_unknown'] = True
+    context.update(choice_context(loc, share_item, config))
     if loc.role == 'hold':
         # A hold may be reused by a later review. Preserve history, with
         # signed adjacent cursors instead of counting or deep offsets.

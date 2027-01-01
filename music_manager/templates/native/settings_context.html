@@ -4,7 +4,8 @@
 <dt><a href="#setting-{{ item.name }}">{{ item.label }}</a></dt><dd>{{ item.value }} · {{ item.help }}</dd>
 {% endfor %}{% endif %}{% endfor %}</dl>
 {% elif part.id == 'profiles' %}
-<p>Current profile · <strong>{{ values.IDENTIFY_PROFILE|capfirst }}</strong>. Minimum evidence families {{ limits.families }}, tracklist coverage {{ limits.coverage }}%, lead {{ limits.lead }}, tracklist tolerance {{ limits.tolerance }} ms. <a href="#custom-profile">Custom profile controls</a></p>
+<p>Current profile · <strong>{{ part.rows.0.current_label }}</strong>. Minimum evidence families {{ limits.families }}, tracklist coverage {{ limits.coverage }}%, lead {{ limits.lead }}, tracklist tolerance {{ limits.tolerance }} ms. <a href="#custom-profile">Custom profile controls</a></p>
+<p>{% if user.is_staff %}<a href="{% url 'reviews' %}#best-match-preview">Preview Best match on pending reviews</a> before changing the profile. {% endif %}<a href="{% url 'catalog' %}?decision=inferred">Inspect Automatic · Edition inferred</a> in Audio Catalog. Staff can send a placement back to review from the file or album.</p>
 {% elif part.id == 'online-identification' %}
 <a href="#musicbrainz">Server settings</a>{% if credentials %} · <a href="#credential-acoustid">AcoustID keys</a>
 {% for item in credentials %}{% if item.id == 'acoustid' %}<p>Client key · {{ item.state }}. User key · {{ item.user_state }}. Lookups require a working client key and, from January 1, 2027, a user key.</p>{% endif %}{% endfor %}{% endif %}

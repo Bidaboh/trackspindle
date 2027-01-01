@@ -1,5 +1,4 @@
 """Read-only audio analysis; scanner output is evidence, not a container guess."""
-import tempfile
 import hashlib
 import os
 import subprocess
@@ -29,7 +28,8 @@ def scan_lossless(path, info, canonical, *, mode='max'):
         scanner.validate_audio_parameters(result,info)
         return result
     if family in ('alac','wavpack','ape','wmalossless') and canonical and info['declared_bit_depth'] in (16,24,32):
-        with tempfile.TemporaryDirectory(prefix='music-scan-') as folder:
+        from .erase_paths import temporary_directory
+        with temporary_directory(prefix='music-scan-') as folder:
             wav = Path(folder)/'audio.wav'
             subprocess.run(['ffmpeg','-nostdin','-v','error','-xerror',*pcm.LOCAL_INPUT,
                 '-i',str(path),'-map','0:a:0','-vn','-sn','-dn','-c:a',

@@ -9,16 +9,25 @@ import html
 import os
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 from http.cookies import SimpleCookie,CookieError
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 
 @contextmanager
-def serve(token_hash):
-    progress={'phase':'Preparing restore','bytes':0,'total':None}
+def serve(token_hash, *, reset=False):
+    progress={'phase':'Preparing reset' if reset else 'Preparing restore','bytes':0,'total':None}
+    # The temporary listener cannot serve static assets. Bundle the same
+    # watcher used by Django for browsers opened midway through a reset.
+    watcher = (Path(__file__).resolve().parents[1] / 'templates/native/reset_watch.js').read_text(
+        encoding='utf-8') if reset else ''
     lock=threading.Lock()
     def update(phase,bytes_sent=0,total=None):
         with lock:
-            progress.update(phase=phase,bytes=bytes_sent,total=total)
+            if reset:
+                progress.clear()
+                progress.update(phase)
+            else:
+                progress.update(phase=phase,bytes=bytes_sent,total=total)
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
@@ -26,8 +35,8 @@ def serve(token_hash):
             valid=False
             try:
                 cookie=SimpleCookie(self.headers.get('Cookie',''))
-                token=cookie.get('mm_restore')
-                if token and token_hash:
+                token=cookie.get('mm_erase' if reset else 'mm_restore')
+                if token and token_hash and (not reset or self.path=='/database/reset/progress/'):
                     valid=hmac.compare_digest(hashlib.sha256(token.value.encode()).hexdigest(),token_hash)
             except (CookieError,ValueError):
                 pass
@@ -35,7 +44,16 @@ def serve(token_hash):
                 snapshot=dict(progress)
             phase=html.escape(snapshot['phase']) if valid else 'Database maintenance is in progress.'
             amount=''
-            if valid:
+            if valid and reset:
+                role=html.escape(snapshot.get('current',''))
+                amount='<progress aria-label="Reset in progress"></progress>'
+                if role:
+                    amount+=f'<p>Current folder group · {role}</p>'
+                for key,label in [('files','Files'),('directories','Directories'),('bytes','Logical bytes'),
+                                  ('remaining','Entries remaining'),('eta','Estimated seconds left')]:
+                    if key in snapshot:
+                        amount+=f'<p>{label} · {snapshot[key]:,}</p>'
+            elif valid:
                 done,total=snapshot['bytes'],snapshot['total']
                 if total:
                     amount=(f'<progress aria-label="Archive validation" value="{done}" max="{total}"></progress>'
@@ -44,12 +62,21 @@ def serve(token_hash):
                     amount='<progress aria-label="Maintenance in progress"></progress>'
                     if done:amount+=f'<p>{done:,} bytes processed in this phase.</p>'
                 amount+='<p>After restart, sign in with the restored account and open Database to follow the permanent inventory.</p>'
+            # Only the capability-checked reset endpoint is a live status
+            # resource. All other URLs still signal service unavailability.
+            watching = reset and valid
+            refresh = '' if reset else '<meta http-equiv="refresh" content="4">'
+            panel = ('<section class="detail-panel" data-reset-state="running">'
+                     f'<h2 role="status">{phase}</h2>{amount}'
+                     '<p>Keep other applications stopped until maintenance finishes.</p></section>'
+                     f'<script>{watcher}</script>') if watching else (
+                         f'<p>{phase}</p>{amount}'
+                         '<p>Normal web access returns after maintenance. Processing remains paused after maintenance.</p>')
             body=('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="color-scheme" content="light dark"><meta name="viewport" content="width=device-width,initial-scale=1">'
-                  '<meta http-equiv="refresh" content="4"><title>TrackSpindle maintenance</title>'
+                  f'{refresh}<title>TrackSpindle maintenance</title>'
                   '<main style="max-width:48rem;margin:3rem auto;padding:1rem;font:1rem system-ui">'
-                  '<h1>TrackSpindle maintenance</h1><p>'+phase+'</p>'+amount+
-                  '<p>Normal web access returns after maintenance. Processing remains paused after restoration.</p></main></html>').encode()
-            self.send_response(503)
+                  f'<h1>TrackSpindle maintenance</h1>{panel}</main></html>').encode()
+            self.send_response(200 if watching else 503)
             self.send_header('Content-Type','text/html; charset=utf-8')
             self.send_header('Content-Length',str(len(body)))
             self.send_header('Cache-Control','no-store')

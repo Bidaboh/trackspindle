@@ -24,7 +24,7 @@ SECTIONS = {
         ('acoustic', 'Acoustic matching', 'IDENTIFY_LOCAL_ACOUSTIC IDENTIFY_LOCAL_SIMILARITY IDENTIFY_SECTIONS'),
         ('online-identification', 'MusicBrainz & AcoustID', 'IDENTIFY_MUSICBRAINZ IDENTIFY_ACOUSTID IDENTIFY_ACOUSTID_MIN'),
         ('sidecars', 'Disc & sidecar files', 'IDENTIFY_SIDECARS'),
-        ('album-matching', 'Album identification', 'IDENTIFY_SECOND_PASS'),
+        ('album-matching', 'Album identification', 'IDENTIFY_SEARCH_EFFORT IDENTIFY_SECOND_PASS'),
         ('monitoring', 'Evidence monitoring', 'IDENTIFY_WATCH IDENTIFY_WATCH_PROVIDER IDENTIFY_WATCH_ALBUM IDENTIFY_WATCH_RULES IDENTIFY_WATCH_RETRY'),
         ('custom-profile', 'Custom profile', 'IDENTIFY_REQUIRE_RECORDING IDENTIFY_REQUIRE_EDITION IDENTIFY_REQUIRE_POSITION IDENTIFY_CORROBORATION IDENTIFY_COVERAGE IDENTIFY_MARGIN IDENTIFY_GROUP_MS')]),
     'review-actions': ('Reviews & automation', [
@@ -138,7 +138,7 @@ def organize(groups, roles, outputs, credentials, values):
             for role in roles:
                 rule = values[role['name']]
                 role['example'] = naming_examples.example(role['role'], rule, naming_examples.DEFAULT_PROFILE,
-                                                         naming_examples.SAMPLES[0])
+                                                         naming_examples.SAMPLES[0], values)
                 role['changed'] = rule != naming.LEGACY
                 parts.append(dict(id='layout-' + role['role'], label=role['role'].capitalize(), role=role))
         if key == 'outputs':

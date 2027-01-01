@@ -10,6 +10,14 @@ PROJECT = 'https://github.com/Bidaboh/trackspindle'
 
 RELEASES = (
     {
+        'key': '0.1.0-alpha.6',
+        'revision': '9266260e694aab5285c5dd6c8ec6bdda31f33a6ae1eb06482bd7f554053f18bc',
+        'title': 'TrackSpindle 0.1.0-alpha.6',
+        'stage': 'Prerelease',
+        'published': datetime(2026, 12, 30, 8, 5, 29, tzinfo=timezone.utc),
+        'changes': (('Updated components', 'Processing, Library, Administration.'), ('Identification engine', 'Engine 71. Inspect ambiguous placements before approval.')),
+    },
+    {
         'key': '0.1.0-alpha.5',
         'revision': '4347f70e19302f9bed372237641d7d886853785507678faa7be9a9e8f4c9e7b9',
         'title': 'TrackSpindle 0.1.0-alpha.5',
@@ -91,12 +99,25 @@ RELEASES = (
 )
 
 DEVELOPMENT = {'key': 'development',
- 'candidate': '0.1.0-alpha.6',
- 'title': 'TrackSpindle 0.1.0-alpha.6',
+ 'candidate': '0.1.0-alpha.7',
+ 'title': 'TrackSpindle 0.1.0-alpha.7',
  'stage': 'Candidate',
  'published': None,
- 'changes': (('Updated components', 'Processing, Library, Administration.'),
-             ('Identification engine', 'Engine 71. Inspect ambiguous placements before approval.'))}
+ 'changes': (('Review',
+              'Use Best Match for supported placements or send an accepted track back to review.'),
+             ('Discovery',
+              'Compare shared fingerprints and dated remasters, prioritize likely editions and see '
+              'unfinished searches.'),
+             ('Diagnostics',
+              'Inspect provider health, search effort and failed registration checks in the '
+              'diagnostic export.'),
+             ('Albums', 'Reconcile compatible editions and reuse eligible publication work.'),
+             ('Updated components',
+              'Processing, Identification, Reviews, Library, Administration.'),
+             ('Identification engine', 'Engine 83. Inspect ambiguous placements before approval.'),
+             ('Configuration',
+              'Compare the changed environment or Compose examples with your installation. '
+              'Preserve private values and mounts.'))}
 
 
 def history(selected, installed, revision=''):

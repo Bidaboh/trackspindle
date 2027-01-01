@@ -8,17 +8,17 @@ exact comparison scope and current manifest. All cross-edition decisions run ane
 """
 from django.db import transaction
 from django.utils import timezone
-from . import identification_policy, providers, queue, release_pages
+from . import providers, queue, release_pages
 from .identification_evidence import digest
 from .models import Evidence, IdentificationFrontierItem as Item, ProviderCache
 
 
 def scope(config, data, mode, release_params):
-    from .frontier_comparison import acoustic_input
+    from .frontier_comparison import acoustic_input, comparison_policy
     # Do not persist credentials, endpoint URLs or source tags in the key.
     # Order and membership result lists are deliberately not part of it.
     _, _, provider = providers.request_key(config, 'release', release_params)
-    policy = identification_policy.snapshot(config)
+    policy = comparison_policy(config)
     return digest(dict(version=1, source=data['sha256'], tags=data['tags'],
                        acoustic=acoustic_input(data.get('acoustid')), provider=provider,
                        policy=policy, mode=mode))
@@ -32,6 +32,7 @@ class Frontier:
         self.cache_expiries = {}
         self.cache_manifests = {}
         self.cache_origins = {}
+        self.invalidations = {}
 
     def discover(self, ordered):
         # Discovery is already bounded by provider page budgets. Batches avoid
@@ -76,6 +77,43 @@ class Frontier:
         completed.sort(key=lambda rid:self.rows[rid].last_attempt)
         replay = completed[:max(0, room-len(fresh))]
         return fresh, replay, len(completed), len(unfinished)
+
+    def adaptive_window(self,config,ordered,excluded,params,room,*,recheck=False,campaign=None,cold_limit=32):
+        """Spend at most 32 fresh lookups. Extra comparisons are cache-only."""
+        from .identification_wait import allowance
+        size=min(room,allowance(config,self.job,campaign))
+        fresh,replay,done,remaining=self.window(ordered,excluded,size,size)
+        cached=set()
+        if len(fresh)>cold_limit:
+            # Backfill unused slots from a bounded cache-only lookahead.
+            extra=[]
+            if cold_limit<32 and remaining>size:
+                extra=self.window(ordered,excluded,size+64,0)[0][size:]
+            keys={providers.request_key(config,'release/'+rid,params)[2]:rid for rid in fresh+extra}
+            present={keys[k] for k in ProviderCache.objects.filter(pk__in=keys,provider='musicbrainz',
+                expires_at__gt=timezone.now()).values_list('pk',flat=True)}
+            cold=[rid for rid in fresh if rid not in present]
+            allowed=set(cold[:cold_limit])
+            from . import search_metrics
+            search_metrics.count('cold_window_deferred',len(cold)-len(allowed))
+            fresh=[rid for rid in fresh if rid in allowed or rid in present]
+            # The normal window may still refresh stale entries. Beyond
+            # that window a racing expiry must not turn into extra traffic.
+            warm=[rid for rid in fresh if rid in present]
+            cached=set(warm[cold_limit-len(allowed):])
+            fill=[rid for rid in extra if rid in present][:size-len(fresh)-len(replay)]
+            fresh.extend(fill)
+            cached.update(fill)
+        if recheck and size:
+            # Stale album scores are never votes. Recompute up to one
+            # additional normal window from current release cache only,
+            # without using the fresh acquisition allowance or extra I/O.
+            budget=min(done,room-len(fresh),len(replay)+32)
+            if budget>len(replay):
+                completed=[rid for rid in ordered if not excluded.get(rid) and self.current(rid)]
+                completed.sort(key=lambda rid:self.rows[rid].last_attempt)
+                replay=completed[:budget]
+        return fresh,replay,done,remaining,cached
 
     @transaction.atomic
     def record(self, rid, state, *, cache_key='', manifest='', expires=None, origin=None, reason='', exclusion_scope='', comparison_scope='', comparison=None):
@@ -127,9 +165,26 @@ class Frontier:
     def reusable_comparisons(self, config, ordered, params, scope):
         from .frontier_comparison import validated, MAX_REUSED, MAX_REUSED_BYTES
         import json
-        eligible = [rid for rid in ordered if self.current(rid)
-                    and self.rows[rid].comparison_scope==scope
-                    and self.rows[rid].cache_key==providers.request_key(config,'release/'+rid,params)[2]]
+        from collections import Counter
+        eligible=[]
+        reasons=Counter()
+        for rid in ordered:
+            item=self.rows[rid]
+            if item.state!='compared':
+                continue
+            if item.cache_key!=providers.request_key(config,'release/'+rid,params)[2]:
+                reasons['changed_request']+=1
+            elif item.cache_key in self.cache_manifests and self.cache_manifests[item.cache_key]!=item.manifest_digest:
+                reasons['changed_manifest']+=1
+            elif not self.current(rid):
+                reasons['expired_cache']+=1
+            elif not item.comparison_scope:
+                reasons['missing_projection']+=1
+            elif item.comparison_scope!=scope:
+                reasons['changed_inputs']+=1
+            else:
+                eligible.append(rid)
+        self.invalidations=dict(reasons)
         found,certificates={},{}
         used=0
         for start in range(0,len(eligible),32):
@@ -242,7 +297,7 @@ def response_certificate(config,resource,params,body,sources,*,require_origin=Fa
     if not expiry or (sources and sources[0].get('expires_at')!=expiry.isoformat()):
         return None,None
     certificate=dict(cache_key=key,manifest=manifest,expires=expiry.isoformat(),
-                     resource=resource,params=dict(params))
+                     resource=resource,params=dict(providers.canonical_params(resource,params)))
     if origin:
         certificate['origin']=origin
     if paged:

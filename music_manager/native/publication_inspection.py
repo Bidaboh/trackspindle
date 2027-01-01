@@ -5,6 +5,7 @@ from pathlib import Path
 
 from django.contrib.auth.decorators import login_required
 from django.db import connections
+from django.db.models import Q
 from django.http import HttpResponseForbidden
 from django.shortcuts import get_object_or_404, render
 from django.utils import timezone
@@ -13,7 +14,8 @@ from django.views.decorators.http import require_POST
 
 from . import conversion, publication, retention
 from .configuration import effective
-from .models import FileOperation, MaintenanceEvent, Profile
+from .logfiles import diagnostic
+from .models import FileOperation, MaintenanceEvent, Profile, Publication
 
 
 def observe(path, manifests):
@@ -38,7 +40,32 @@ def observe(path, manifests):
         return 'Could not verify contents'
 
 
+def inspect_withdrawal(op, config, warnings):
+    from . import review_withdrawal
+    record = Publication.objects.filter(edition=op.job.edition, profile_id=op.details['profile']).first()
+    if record is None:
+        raise ValueError
+    root, source, archive = review_withdrawal.paths(op.job, op, record, config)
+    manifest = op.details['old_manifest']
+    if publication.present(source):
+        if issue := publication.ownership_issue(record, root, source, manifest, verify_legacy_bytes=False):
+            warnings.append(issue)
+    elif not op.details.get('archive_evidence'):
+        warnings.append('The original album is missing without a recorded move. Preserve the open operation.')
+    if publication.present(archive) and publication.present(source):
+        warnings.append('Both locations are occupied. Preserve both copies and check the operation history.')
+    connections.close_all()
+    rows = [(label, path, observe(path, [('published album', manifest)]))
+            for label, path in [('Share album', source), ('Recovery copy', archive)]]
+    if not FileOperation.objects.filter(pk=op.pk, state=op.state, updated_at=op.updated_at,
+            job__state=op.job.state, job__attempts=op.job.attempts).exists():
+        warnings.append('The withdrawal changed during inspection. Refresh System and inspect it again.')
+    return rows
+
+
 def inspect_operation(op, config, warnings):
+    if op.details.get('kind') == 'review_withdrawal':
+        return inspect_withdrawal(op, config, warnings)
     d = op.details
     root = retention.role_root(config, 'share')
     profile, manifest = d['profile'], d['manifest']
@@ -126,19 +153,31 @@ def inspect_operation(op, config, warnings):
 def inspect(request, pk):
     if not request.user.is_staff:
         return HttpResponseForbidden()
-    op = get_object_or_404(FileOperation.objects.select_related('job__edition'), pk=pk,
-        state__in=['pending', 'conflict'], job__kind='publish', job__edition__isnull=False,
-        details__has_key='manifest')
+    op = get_object_or_404(FileOperation.objects.select_related('job__edition').filter(
+        Q(details__has_key='manifest') | Q(details__kind='review_withdrawal')), pk=pk,
+        state__in=['pending', 'conflict'], job__kind='publish', job__edition__isnull=False)
     warnings, rows = [], []
     if op.job.state == 'running':
         warnings.append('This job is still running. Wait for it to finish before inspecting its files.')
     else:
         try:
-            rows = inspect_operation(op, effective(), warnings)
+            config = effective()
+            rows = inspect_operation(op, config, warnings)
         except (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError):
             warnings.append('The recorded operation, configured paths or catalog could not be verified. Leave all files in place.')
     if getattr(op,'rollback_revision',None):
         from .operation_recovery import intent_revision
         op.intent_revision=intent_revision(op,request.user.pk,withdraw=True)
+    elif rows and not warnings and op.details.get('install_phase') == 'install_reserved':
+        from . import album_adoption
+        from .operation_recovery import intent_revision
+        try:
+            token = album_adoption.preview(op, config, request.user.pk)
+            op.adoption_intent = intent_revision(op, request.user.pk, adopt=True, adoption=token)
+            op.adoption = token
+        except ValueError as exc:
+            warnings.append('Read-only adoption unavailable. ' + (diagnostic(exc) or 'Inspect the operation again.'))
+        except (OSError, RuntimeError, KeyError, TypeError, AttributeError):
+            warnings.append('The original record or current files could not be verified for read-only adoption.')
     return render(request, 'native/publication_inspection.html', dict(
         section='system', op=op, rows=rows, warnings=warnings, observed_at=timezone.now()))

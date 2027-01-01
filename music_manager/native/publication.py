@@ -1,5 +1,5 @@
 """Edition jobs in the common queue; complete staged albums installed without overwrite."""
-from . import worker_runtime
+from . import worker_runtime, publication_speed
 from contextlib import ExitStack,contextmanager,nullcontext
 import ctypes
 from collections import Counter
@@ -10,7 +10,6 @@ import logging
 import os
 import re
 import stat
-import tempfile
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -49,7 +48,8 @@ def eligible_sources(config):
     for field, _ in SOURCE_PROPERTIES:
         rows = rows.filter(**{f'asset__technical__{field}__gt': 0,
                               f'asset__technical__{field}__regex': '^[1-9][0-9]*$'})
-    return rows
+    from .placement_proof import uncontested
+    return uncontested(rows)
 
 
 def source_eligibility_issue(asset):
@@ -92,13 +92,17 @@ def catalog_source_choice(track, options, parents):
     return chosen,why
 
 
-def source_map(edition,config,*,preview=False,decisions=None):
+def source_map(edition,config,*,preview=False,decisions=None,excluding_ids=()):
     """Use the same placement and non-downgrade rules for preview and publication."""
     if edition.local_state == 'draft' and not preview:
         raise ValueError('Confirm the expected tracklist before publication')
     tracks=Track.objects.filter(edition=edition).order_by('disc','position')
     rows=Location.objects.filter(track__edition=edition,role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'],present=True,
         asset__quality__lossless__album_eligible=True).select_related('asset').order_by('pk')
+    from .placement_proof import uncontested
+    rows = uncontested(rows)
+    if excluding_ids:
+        rows=rows.exclude(pk__in=excluding_ids)
     if preview:
         rows=rows.only('track_id','relative_path','asset__technical','asset__quality','asset__pcm_sha256')
     else:
@@ -265,12 +269,13 @@ def schedule(config):
         return
     active=Job.objects.filter(edition_id=OuterRef('pk'),kind__in=['publish','metadata_update'],state__in=['queued','running'])
     pending=FileOperation.objects.filter(job__edition_id=OuterRef('pk'),state__in=['pending','conflict'],job__kind__in=['publish','metadata_update'])
+    held = Job.objects.filter(edition_id=OuterRef('pk'),kind='publish',state='blocked',step__in=queue.INDIVIDUAL_PUBLICATION_STEPS)
     # Do not schedule an edition while its explicit album-wide metadata
     # request is still expanding, even between child job transactions.
     expanding=list(MaintenanceEvent.objects.filter(kind='album_metadata_request',state__in=['queued','running']).values_list('details__edition',flat=True))
     request_active=MetadataRequestItem.objects.filter(kind='edition',edition_id=OuterRef('pk'),outcome='pending',request__state='running')
     ready=(Edition.objects.exclude(local_state="draft").exclude(pk__in=[v for v in expanding if v])
-        .filter(~Exists(active),~Exists(pending),~Exists(request_active))
+        .filter(~Exists(active),~Exists(pending),~Exists(held),~Exists(request_active))
         .only('id','publication_dirty','artwork_retry_at').select_for_update(skip_locked=True))
     # Reserve turns for overdue artwork during sustained imports. Either
     # category can use the other category's unused slots.
@@ -301,7 +306,11 @@ def schedule(config):
     for edition in editions:
         artwork_due_only = not edition.publication_dirty
         edition.publication_dirty=False
-        if edition.pk in candidates:
+        if edition.pk not in candidates and edition.artwork_retry_at and edition.artwork_retry_at<=now:
+            jobs.append(Job(kind='publish',edition=edition,priority=-10,step='artwork_check_queued',
+                            result={'artwork_due_only':True,'folder_only':True}))
+            edition.artwork_retry_at=None
+        elif edition.pk in candidates:
             jobs.append(Job(kind='publish',edition=edition,priority=-10,step='artwork_check_queued' if artwork_due_only else 'publication_queued',
                             result={'artwork_due_only': True} if artwork_due_only else {}))
             if edition.artwork_retry_at and edition.artwork_retry_at<=timezone.now():
@@ -359,8 +368,46 @@ def sync(path,directory=False):
 
 def _identity(info):
     if not stat.S_ISDIR(info.st_mode):
-        raise ValueError('Expected an ordinary album directory')
+        raise queue.PublicationMoveHold('ambiguous', 'Expected an ordinary album directory')
     return {'inode': info.st_ino, 'mtime_ns': info.st_mtime_ns}
+
+
+def _move_record(op, phase, evidence, departure, snapshot):
+    """An arrival is additional evidence. Never replace the intent or stage receipt."""
+    body = {'version': 1, 'departure': departure, 'receipt': _receipt(snapshot),
+            'identity': _identity(snapshot[1])}
+    body['binding'] = manifest_hash([str(op.pk), phase, evidence, body])
+    return body
+
+
+def move_arrival(op, phase):
+    """Return only a complete, operation-bound arrival for this move leg."""
+    key = phase + '_arrival'
+    d = op.details
+    if key not in d:
+        return None
+    record = d[key]
+    evidence = d.get(phase + '_evidence')
+    if not isinstance(record, dict) or not isinstance(evidence, dict):
+        raise queue.PublicationMoveHold('receipt', 'Missing album move evidence.')
+    body = {k:v for k,v in record.items() if k != 'binding'}
+    before, after, identity = (record.get(k) for k in ('departure','receipt','identity'))
+    manifest = d.get('manifest' if phase in ('install','withdraw') else 'old_manifest')
+    if (record.get('version') != 1 or record.get('binding') != manifest_hash([str(op.pk), phase, evidence, body])
+            or not manifest or evidence.get('manifest') != manifest_hash(manifest)
+            or not all(isinstance(r,dict) and type(r.get('parent')) is int and type(r.get('inode')) is int
+                       and isinstance(r.get('files'),dict) and set(r['files']) == {v['name'] for v in manifest}
+                       and all(isinstance(s,str) and re.fullmatch('[a-f0-9]{64}',s) for s in r['files'].values())
+                       for r in (before,after))
+            or before['parent'] != after['parent'] or before['inode'] != evidence.get('inode')
+            or identity != {'inode':after['inode'],'mtime_ns':evidence.get('mtime_ns')}):
+        raise queue.PublicationMoveHold('receipt', 'Album arrival receipt does not match the move record.')
+    return record
+
+
+def arrival_identity(op, phase):
+    arrival = move_arrival(op, phase)
+    return arrival['identity'] if arrival else op.details[phase + '_evidence']
 
 
 def _record_move(op, **updates):
@@ -401,7 +448,7 @@ def _install_reserved(parent, source, dest, original, op, phase, admission):
             if (os.listdir(fd) or not os.path.samestat(reserved, dest.lstat())
                     or not os.path.samestat(original, source.lstat()) or _identity(source.lstat()) != _identity(original)
                     or not os.path.samestat(os.fstat(parent), dest.parent.lstat())):
-                raise ValueError('Publication reservation changed. Preserve both paths for inspection.')
+                raise queue.PublicationMoveHold('ambiguous', 'Publication reservation changed. Preserve both paths for inspection.')
             # No unguarded retry or rmdir on any error. A previous empty target
             # (even one with a recorded inode) is never reused automatically.
             os.rename(source.name, dest.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -409,11 +456,54 @@ def _install_reserved(parent, source, dest, original, op, phase, admission):
         os.close(fd)
 
 
+@contextmanager
+def _pin_move(source, snapshot):
+    """Keep the original directory and every entry open until arrival is recorded."""
+    with ExitStack() as stack:
+        folder = stack.enter_context(retention.open_directory(source))
+        if not os.path.samestat(os.fstat(folder), snapshot[1]):
+            raise queue.PublicationMoveHold('identity', 'Album changed before opening the move.')
+        files = {}
+        for name, info in snapshot[2].items():
+            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+            stack.callback(os.close, fd)
+            if not os.path.samestat(os.fstat(fd), info):
+                raise queue.PublicationMoveHold('identity', 'Album file changed before opening the move.')
+            files[name] = fd
+        yield folder, files
+
+
+def _observe_arrival(source, dest, manifest, snapshot, pins):
+    # Only the live, successful rename may bridge different path identities.
+    # The kernel must still report each open object at its new name. A copy
+    # followed by unlink leaves a deleted or displaced descriptor instead.
+    folder, files = pins
+    arrived = _album_snapshot(dest)
+    if (present(source) or not os.path.samestat(snapshot[0], arrived[0])
+            or snapshot[1].st_mtime_ns != arrived[1].st_mtime_ns
+            or snapshot[2].keys() != arrived[2].keys()):
+        raise queue.PublicationMoveHold('identity', 'Moved directory identity changed. Preserve the operation.')
+    remapped = _receipt(snapshot) != _receipt(arrived)
+    if remapped:
+        _verified_album(dest, manifest)
+    for path, fd, old, current in [(dest,folder,snapshot[1],arrived[1]), *(
+            (dest/name,files[name],info,arrived[2][name]) for name,info in snapshot[2].items())]:
+        held = os.fstat(fd)
+        if (old.st_mtime_ns != current.st_mtime_ns or held.st_mtime_ns != current.st_mtime_ns
+                or (fd != folder and (old.st_size != current.st_size or held.st_size != current.st_size))
+                or not (os.path.samestat(held,old) or os.path.samestat(held,current))
+                or (not os.path.samestat(held,current) and
+                    os.readlink(f'/proc/self/fd/{fd}') != str(path))):
+            raise queue.PublicationMoveHold('identity', 'Moved album identities cannot be linked to the pinned source.')
+    _require_snapshot(dest, arrived)
+    return arrived
+
+
 def install_directory(source, dest, *, op, manifest, phase='install', admission=nullcontext):
     if source.parent != dest.parent or source == dest or not manifest:
-        raise ValueError('Expected distinct sibling album directories and a verified manifest')
+        raise queue.PublicationMoveHold('ambiguous', 'Expected distinct sibling album directories and a verified manifest')
     if admission is nullcontext and (phase=='archive' or (phase=='install' and not op.details.get('archive_evidence'))):
-        raise ValueError('Missing authorization for the first album move.')
+        raise queue.PublicationMoveHold('receipt', 'Missing authorization for the first album move.')
     with retention.open_directory(dest.parent) as parent:
         original = source.lstat()
         evidence = {**_identity(original), 'source': str(source), 'destination': str(dest),
@@ -422,31 +512,36 @@ def install_directory(source, dest, *, op, manifest, phase='install', admission=
             raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(dest))
         _check_move_identity(op, phase, source, dest, manifest, evidence)
         if phase + '_evidence' in op.details and op.details[phase + '_evidence'] != evidence:
-            raise ValueError('Recorded directory identity changed. Inspect the operation.')
+            raise queue.PublicationMoveHold('identity', 'Recorded directory identity changed. Inspect the operation.')
         snapshot = _verified_album(source, manifest)
         if phase in ('install', 'withdraw'):
-            _require_stage(op, snapshot)
+            _require_stage(op, snapshot, phase='install' if phase=='withdraw' else None)
+        if phase in ('withdraw','restore'):
+            prior = move_arrival(op, 'install' if phase=='withdraw' else 'archive')
+            if prior and prior['receipt'] != _receipt(snapshot):
+                raise queue.PublicationMoveHold('identity', 'Rollback source changed after its arrival.')
         @contextmanager
         def guarded():
             with admission():
                 _require_snapshot(source, snapshot)
                 yield
         _record_move(op, install_phase=phase + '_prepared', **{phase + '_evidence': evidence})
-        # The prepared proof must commit independently of the rename. Even
-        # a disconnect during the final decision leaves that proof durable.
-        with guarded():
-            if (not os.path.samestat(os.fstat(parent), dest.parent.lstat())
-                    or not os.path.samestat(original, source.lstat()) or _identity(source.lstat()) != _identity(original)):
-                raise ValueError('Publication source or parent changed before move')
-            code = _rename_exclusive(parent, source.name, parent, dest.name)
-        if code in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
-            _install_reserved(parent, source, dest, original, op, phase, guarded)
-        elif code:
-            raise OSError(code, os.strerror(code), str(dest))
-        os.fsync(parent)
-        if not os.path.samestat(original, dest.lstat()) or _identity(dest.lstat()) != _identity(original):
-            raise ValueError('Moved directory identity changed. Preserve the operation.')
-        _record_move(op, install_phase=phase + '_synced')
+        with _pin_move(source, snapshot) as pins:
+            # The prepared proof must commit independently of the rename. Even
+            # a disconnect during the final decision leaves that proof durable.
+            with guarded():
+                if (not os.path.samestat(os.fstat(parent), dest.parent.lstat())
+                        or not os.path.samestat(original, source.lstat()) or _identity(source.lstat()) != _identity(original)):
+                    raise queue.PublicationMoveHold('identity', 'Publication source or parent changed before move')
+                code = _rename_exclusive(parent, source.name, parent, dest.name)
+            if code in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+                _install_reserved(parent, source, dest, original, op, phase, guarded)
+            elif code:
+                raise OSError(code, os.strerror(code), str(dest))
+            os.fsync(parent)
+            arrived = _observe_arrival(source, dest, manifest, snapshot, pins)
+            arrival = _move_record(op, phase, evidence, _receipt(snapshot), arrived)
+            _record_move(op, install_phase=phase + '_synced', **{phase + '_arrival':arrival})
 
 
 def _album_move_version(details):
@@ -454,7 +549,7 @@ def _album_move_version(details):
     # original per-rename observations, never from a flag or matching bytes.
     version = details.get('album_move_version', 0)
     if type(version) is not int or version not in (0, 1):
-        raise ValueError('Unknown album move journal. Preserve the operation.')
+        raise queue.PublicationMoveHold('receipt', 'Unknown album move journal. Preserve the operation.')
     return version
 
 
@@ -464,15 +559,16 @@ def _check_move_identity(op, phase, source, dest, manifest, evidence):
             or type(evidence.get('inode')) is not int or type(evidence.get('mtime_ns')) is not int
             or evidence.get('source') != str(source) or evidence.get('destination') != str(dest)
             or evidence.get('manifest') != manifest_hash(manifest)):
-        raise ValueError(f'Cannot prove the album {phase} move. Preserve the operation for inspection.')
+        raise queue.PublicationMoveHold('receipt', f'Cannot prove the album {phase} move. Preserve the operation for inspection.')
     identity = {key: evidence[key] for key in ('inode','mtime_ns')}
     if phase == 'install' and version == 1 and op.details.get('stage_identity') != identity:
-        raise ValueError('Album installation differs from the recorded stage.')
+        raise queue.PublicationMoveHold('identity', 'Album installation differs from the recorded stage.')
     if phase in ('withdraw','restore'):
         forward = 'install' if phase == 'withdraw' else 'archive'
-        original = move_evidence(op, forward, dest, source, manifest)
+        move_evidence(op, forward, dest, source, manifest)
+        original = arrival_identity(op, forward)
         if any(original[key] != value for key, value in identity.items()):
-            raise ValueError('Album rollback differs from the original move.')
+            raise queue.PublicationMoveHold('identity', 'Album rollback differs from the original move.')
 
 
 def move_evidence(op, phase, source, dest, manifest):
@@ -486,11 +582,20 @@ def _verify_move(op, phase, source, dest, manifest):
     evidence = move_evidence(op, phase, source, dest, manifest)
     snapshot = _verified_album(dest, manifest)
     before = _identity(snapshot[1])
-    if (any(evidence[key] != value for key, value in before.items())
-            or _identity(dest.lstat()) != before):
-        raise ValueError('Directory no longer matches the recorded move and manifest.')
+    arrival = move_arrival(op, phase)
+    if arrival:
+        evidence = arrival['identity']
+        if _receipt(snapshot) != arrival['receipt']:
+            raise queue.PublicationMoveHold('identity', 'Album file identities differ from the verified arrival.')
+    if _identity(dest.lstat()) != before:
+        raise queue.PublicationMoveHold('identity', 'Album directory changed during verification.')
+    changed = [label for key,label in (('inode','directory identity'), ('mtime_ns','modification time'))
+               if evidence[key] != before[key]]
+    if changed:
+        raise queue.PublicationMoveHold('identity',
+            f"Album {phase} filenames and hashes match, but {' and '.join(changed)} changed. Inspect the operation.")
     if phase in ('install','withdraw'):
-        _require_stage(op, snapshot)
+        _require_stage(op, snapshot, phase=phase)
     sync(dest.parent, True)
     return snapshot
 
@@ -522,10 +627,10 @@ def _album_snapshot(directory):
         for name in os.listdir(fd):
             info = retention.entry_info(fd, name)
             if not info or not stat.S_ISREG(info.st_mode):
-                raise ValueError('Unexpected album entry. Inspect the directory.')
+                raise queue.PublicationMoveHold('content', 'Unexpected album entry. Inspect the directory.')
             entries[name] = info
         if not os.path.samestat(folder, directory.lstat()) or not os.path.samestat(os.fstat(parent), directory.parent.lstat()):
-            raise ValueError('Album path changed during inspection.')
+            raise queue.PublicationMoveHold('identity', 'Album path changed during inspection.')
         return os.fstat(parent), folder, entries
 
 
@@ -541,21 +646,31 @@ def _require_snapshot(directory, snapshot):
     if (not os.path.samestat(parent, snapshot[0]) or not same(folder, snapshot[1])
             or files.keys() != snapshot[2].keys()
             or any(not same(info, snapshot[2][name]) for name, info in files.items())):
-        raise ValueError('Album changed after verification. Preserve the operation for inspection.')
+        raise queue.PublicationMoveHold('identity', 'Album changed after verification. Preserve the operation for inspection.')
 
 
-def _require_stage(op, snapshot):
-    records = list(MaintenanceEvent.objects.filter(kind='publication_stage', state='recorded',
+def _require_stage(op, snapshot, *, phase=None, state='recorded'):
+    expected = _receipt(snapshot)
+    if phase:
+        for leg in (('withdraw','install') if phase=='withdraw' else ('install',)):
+            arrival = move_arrival(op, leg)
+            if arrival:
+                if expected != arrival['receipt']:
+                    raise queue.PublicationMoveHold('identity', 'Album identities changed between moves.')
+                expected = arrival['departure']
+    records = list(MaintenanceEvent.objects.filter(kind='publication_stage', state=state,
         details__job=str(op.job_id), details__stage=op.details['stage'],
         details__manifest=op.details['manifest']).values_list('details__stage_receipt', flat=True)[:2])
-    if records != [_receipt(snapshot)]:
-        raise ValueError('Original stage or file identities unavailable or changed. Inspect before proceeding.')
+    if records == [None]:
+        raise queue.PublicationMoveHold('receipt', 'Original stage identities were not recorded. Inspect the operation.')
+    if records != [expected]:
+        raise queue.PublicationMoveHold('receipt', 'Original stage or file identities unavailable or changed. Inspect before proceeding.')
 
 
 def _verified_album(directory, manifest):
     snapshot = _album_snapshot(directory)
     if not check_directory(directory, manifest):
-        raise ValueError('Directory differs from the intended manifest')
+        raise queue.PublicationMoveHold('content', 'Directory differs from the intended manifest')
     _require_snapshot(directory, snapshot)
     return snapshot
 
@@ -708,17 +823,20 @@ def _prior_cover(pub, root, old, manifest):
         job__kind='publish', job__edition_id=pub.edition_id, destination=str(old),
         expected_sha256=manifest_hash(manifest), details__profile=pub.profile_id,
         details__edition=str(pub.edition_id), details__manifest=manifest,
-        details__manager_installed=True, details__install_phase='registration',
-        details__install_evidence__inode=receipt['inode'])
+        details__manager_installed=True, details__install_phase='registration').filter(
+            Q(details__install_evidence__inode=receipt['inode']) |
+            Q(details__install_arrival__receipt__inode=receipt['inode']))
     for op in candidates.order_by('-created_at').iterator():
         stage = Path(op.source)
         if (stage.parent != old.parent or str(stage) != op.details.get('stage')
                 or not stage.name.startswith('.mm-publish-'+str(op.job_id)+'-')):
             continue
         move_evidence(op, 'install', stage, old, manifest)
-        if MaintenanceEvent.objects.filter(kind='publication_stage', state='installed',
-                details__job=str(op.job_id), details__stage=str(stage), details__manifest=manifest,
-                details__stage_receipt=receipt).exists() and 'cover.jpg' in snapshot[2]:
+        try:
+            _require_stage(op, snapshot, phase='install', state='installed')
+        except ValueError:
+            continue
+        if 'cover.jpg' in snapshot[2]:
             _require_snapshot(old, snapshot)
             return snapshot[2]['cover.jpg']
     raise ValueError('Previous Share cover lacks installation proof. Existing album preserved.')
@@ -745,9 +863,9 @@ def album_journal(op, root, stage, dest, previous):
             or (archive is not None and archive.is_symlink())
             or not MaintenanceEvent.objects.filter(kind='publication_stage', state=stage_state,
                 details__job=str(op.job_id), details__stage=str(stage), details__manifest=manifest).exists()):
-        raise ValueError('Cannot match this operation to its recorded album and staging journal.')
+        raise queue.PublicationMoveHold('receipt', 'Cannot match this operation to its recorded album and staging journal.')
     if publication_path_intents(root, dest, previous).exclude(pk=op.pk).exists():
-        raise ValueError('Another pending or conflicting publication owns the destination.')
+        raise queue.PublicationMoveHold('ambiguous', 'Another pending or conflicting publication owns the destination.')
 
     # A prepared rename may have succeeded before the next journal write.
     # Neither a later phase nor a matching tree may stand in for that record.
@@ -758,18 +876,18 @@ def album_journal(op, root, stage, dest, previous):
     expected = set()
     if phase == 'verified_no_change':
         if not old or previous != dest or d.get('manager_installed') is not True:
-            raise ValueError('Missing evidence for the unchanged album.')
+            raise queue.PublicationMoveHold('receipt', 'Missing evidence for the unchanged album.')
     elif phase != 'unmoved':
         if phase == 'registration':
             leg = 'install'
         else:
             if not isinstance(phase, str) or not re.fullmatch(r'(archive|install|withdraw|restore)_(prepared|reserved|synced)', phase):
-                raise ValueError('Unknown album move phase. Preserve the operation.')
+                raise queue.PublicationMoveHold('receipt', 'Unknown album move phase. Preserve the operation.')
             leg = phase.split('_')[0]
         if old:
             expected.add('archive')
         elif leg in ('archive','restore'):
-            raise ValueError('Album move has no previous publication.')
+            raise queue.PublicationMoveHold('receipt', 'Album move has no previous publication.')
         if leg in ('install','withdraw') or (leg == 'restore' and 'install' in recorded):
             expected.add('install')
         if leg == 'withdraw' or (leg == 'restore' and 'withdraw' in recorded):
@@ -778,16 +896,24 @@ def album_journal(op, root, stage, dest, previous):
             expected.add('restore')
     if (expected != recorded or any(name + '_reservation' in d for name in legs if name not in recorded)
             or (d.get('manager_installed') and phase != 'verified_no_change' and 'install' not in recorded)):
-        raise ValueError('Incomplete album move history. Preserve all paths for inspection.')
-    for name in recorded:
-        move_evidence(op, name, *legs[name])
+        raise queue.PublicationMoveHold('receipt', 'Incomplete album move history. Preserve all paths for inspection.')
+    for name in legs:
+        if name in recorded:
+            move_evidence(op, name, *legs[name])
+            arrival = move_arrival(op, name)
+            if arrival and name in ('withdraw','restore'):
+                previous_leg = move_arrival(op, 'install' if name=='withdraw' else 'archive')
+                if previous_leg and previous_leg['receipt'] != arrival['departure']:
+                    raise queue.PublicationMoveHold('receipt', 'Rollback arrival chain changed.')
+        elif name + '_arrival' in d:
+            raise queue.PublicationMoveHold('receipt', 'Unexpected album arrival without move intent.')
     return archive
 
 
 def check_unmoved_stage(op, stage):
     """A v0 stage still needs the independent matching staging journal above."""
     if not present(stage):
-        raise ValueError('Prepared album is missing. Inspect the destination and preserve the operation.')
+        raise queue.PublicationMoveHold('missing', 'Prepared album is missing. Inspect the destination and preserve the operation.')
     snapshot = _verified_album(stage, op.details["manifest"])
     _require_stage(op, snapshot)
     before = _identity(snapshot[1])
@@ -795,7 +921,7 @@ def check_unmoved_stage(op, stage):
             or ('install_evidence' in op.details and any(
                 op.details['install_evidence'][key] != value for key, value in before.items()))
             or _identity(stage.lstat()) != before):
-        raise ValueError('Prepared album is missing or changed. Preserve the operation.')
+        raise queue.PublicationMoveHold('identity', 'Prepared album is missing or changed. Preserve the operation.')
 
 
 def catalog_destination_free(root,directory,edition):
@@ -813,13 +939,13 @@ def check_registration(root, dest, manifest):
     for item in manifest:
         name = item['name']
         if not name or Path(name).name != name or name in ('.','..') or name in seen:
-            raise ValueError('Invalid publication manifest path')
+            raise queue.PublicationMoveHold('content', 'Invalid publication manifest path')
         seen.add(name)
         if item.get('track'):
             key = path_key('share', root, str((dest / name).relative_to(root)))
             expected[key] = item['track']
     if not expected:
-        raise ValueError('Publication manifest contains no audio')
+        raise queue.PublicationMoveHold('content', 'Publication manifest contains no audio')
     # Absent historical locations remain subject to the same placement
     # rule as current paths. Never steal a path on the strength of absence.
     for key, track in Location.objects.filter(path_key__in=expected).values_list('path_key', 'track_id'):
@@ -836,10 +962,11 @@ def register(job,pub,op,dest,config,snapshot):
     root=retention.role_root(config,'share')
     check_registration(root,dest,manifest)
     if prior_external_busy(pub, operation=op.pk) or publication_path_intents(root, dest, Path(op.details.get('old_directory',str(dest)))).exclude(pk=op.pk).exists():
-        raise ValueError('Another operation requires destination review before registration')
+        raise queue.PublicationMoveHold('ambiguous', 'Another operation requires destination review before registration')
     _require_snapshot(dest, snapshot)
     if op.details.get('manager_installed') is not True:
-        raise ValueError('Publication lacks verified installation evidence')
+        raise queue.PublicationMoveHold('receipt', 'Publication lacks verified installation evidence')
+    copies = []
     for v in manifest:
         if not v.get('track'):
             continue
@@ -853,13 +980,16 @@ def register(job,pub,op,dest,config,snapshot):
         row,created=Location.objects.select_for_update().get_or_create(path_key=key,defaults={'role':'share','root':str(root),
             'relative_path':relative,'signature':sig,'portable_signature':portable,'stable_since':timezone.now(),'last_scan':uuid.uuid4()})
         if row.track_id and str(row.track_id)!=v['track']:
-            raise ValueError('Catalog destination belongs to a different track')
+            raise queue.PublicationMoveHold('ambiguous', 'Catalog destination belongs to a different track')
         if not created and (not row.present or not observation_matches(info,row.signature,row.portable_signature)):
             row.generation+=1
             row.signature=sig
         row.asset=asset;row.track_id=v['track'];row.portable_signature=portable;row.present=True
         row.managed=bool(op.details.get('manager_installed'))
         row.save()
+        copies.append((v['track'], v['source_asset'], asset.pk))
+    from .placement_proof import inherit
+    inherit(copies)
     if op.details.get('old_manifest'):
         old=recorded_directory(root,op.details.get('old_directory',str(dest)),pub.profile_id)
         names={v['name'] for v in manifest if v.get('track')}
@@ -893,12 +1023,12 @@ def register(job,pub,op,dest,config,snapshot):
 def complete_intent(job,pub,op,dest,config):
     details=op.details
     if details.get('withdraw_evidence'):
-        raise ValueError('Album rollback started. Resume the confirmed rollback from System recovery.')
+        raise queue.PublicationMoveHold('ambiguous', 'Album rollback started. Resume the confirmed rollback from System recovery.')
     if details.get('restore_evidence'):
-        raise ValueError('Album restoration was started. Resume cancellation in System before retrying.')
+        raise queue.PublicationMoveHold('ambiguous', 'Album restoration was started. Resume cancellation in System before retrying.')
     if (op.state!='pending' or op.job_id!=job.pk or pub.edition_id!=job.edition_id
             or details['profile']!=pub.profile_id):
-        raise ValueError('Publication intent no longer matches destination')
+        raise queue.PublicationMoveHold('ambiguous', 'Publication intent no longer matches destination')
     stage=Path(details['stage'])
     manifest=details['manifest']
     old_manifest=details.get('old_manifest')
@@ -909,7 +1039,7 @@ def complete_intent(job,pub,op,dest,config):
     phase=details.get('install_phase','unmoved')
 
     if not catalog_destination_free(root,dest,job.edition) or (old_manifest and not catalog_destination_free(root,old,job.edition)):
-        raise ValueError('Publication directory contains another or unresolved catalog placement')
+        raise queue.PublicationMoveHold('ambiguous', 'Publication directory contains another or unresolved catalog placement')
     check_registration(root,dest,manifest)
 
     def authorize_first_move():
@@ -927,23 +1057,23 @@ def complete_intent(job,pub,op,dest,config):
     installed = check_directory(dest,manifest)
     if archive is not None and not archived:
         if phase not in ('unmoved','archive_prepared','verified_no_change'):
-            raise ValueError('Recorded archive missing. Preserve the operation for inspection.')
+            raise queue.PublicationMoveHold('missing', 'Recorded archive missing. Preserve the operation for inspection.')
         if not check_directory(old,old_manifest):
-            raise ValueError('Previous publication missing or changed. Preserve the operation.')
+            raise queue.PublicationMoveHold('content', 'Previous publication missing or changed. Preserve the operation.')
         if issue:=ownership_issue(pub,root,old,old_manifest):
-            raise ValueError('Prior manager ownership cannot be established: '+issue)
+            raise queue.PublicationMoveHold('receipt', 'Prior manager ownership cannot be established: '+issue)
         if relocated and present(dest):
-            raise ValueError('Replacement target occupied')
+            raise queue.PublicationMoveHold('ambiguous', 'Replacement target occupied')
         check_unmoved_stage(op,stage)
         admission=authorize_first_move()
         if not relocated and installed:
             # Proven managed, byte-identical prior publication. No filesystem move.
             if phase == 'archive_prepared':
-                raise ValueError('Prepared archive conflicts with an unchanged album.')
+                raise queue.PublicationMoveHold('ambiguous', 'Prepared archive conflicts with an unchanged album.')
             snapshot = _verified_album(dest, manifest)
             proof = _receipt(snapshot)
             if phase == 'verified_no_change' and details.get('unchanged_receipt') != proof:
-                raise ValueError('Cannot confirm original unchanged album. Preserve for inspection.')
+                raise queue.PublicationMoveHold('identity', 'Cannot confirm original unchanged album. Preserve for inspection.')
             if issue := ownership_issue(pub, root, old, old_manifest):
                 raise ValueError(issue)
             sync(dest.parent, True)
@@ -953,13 +1083,13 @@ def complete_intent(job,pub,op,dest,config):
             register(job,pub,op,dest,config,snapshot)
             return True
         if phase == 'verified_no_change':
-            raise ValueError('Previously verified album changed. Preserve the operation.')
+            raise queue.PublicationMoveHold('identity', 'Previously verified album changed. Preserve the operation.')
         install_directory(old,archive,op=op,phase='archive',manifest=old_manifest,admission=admission)
         archived = True
     if archived:
         _verify_move(op,'archive',old,archive,old_manifest)
         if relocated and present(old):
-            raise ValueError('Former publication path unexpectedly occupied')
+            raise queue.PublicationMoveHold('ambiguous', 'Former publication path unexpectedly occupied')
     if present(dest):
         if not installed or present(stage):
             with retention.claim_guard(job, operation=op):
@@ -969,17 +1099,17 @@ def complete_intent(job,pub,op,dest,config):
             return False
     else:
         if phase not in ('unmoved','archive_prepared','archive_reserved','archive_synced','install_prepared') or details.get('manager_installed'):
-            raise ValueError('Recorded installation is missing. Preserve the operation.')
+            raise queue.PublicationMoveHold('missing', 'Recorded installation is missing. Preserve the operation.')
         check_unmoved_stage(op,stage)
         admission=nullcontext if archived else authorize_first_move()
         install_directory(stage,dest,op=op,manifest=manifest,admission=admission)
     if present(stage):
-        raise ValueError('Both stage and destination exist. Inspect ownership before proceeding.')
+        raise queue.PublicationMoveHold('ambiguous', 'Both stage and destination exist. Inspect ownership before proceeding.')
     snapshot = _verify_move(op,'install',stage,dest,manifest)
     if archived:
         _verify_move(op,'archive',old,archive,old_manifest)
         if relocated and present(old):
-            raise ValueError('Former publication location occupied')
+            raise queue.PublicationMoveHold('ambiguous', 'Former publication location occupied')
     _record_move(op, manager_installed=True, install_phase='registration')
     register(job,pub,op,dest,config,snapshot)
     return True
@@ -1088,7 +1218,7 @@ def quality_revision(pub, assets):
             'assets': {str(a.pk): _asset_revision(a) for a in assets.values()}}
 
 
-def prior_issue(pid,tracks,selected,manifest,assets,refresh_only,directory):
+def prior_issue(pid,tracks,selected,manifest,assets,refresh_only,directory,*,withdrawn=False):
     if not isinstance(manifest,list) or any(not isinstance(item,dict) for item in manifest):
         return 'Previous publication manifest is malformed. Review before rebuilding.'
     entries=[item for item in manifest if item.get('track')]
@@ -1097,10 +1227,19 @@ def prior_issue(pid,tracks,selected,manifest,assets,refresh_only,directory):
         return 'Track manifest changed. Resolve the track list before replacing this album.'
     ids={v.get('source_asset') for v in entries}
     assets.update({str(a.pk):a for a in AudioAsset.objects.filter(pk__in=ids)})
+    disputed = set()
+    if directory is None and withdrawn:
+        # A rejected placement cannot establish the quality baseline for a
+        # different song. Keep it for every other track and restored source.
+        from .models import PlacementReturn
+        disputed = set(PlacementReturn.objects.filter(track_id__in=[t.pk for t in tracks],
+            asset_id__in=ids, restored_at=None).values_list('track_id', 'asset_id'))
     for track in tracks:
         item=by_track[str(track.pk)]
         old=assets.get(item.get('source_asset'))
         loc=selected[track.pk]
+        if old and (track.pk, old.pk) in disputed and old.pk != loc.asset_id:
+            continue
         new=loc.asset
         prefix=track_label(track)+' — '
         if directory is None and (not old or not all(old.technical.get(field)
@@ -1166,7 +1305,7 @@ def _verified_source(track,selected,config,*,observations=None):
     raise ValueError(track_label(track)+' — no current verified path for the selected pre-share bytes. Reconcile the library.')
 
 
-def _profile_inputs(edition,pid,tracks,selected,config,*,observations=None):
+def _profile_inputs(edition,pid,tracks,selected,config,*,observations=None,sources=None,timing=None):
     """Use the original manifest signature format for both staging and recovery."""
     policy=metadata_policy.for_output(pid)
     family='vorbis' if pid.startswith('flac') else 'id3'
@@ -1178,7 +1317,9 @@ def _profile_inputs(edition,pid,tracks,selected,config,*,observations=None):
 
     def plan_for(track,source):
         asset=selected[track.pk].asset
-        return output_metadata.plan(track,asset,portable_tags.read(source),pid,
+        inventory,pictures = ((portable_tags.read(source), None) if sources is None else
+                              sources.inventory(track,selected[track.pk],source,timing))
+        return output_metadata.plan(track,asset,inventory,pid,source_pictures=pictures,
             family=family,policy=policy,derivative=True,marker=lossless_marker(asset,pid),
             totals=(discs,totals[track.disc]),path=source,candidates=candidates,
             analysis_mode=config['LOCAL_AUDIO_ANALYSIS'])
@@ -1338,7 +1479,8 @@ def recheck_unmoved(job,pub,op,config):
         if issue:=prior_issue(pid,tracks,selected,history,prior_assets,refresh,old if previous else None):
             raise ValueError(issue)
     elif quality_history(pub):
-        if issue:=prior_issue(pid,tracks,selected,quality_history(pub),prior_assets,refresh,None):
+        if issue:=prior_issue(pid,tracks,selected,quality_history(pub),prior_assets,refresh,None,
+                withdrawn='withdrawn_tracks' in pub.details['previous_install']):
             raise ValueError(issue)
     quality = quality_revision(pub, prior_assets)
     if 'prior_quality' in d and quality != d['prior_quality']:
@@ -1581,7 +1723,7 @@ def _require_copy_review(job, pub, edition, config, op):
 
 
 @worker_runtime.decorate('Build and verify publication profile')
-def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destinations):
+def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destinations,timing,sources):
     root=retention.role_root(config,'share')
     if bool(pub.details.get('manifest'))!=bool(pub.details.get('directory')):
         state(pub,'upgrade_pending',error='Previous publication evidence is incomplete. Review before rebuilding.')
@@ -1659,16 +1801,22 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
                 if publication_path_intents(root, dest, old).exists():
                     state(pub,'conflict',error='Another operation requires destination review')
                 else:
+                    timing.add('unchanged')
                     state(pub,'published',error=message)
 
         prior_assets={}
         if refresh_only and (relocated or not pub.details.get('manifest') or not os.path.lexists(old)):
             state(pub,'upgrade_pending',error='Metadata refresh requires the existing unchanged manager-owned album directory')
             return
+        verified_old = None
         if ordinary and occupied:
             history = pub.details.get('manifest')
-            if (not history or ownership_issue(pub, root, dest, history)
-                    or not check_directory(dest, history)):
+            if history and not ownership_issue(pub, root, dest, history) and stat.S_ISDIR(dest.lstat().st_mode):
+                try:
+                    verified_old = _verified_album(dest, history)
+                except queue.PublicationMoveHold:
+                    pass
+            if verified_old is None:
                 destinations[pub.profile_id] = str(dest)
                 observe_external(job, pub, tracks, selected, config, root, dest)
                 return
@@ -1678,7 +1826,8 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
         # Snapshot the same desired text used by conversion and the read-back
         # check. Per-profile category/inheritance changes affect this signature.
         analysis_mode=config['LOCAL_AUDIO_ANALYSIS']
-        sig,signatures,plan_for,policy,family=_profile_inputs(job.edition,pub.profile_id,tracks,selected,config)
+        with timing.measure('planning'):
+            sig,signatures,plan_for,policy,family=_profile_inputs(job.edition,pub.profile_id,tracks,selected,config,sources=sources,timing=timing)
         input_revision=_input_revision(tracks,selected,config,policy)
         old_manifest=None
         artwork_only=False
@@ -1687,7 +1836,10 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
                 state(pub,'conflict',error='New path occupied or previous manager installation cannot be established; original preserved')
                 return
         if os.path.lexists(old):
-            if not pub.details.get('manifest') or not check_directory(old,pub.details['manifest']):
+            if verified_old is not None:
+                _require_snapshot(old, verified_old)
+                timing.add('album_hash_passes_saved')
+            elif not pub.details.get('manifest') or not check_directory(old,pub.details['manifest']):
                 state(pub,'conflict',error='Existing album not owned by this publication; no overwrite')
                 return
             old_manifest=pub.details['manifest']
@@ -1706,20 +1858,36 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
             state(pub,'conflict',error='Previous publication missing. Cannot relocate or refresh.')
             return
         if old_manifest is None and quality_history(pub):
-            if issue:=prior_issue(pub.profile_id,tracks,selected,quality_history(pub),prior_assets,False,None):
+            if issue:=prior_issue(pub.profile_id,tracks,selected,quality_history(pub),prior_assets,False,None,
+                    withdrawn=not pub.details.get('manifest') and 'withdrawn_tracks' in pub.details.get('previous_install', {})):
                 state(pub,'upgrade_pending',error=issue)
                 return
         if publication_path_intents(root,dest,old).exists():
             state(pub,'conflict',error='Another publication owns pending destination')
             return
         old_tracks={v['track']:v for v in (old_manifest or []) if v.get('track')}
+        # Match the album tags that are already on verified derivatives. Only
+        # carry analysis forward when the complete ordered audio set is intact.
+        reusable = {t.pk for t in tracks if (prior:=old_tracks.get(str(t.pk)))
+                    and (asset:=prior_assets.get(prior['source_asset']))
+                    and metadata.equivalent(selected[t.pk].asset,asset,t.pk)}
+        same_sources = bool(tracks) and len(reusable)==len(tracks) and list(old_tracks)==[str(t.pk) for t in tracks]
+        prior_album = {}
+        if same_sources and metadata_policy.includes(policy,'analysis'):
+            candidate = next(iter(old_tracks.values())).get('album_measurements',{})
+            if (isinstance(candidate,dict) and set(candidate)=={'replaygain_album_gain','replaygain_album_peak'}
+                    and all(v.get('album_measurements')==candidate and (analysis_mode=='none' or
+                        (v.get('measurements',{}).get('version')==measurements.VERSION
+                         and v['measurements'].get('mode')==analysis_mode)) for v in old_tracks.values())):
+                prior_album = candidate
         names=publication_names(relative,pub.profile_id,naming_rule,tracks,config,None if relocated else old_tracks)
         stage=dest.parent/('.mm-publish-'+str(job.pk)+'-'+uuid.uuid4().hex)
         with retention.claim_guard(job):
             journal=MaintenanceEvent.objects.create(kind='publication_stage',state='staging',details={'job':str(job.pk),'stage':str(stage),'manifest':[]})
         def save_stage(*fields):
             with retention.claim_guard(job):
-                journal.save(update_fields=[*fields,'updated_at'])
+                with timing.measure('journal'):
+                    journal.save(update_fields=[*fields,'updated_at'])
         stage.mkdir(mode=0o755)
         receipt = {'parent': stage.parent.lstat().st_ino, 'inode': _identity(stage.lstat())['inode'], 'files': {}}
         journal.details['stage_receipt'] = receipt
@@ -1733,6 +1901,13 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
 
         manifest=[]
         used_names=set()
+
+        def save_output(item):
+            # Until installation, cleanup requires the ordered names, byte hashes
+            # and exact stage receipt. Persist the full evidence once at sealing.
+            compact = {'name': item['name'], 'sha256': item['sha256']}
+            journal.details['manifest'].append(compact)
+            save_stage('details')
         try:
             if artwork_only:
                 # Already verified by the existing manifest, no audio encoding.
@@ -1745,9 +1920,16 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
                     os.link(source,out,follow_symlinks=False)
                     remember(out)
                     manifest.append(item)
-                    journal.details={**journal.details,'manifest':manifest}
-                    save_stage('details')
-            for track in ([] if artwork_only else tracks):
+                    save_output(item)
+                    timing.add('staged')
+                    timing.add('reused')
+                    timing.progress()
+            def prepare(track):
+                with timing.measure('track_preparation'):
+                    return prepare_track(track)
+
+            def prepare_track(track):
+                retention.require_claim(job)
                 loc,source=_verified_source(track,selected,config)
                 name=names[track.pk]
                 if not name or name.casefold() in used_names or (stage/name).exists():
@@ -1759,9 +1941,8 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
                     raise ValueError('Source metadata or policy changed during publication')
                 connections.close_all()
                 prior=old_tracks.get(str(track.pk))
-                prior_asset=prior_assets.get(prior['source_asset']) if prior else None
                 edited = None
-                if prior and prior_asset and metadata.equivalent(loc.asset,prior_asset,track.pk):
+                if track.pk in reusable:
                     # Source audio is unchanged. Copy existing derivative to a
                     # private stage and edit only tags; do not encode MP3 again.
                     previous=old/prior['name']
@@ -1776,51 +1957,102 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
                     if (analysis_mode=='none' or measured.get('version')!=measurements.VERSION
                             or measured.get('mode')!=analysis_mode or 'unavailable' in measured.get('status','')):
                         measured=measurements.measure(previous,analysis_mode,measured)
-                    measurements.apply(tag_plan,measured,family,policy)
+                    measurements.apply(tag_plan,measured,family,policy,album=prior_album)
+                    original = previous.lstat()
                     before=metadata.proof(previous)
-                    if output_metadata.matches(previous,tag_plan):
+                    linked = output_metadata.matches(previous,tag_plan)
+                    if linked:
                         retention.require_claim(job)
                         os.link(previous,out,follow_symlinks=False)
+                        if not os.path.samestat(original,out.lstat()) or not stat.S_ISREG(original.st_mode):
+                            raise ValueError('Prior derivative changed during reuse')
+                        timing.add('linked')
                     else:
                         with space.reserve(config,path=stage,media=previous.stat().st_size+sum(len(p['data']) for p in tag_plan['pictures'])+2*1024*1024):
                             created = output_metadata.private_copy(previous, out, receipt['inode'])
                             with output_metadata.private_edit(out, created, receipt['inode']) as pinned:
                                 output_metadata.write(pinned, tag_plan)
                                 edited = pinned.stat()
-                    if metadata.proof(out)!=before or retention.digest(previous)!=prior['sha256'] or not output_metadata.matches(out,tag_plan):
+                    if ((not linked and metadata.proof(out)!=before)
+                            or retention.digest(previous)!=prior['sha256'] or not output_metadata.matches(out,tag_plan)
+                            or (linked and (not os.path.samestat(original,previous.lstat())
+                                            or not os.path.samestat(original,out.lstat())))):
                         raise ValueError('Share text correction changed derivative audio or failed read-back')
                     result={k:v for k,v in prior.items() if k not in ('name','sha256','size','track','source_asset','omitted_source_tags')}
                     result['metadata_only_proof']=before
                     result['metadata_report']=tag_plan['report']
                     result['metadata_signature']=tag_plan['signature']
                     result['measurements']=measured
-                else:
-                    if refresh_only:raise ValueError('Source equivalence changed; refusing explicit share re-encoding')
-                    artwork_bytes=sum(len(p['data']) for p in tag_plan['pictures'])
-                    with space.conversion(stage,loc.asset,config,artwork_bytes):
-                        with tempfile.TemporaryDirectory(prefix='mm-pcm-') as work:
-                            result, edited = conversion.build(source,out,loc.asset.technical,pub.profile_id,tag_plan,Path(work),policy,analysis_mode,
-                                                              stage_inode=receipt['inode'], independent=bool(approval))
-                if retention.digest(source)!=loc.asset.sha256:
-                    raise ValueError('Source changed during conversion')
+                    timing.add('reused')
+                    return (track,loc,source,out,tag_plan), (result,edited)
+                if refresh_only:
+                    raise ValueError('Source equivalence changed; refusing explicit share re-encoding')
+                return (track,loc,source,out,tag_plan), None
+
+            def build(track, loc, source, out, tag_plan):
+                from .erase_paths import temporary_directory
+                artwork_bytes=sum(len(p['data']) for p in tag_plan['pictures'])
+                try:
+                    with ExitStack() as stack:
+                        with timing.measure('admission'):
+                            depth = conversion.PROFILES[pub.profile_id][1]
+                            reduced = depth and loc.asset.technical['effective_bit_depth'] > depth
+                            stack.enter_context(space.conversion(stage,loc.asset,config,artwork_bytes,reduced=reduced))
+                        # Only the coordinator owns the worker claim and stage journal.
+                        timing.add('active')
+                        try:
+                            with timing.measure('build'), temporary_directory(prefix='mm-pcm-') as work:
+                                result = conversion.build(source,out,loc.asset.technical,pub.profile_id,
+                                    tag_plan,Path(work),policy,analysis_mode,stage_inode=receipt['inode'],
+                                    independent=bool(approval), facts=sources.facts(track,loc,source), timing=timing)
+                            timing.add('built')
+                            return result
+                        finally:
+                            timing.add('active', -1)
+                finally:
+                    connections.close_all()
+
+            def record(item, built):
+                retention.require_claim(job)
+                track,loc,source,out,_ = item
+                name = out.name
+                result,edited = built
+                with timing.measure('source_recheck'):
+                    current_hash = retention.digest(source)
+                if current_hash!=loc.asset.sha256:
+                    raise publication_speed.SourceChanged('Source changed during conversion')
                 sync(out)
                 remember(out)
                 if edited is not None:
                     output_metadata.check_private(out, edited, receipt['inode'])
-                manifest.append({'name':name,'sha256':retention.digest(out),'size':out.stat().st_size,
+                before = out.lstat()
+                output_hash = retention.digest(out)
+                after = out.lstat()
+                if signature(after)!=signature(before) or after.st_ctime_ns!=before.st_ctime_ns:
+                    raise ValueError('Output changed during hashing')
+                if edited is None:
+                    prior = old_tracks[str(track.pk)] if track.pk in reusable else None
+                    origin = old/prior['name'] if prior else source
+                    expected = prior['sha256'] if prior else loc.asset.sha256
+                    if not os.path.samestat(origin.lstat(),after) or output_hash!=expected:
+                        raise ValueError('Linked audio changed before journaling')
+                manifest.append({'name':name,'sha256':output_hash,'size':out.stat().st_size,
                                  'track':str(track.pk),'source_asset':str(loc.asset_id),**result,
                                  'lossless_check':lossless_marker(loc.asset,pub.profile_id),
                                  'source_lossless':dict(loc.asset.quality['lossless'])})
-                journal.details={**journal.details,'manifest':manifest}
-                save_stage('details')
+                save_output(manifest[-1])
+                timing.add('staged')
+
+            if not artwork_only:
+                width = min(4, len(tracks), space.conversion_limit(config))
+                publication_speed.stage_tracks(tracks, prepare, build, record, width, timing.progress,
+                                               reuse_candidate=lambda t: t.pk in reusable)
+                timing.progress(force=True)
             if not artwork_only and metadata_policy.includes(policy,'analysis'):
-                same_sources=bool(old_tracks) and all(
-                    (prior:=old_tracks.get(str(t.pk))) and (old_asset:=prior_assets.get(prior['source_asset']))
-                    and metadata.equivalent(selected[t.pk].asset,old_asset,t.pk) for t in tracks)
-                album=(next(iter(old_tracks.values())).get('album_measurements',{}) if analysis_mode=='none' and same_sources
-                       else measurements.album([stage/v['name'] for v in manifest],
-                                               [v['technical'] for v in manifest],analysis_mode))
-                for item in manifest:
+                with timing.measure('album_analysis'):
+                    album = prior_album or measurements.album([stage/v['name'] for v in manifest],
+                                                              [v['technical'] for v in manifest],analysis_mode)
+                for index,item in enumerate(manifest):
                     item['album_measurements']=album
                     item['metadata_report']['album_measurements']='measured' if album else 'disabled or incompatible / unavailable'
                     if not album:continue
@@ -1854,9 +2086,10 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
                             output_metadata.check_private(out, edited, receipt['inode'], after_edit=True)
                             sync(out)
                             item['sha256']=retention.digest(out);item['size']=out.stat().st_size
+                        journal.details['manifest'][index]['sha256'] = item['sha256']
+                        save_stage('details')
+                    timing.progress()
                     item['metadata_signature']=manifest_hash({'base':item['metadata_signature'],'album':album,'measured':item['measurements']})
-                    journal.details={**journal.details,'manifest':manifest}
-                    save_stage('details')
             # Use a validated safe master only; if it disappears during
             # staging, fall back to the recorded safe previous cover.
             try:picture=artwork.managed_picture(job.edition,config,cover)
@@ -1921,7 +2154,8 @@ def profile_run(job,pub,tracks,selected,config,cover,refresh_only=False,*,destin
                         'archive':str(old.parent/('.mm-previous-'+str(uid))) if old_manifest else None})
                 journal.state='recorded';journal.save(update_fields=['state','updated_at'])
                 state(pub,'installing',error='')
-            complete_intent(job,pub,op,dest,config)
+            with timing.measure('install'):
+                complete_intent(job,pub,op,dest,config)
         except Exception:
             if journal.state=='staging':
                 journal.state='abandoned'
@@ -2083,6 +2317,9 @@ def reconcile_batch():
 
 @worker_runtime.decorate('Publish eligible edition')
 def process(job,config):
+    if 'review_withdrawal' in job.result:
+        from . import review_withdrawal
+        return review_withdrawal.process(job, config)
     if not config['MEDIA_WRITE_ENABLED']:
         with transaction.atomic():
             row=queue.owned(job);row.step='publication_writes_disabled';queue.finish_locked(row,'blocked')
@@ -2106,6 +2343,13 @@ def process(job,config):
     job.edition=edition
     with retention.resource_lock('native-edition:'+str(edition.pk)):
         edition.refresh_from_db()
+        if FileOperation.objects.filter(job__edition=edition, details__kind='review_withdrawal',
+                                        state__in=['pending','conflict']).exists():
+            with transaction.atomic():
+                row = queue.owned(job)
+                row.step = 'withdrawal_blocked'
+                queue.finish_locked(row, 'blocked', 'Finish the pending Share withdrawal first.')
+            return
         if edition.local_state == 'draft':
             with transaction.atomic():
                 row = queue.owned(job)
@@ -2138,6 +2382,7 @@ def process(job,config):
         if refresh_only:profiles=profiles.filter(name__in=refresh_profiles)
         profiles=list(profiles.order_by('name'))
         if scheduled_art:
+            request_context['folder_only']=job.result.get('folder_only') is True
             # Persist the decision before cover retrieval, including on the first
             # attempt. A resumed full evaluation must never shrink to a timer miss.
             revision = None
@@ -2155,7 +2400,9 @@ def process(job,config):
             queue.checkpoint(job, 'artwork_checking', 0, {**job.result, **request_context})
         cover=None
         art_result={'status':'not evaluated','message':'Complete eligible sources are required.'}
-        if tracks and not missing and not conflicts:
+        folder_only=bool(scheduled_art and (missing or conflicts or not tracks)
+                         and job.result.get('folder_only') and not pending_names)
+        if folder_only or (tracks and not missing and not conflicts):
             try:
                 if scoped:
                     candidate=artwork.cover_path(edition,config)
@@ -2164,7 +2411,7 @@ def process(job,config):
                 if cover:
                     art_result={'status':'available','path':str(cover)}
                 else:
-                    art_result={'status':'unavailable','message':'No usable Jellyfin cover or approved exact-release cover was found.'}
+                    art_result={'status':'unavailable','message':'No usable cover was installed. See the album artwork search history.'}
             except artwork.FrontDecisionNeeded as exc:
                 local=edition.provenance.get('artwork_review',{}).get('choice')=='local'
                 art_result={'status':'local only' if local else 'review artwork','message':str(exc)}
@@ -2174,10 +2421,16 @@ def process(job,config):
                 art_result={'status':'unavailable','message':'Cover retrieval or installation failed. Existing files were preserved.'}
                 log.warning('Cover unavailable for %s (%s)',edition.pk,type(exc).__name__)
                 Event.objects.create(job=job,kind='artwork_unavailable',message=art_result['message'])
-        if not scoped:Edition.objects.filter(pk=edition.pk).update(artwork_retry_at=(timezone.now()+timedelta(days=1)) if not edition.local_state and tracks and not missing and not conflicts and not cover and art_result['status']=='unavailable' else None)
+        if not scoped:
+            retry=bool(not edition.local_state and tracks and not cover and art_result['status']=='unavailable'
+                       and (not missing and not conflicts or folder_only and Location.objects.filter(
+                           track__edition=edition,role='jellyfin',managed=True,present=True,
+                           root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'],asset__isnull=False).exists()))
+            Edition.objects.filter(pk=edition.pk).update(
+                artwork_retry_at=timezone.now()+timedelta(days=1) if retry else None)
         # A daily cover miss cannot clear or repeat an unchanged publication block.
         # Leave concurrent dirty notifications for the normal scheduler.
-        if artwork_only and not cover and tracks and not missing and not conflicts:
+        if folder_only or (artwork_only and not cover and tracks and not missing and not conflicts):
             with transaction.atomic():
                 row = queue.owned(job)
                 row.step = 'artwork_checked'
@@ -2198,6 +2451,8 @@ def process(job,config):
         destinations = {}
         request_context['profile_destinations'] = destinations
         history = destination_history(job, retry=True)
+        sources = publication_speed.Sources()
+        request_context['publication_timing'] = {}
         request_context['profile_attempt'] = job.attempts
         if history:
             request_context.update(destination_history=history,
@@ -2294,7 +2549,25 @@ def process(job,config):
                     state(pub,'incompatible',error=check['error'])
                 else:
                     phase='profile preparation'
-                    profile_run(job,pub,tracks,selected,config,cover,refresh_only=refresh_only,destinations=destinations)
+                    def report(sample):
+                        # This is transient progress, never a recovery checkpoint.
+                        request_context['publication_timing'][profile.name] = sample
+                        fraction = sample['staged'] / (sample['total'] + 1)
+                        percent = min(99, round(100 * (i + fraction) / len(profiles)))
+                        with retention.claim_guard(job):
+                            row = queue.owned(job)
+                            row.result = {**row.result, 'publication_timing': request_context['publication_timing']}
+                            row.progress = percent
+                            row.save(update_fields=['progress','result','updated_at'])
+                        space.release_worker_connection()
+
+                    timing = publication_speed.ProfileTiming(len(tracks), report)
+                    timing.progress()
+                    try:
+                        profile_run(job,pub,tracks,selected,config,cover,refresh_only=refresh_only,
+                                    destinations=destinations,timing=timing,sources=sources)
+                    finally:
+                        request_context['publication_timing'][profile.name] = timing.snapshot()
             except Exception as exc:
                 from .logfiles import diagnostic
                 with transaction.atomic():
@@ -2311,6 +2584,8 @@ def process(job,config):
                     code=exc.errno if isinstance(exc,OSError) else None
                     failure={'profile':profile.name,'attempt':owner.attempts,'phase':phase,
                              'operation':str(op.pk) if op else None,'errno':code,'recovery':bool(pending)}
+                    if isinstance(exc,queue.PublicationMoveHold):
+                        failure['move_review'] = exc.code
                     label=phase
                     if op:label+=f' · operation {op.pk}'
                     if code is not None:label+=f' · errno {code}'
@@ -2329,7 +2604,7 @@ def process(job,config):
             if pub.details.get('error'):profile_errors[profile.name]=pub.details['error']
             else:profile_errors.pop(profile.name,None)
             # Preserve the last evaluated profile even if the next claim is interrupted.
-            checkpoint(profile, progress)
+            checkpoint(profile, min(99,round(100*(i+1)/len(profiles))))
         with transaction.atomic():
             row=queue.owned(job)
             if scoped:

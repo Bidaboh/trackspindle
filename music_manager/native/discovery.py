@@ -12,7 +12,7 @@ from django.db.models.expressions import RawSQL
 from django.db.models import F, Q
 from django.utils import timezone
 from .configuration import ROLES
-from .models import Event, Location, Job, Edition, PermanentChange, Publication, Statistics
+from .models import Event, Location, PlacementReturn, Job, Edition, PermanentChange, Publication, Statistics
 from .queue import blocked_scratch_adoption, retire_stale
 
 AUDIO_SUFFIXES = frozenset('.flac .mp3 .aif .aiff .aifc .wav .wave .m4a .m4b .aac .alac .ogg .oga .opus .ape .wv .wma .mpc .dsf .dff .ac3 .mka .amr .au'.split())
@@ -222,6 +222,8 @@ def observe(role, root, relative, info, scan_id, stable_seconds, blocking_adopti
     row.last_scan = scan_id
     row.save()
     if info.st_size and (now - row.stable_since).total_seconds() >= stable_seconds and not (role!='raw' and row.asset_id and row.track_id):
+        if PlacementReturn.objects.filter(location=row,generation=row.generation,restored_at=None).exists():
+            return
         job, inserted = Job.objects.get_or_create(location=row, generation=row.generation,
             kind='raw' if role == 'raw' else 'adopt', defaults={'signature': row.signature,'identification_scope':identification_scope(role,root,relative),'blocking_adoption':blocking_adoption,'priority':0})
         if (not inserted and blocking_adoption and job.kind == 'adopt'
@@ -270,6 +272,9 @@ def observe_batch(role,root,entries,scan_id,stable_seconds,blocking_adoption=Tru
         Location.objects.bulk_update(portable_updates,['portable_signature'],batch_size=500)
     if eligible:
         kind='raw' if role=='raw' else 'adopt'
+        held = set(PlacementReturn.objects.filter(location_id__in=[r.pk for r in eligible],
+                   generation=F('location__generation'),restored_at=None).values_list('location_id',flat=True))
+        eligible = [r for r in eligible if r.pk not in held]
         jobs = Job.objects.filter(location_id__in=[r.pk for r in eligible], kind=kind,
                                   generation=F('location__generation'))
         if kind == 'adopt' and blocking_adoption:

@@ -9,7 +9,7 @@ from django.db.models import Count, Exists, Max, OuterRef, Q, Subquery
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 
-from . import local_editions as catalog, local_identity, manual_desk, retention
+from . import extended_editions, local_editions as catalog, local_identity, manual_desk, retention
 from .configuration import effective
 from .library_browse import SIZES, library_page, page_size
 from .models import (Album, Artwork, Control, Edition, Event, Location, MaintenanceEvent,
@@ -184,6 +184,11 @@ def state(base, dest):
 def proposal(action, form, base, dest):
     data = form.cleaned_data if form else {}
     detail = dict(data={k: str(v) if isinstance(v, uuid.UUID) else v for k, v in data.items()})
+    if action=='copy' and data.get('extend'):
+        extra=extended_editions.proposal(base)
+        if not extra or data['album']!=base.album_id or data['credit']!=base.album_artist_credit:
+            raise ValueError('The proposed tracks or album group changed. Reopen the source edition.')
+        detail['extra']=extra
     if action in ('create','copy'):
         detail['album_artist']=catalog.artist_plan(data['credit'],data['credit_identity'])
     if action in ('create', 'copy') and data['album']:
@@ -257,6 +262,8 @@ def commit(request, base, dest, action, data, revisions, nonce, detail, form):
         if data.get('recording'):
             if not Recording.objects.select_for_update().filter(pk=data['recording']).exists():
                 raise ValueError('The recording changed. Choose a recording again.')
+        if detail.get('extra') and extended_editions.proposal(base,lock=True)!=detail['extra']:
+            raise ValueError('The proposed tracks changed. Review the new list.')
         if proposal(action, form, base, dest) != detail:
             raise ValueError('Catalog details changed. Review the selection again.')
         scope = f'edition-workspace:{request.path}:{request.user.pk}:{request.session.session_key}'
@@ -272,9 +279,13 @@ def commit(request, base, dest, action, data, revisions, nonce, detail, form):
         else:
             if base:
                 audit.update(based_on=str(base.pk), revision=revisions[0])
+            if detail.get('extra'):
+                audit['extended_from']=str(base.pk)
             edition = dest or catalog.new_edition(data, audit, detail['album_artist'], uuid.UUID(nonce))
             if base:
                 catalog.copy_list(base, edition, audit)
+                if detail.get('extra'):
+                    extended_editions.append(edition,detail['extra'],audit)
             audit.update(action='extended' if dest else 'created')
         Event.objects.create(kind='local_tracklist', message='Local edition ' + audit['action'],
                              data={**audit, 'edition':str(edition.pk)})
@@ -315,6 +326,10 @@ def workspace(request, pk, clone, target):
                        recording=request.GET.get('recording', ''))
     elif clone:
         initial.update(name=base.title, credit=base.album_artist_credit, album=base.album_id)
+        if not dest:
+            ctx['extra']=extended_editions.proposal(base)
+            if ctx['extra'] and request.GET.get('extend')=='1':
+                initial.update(name=base.title+' (Local extended edition)',extend=True)
     if not editing and not dest and request.GET.get('album'):
         try:
             group = catalog.album_group(uuid.UUID(request.GET['album']))
@@ -382,6 +397,8 @@ def workspace(request, pk, clone, target):
                     url += '?' + urlencode(params) + ('#add' if action == 'continue' else '#tracks')
                 elif clone:
                     notice = f"Copied {detail['summary']['total']} placements. No audio was transferred."
+                    if detail.get('extra'):
+                        notice+=f" Added {len(detail['extra'])} local positions. The source reviews are still open."
                 request.session['edition_notice'] = [str(edition.pk), notice]
                 return redirect(url)
         except (signing.BadSignature, IntegrityError):

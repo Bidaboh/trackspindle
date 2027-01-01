@@ -208,10 +208,36 @@ def _stage_available(event):
         raise ValueError('The publication stage is active or its original job is unavailable.')
 
 
+def _returned_stage(event):
+    """Follow the cancelled operation back to the immutable original stage receipt."""
+    from . import publication
+    data = event.details
+    ref = data['stage_return']
+    if not isinstance(ref, dict) or not ref.get('operation') or not ref.get('binding'):
+        raise ValueError('Missing returned stage reference.')
+    op = FileOperation.objects.filter(pk=ref['operation'], state='cancelled', job_id=data['job'],
+            source=data['stage'], details__stage=data['stage'], details__manifest=data['manifest'],
+            expected_sha256=publication.manifest_hash(data['manifest'])).first()
+    if not op:
+        raise ValueError('The original withdrawal is unavailable. Preserve the stage.')
+    stage, dest = Path(op.source), Path(op.destination)
+    publication.move_evidence(op, 'withdraw', dest, stage, data['manifest'])
+    arrival = publication.move_arrival(op, 'withdraw')
+    install = publication.move_arrival(op, 'install')
+    original = data.get('stage_receipt')
+    if (not arrival or arrival['binding'] != ref['binding']
+            or arrival['departure'] != (install['receipt'] if install else original)
+            or (install and install['departure'] != original)):
+        raise ValueError('Returned stage differs from its original move history.')
+    return arrival
+
+
 def _stage_progress(event, progress, *, finished=False):
     """Compare and advance only the exact reviewed journal. The next unlink waits for commit."""
     from .models import MaintenanceEvent
     _stage_available(event)
+    if 'stage_return' in event.details:
+        _returned_stage(event)
     now = timezone.now()
     details = {**event.details, 'stage_cleanup': progress}
     state = 'cleaned' if finished else event.state
@@ -236,8 +262,13 @@ def _remove_manifest(path, manifest, before_remove, *, archive_op=None, stage_ev
     names = list(expected)
     progress = None
     index = 0
+    arrival = None
     if archive_op is not None:
+        from .publication import move_arrival
+        arrival = move_arrival(archive_op, 'archive')
         evidence = archive_op.details['archive_evidence']
+        if arrival:
+            evidence = {**evidence, **arrival['identity'], 'arrival': arrival['binding']}
         if 'archive_cleanup' in archive_op.details:
             progress = archive_op.details['archive_cleanup']
             if (not isinstance(progress, dict) or progress.get('version') != 1
@@ -254,6 +285,10 @@ def _remove_manifest(path, manifest, before_remove, *, archive_op=None, stage_ev
                 or type(stage_receipt.get('parent')) is not int or type(stage_receipt.get('inode')) is not int):
             raise ValueError('Original publication stage receipt unavailable. Inspect before cleanup.')
         evidence = manifest_hash([stage_receipt, manifest])
+        if 'stage_return' in stage_event.details:
+            arrival = _returned_stage(stage_event)
+            stage_receipt = arrival['receipt']
+            evidence = manifest_hash([evidence, arrival['binding']])
         if 'stage_cleanup' in stage_event.details:
             progress = stage_event.details['stage_cleanup']
             if (not isinstance(progress, dict) or progress.get('version') != 1
@@ -264,6 +299,8 @@ def _remove_manifest(path, manifest, before_remove, *, archive_op=None, stage_ev
     with retention.resource_lock('native-destination:' + str(path)), retention.open_directory(path.parent) as parent:
         fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
         directory = retention.entry_info(parent, path.name)
+        if arrival and arrival['receipt']['parent'] != os.fstat(parent).st_ino:
+            raise ValueError('Moved recovery directory parent changed. Preserve it.')
         if archive_op is None and (stage_receipt['parent'] != os.fstat(parent).st_ino
                 or directory is not None and stage_receipt['inode'] != directory.st_ino):
             raise ValueError('Original stage directory identity unavailable or changed. Preserve it.')
@@ -287,14 +324,14 @@ def _remove_manifest(path, manifest, before_remove, *, archive_op=None, stage_ev
 
             check_directory(directory)
             existing = set(os.listdir(fd))
-            if archive_op is not None or progress:
+            if archive_op is not None or progress or arrival:
                 # Only the last attempted entry may have vanished between
                 # unlink and recording the next attempt. A restored journal
                 # further behind the disk must stop for inspection.
                 if progress and index < len(names) and names[index] not in existing:
                     index += 1
                     os.fsync(fd)
-                elif directory.st_mtime_ns != (progress or evidence).get('mtime_ns'):
+                elif directory.st_mtime_ns != (progress or (arrival['identity'] if arrival else evidence)).get('mtime_ns'):
                     raise ValueError('Recovery directory changed since its last recorded observation.')
                 if (archive_op is not None and not names) or existing != set(names[index:]):
                     raise ValueError('Recovery contents differ from the recorded cleanup progress.')
@@ -315,6 +352,8 @@ def _remove_manifest(path, manifest, before_remove, *, archive_op=None, stage_ev
                     raise ValueError('Recovery file disappeared during inspection')
                 if archive_op is None and stage_receipt.get('files', {}).get(name) != portable_signature(info):
                     raise ValueError('Staged file differs from the recorded installation. Preserve it.')
+                if arrival and arrival['receipt']['files'][name] != portable_signature(info):
+                    raise ValueError('Recovery entry differs from the verified move arrival.')
                 if archive_op is not None and progress and progress['signatures'][name] != portable_signature(info):
                     raise ValueError('A remaining archive entry differs from its approved identity.')
                 with _verified_file(fd, name, sha, info):
@@ -381,6 +420,8 @@ def remove_archive(op,config,actor,*,before_remove=None):
         if not valid:
             raise ValueError('No verified non-downgrading current permanent version; old audio retained')
         attempt = {'version':1, 'move':d['file_archive']}
+        if 'file_archive_arrival' in d:
+            attempt['arrival'] = d['file_archive_arrival']
         if 'archive_cleanup' in d and d['archive_cleanup'] != attempt:
             raise ValueError('Track cleanup history differs from the recorded move.')
         with publication.destination_locks(archive), retention.open_directory(archive.parent) as parent:
@@ -391,7 +432,7 @@ def remove_archive(op,config,actor,*,before_remove=None):
                     raise ValueError('Track archive missing without a recorded removal.')
                 os.fsync(parent)
             else:
-                if d['file_archive']['signature'] != portable_signature(info):
+                if upgrades.arrival_signature(op,'archive') != portable_signature(info):
                     raise ValueError('Archive differs from the recorded track move')
                 with _verified_file(parent, archive.name, d['old_sha'], info):
                     _archive_update(op, archive_cleanup=attempt)

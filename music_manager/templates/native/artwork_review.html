@@ -73,7 +73,7 @@
       <input type="hidden" name="token" value="{{ token }}">
       <fieldset><legend class="h5">Front cover preference</legend>
         {% if choice == 'upload' %}<label class="d-block mb-2"><input type="radio" name="choice" value="upload" checked> Staff-uploaded front cover</label>{% if not uploaded_current %}<p class="alert alert-warning">The selected uploaded cover is not installed. Finish an outstanding installation or upload the image again when available.</p>{% endif %}{% endif %}
-        <label class="d-block mb-2"><input type="radio" name="choice" value="automatic" required {% if choice == 'automatic' %}checked{% endif %}> Automatic · use a single approved front when needed</label>
+        <label class="d-block mb-2"><input type="radio" name="choice" value="automatic" required {% if choice == 'automatic' %}checked{% endif %}> Automatic · prefer this release, then compatible album artwork or a verified embedded front</label>
         <label class="d-block mb-2"><input type="radio" name="choice" value="local" {% if choice == 'local' %}checked{% endif %}> Local only · skip remote covers</label>
         {% if edition.local_state %}
         <label class="d-block"><input type="radio" name="choice" value="embedded" {% if choice == 'embedded' %}checked{% endif %}> Use the single embedded front from a managed Jellyfin copy in this edition</label>

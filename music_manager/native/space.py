@@ -61,10 +61,30 @@ def activate_shared():
     _shared = True
 
 
-def configure(config):
+def conversion_limit(config, signal=None):
+    """Share one allowance across albums. Pressure throttles new admissions only."""
+    from .worker_scaling import PROFILES
+    signal = signal or {}
+    ceiling = config['MAX_CONCURRENT_CONVERSIONS'] or config['NUMBER_OF_WORKERS']
+    capacity = signal.get('cpu_capacity')
+    if capacity:
+        ceiling = min(ceiling, max(1, int(capacity)))
+    if ((signal.get('memory_use') or 0) >= 90 or (signal.get('memory') or 0) >= 5
+            or (signal.get('io') or 0) >= 15 or (signal.get('cpu') or 0) >= 30):
+        return 1
+    free = signal.get('memory_free')
+    if free is not None:
+        ceiling = min(ceiling, free // 256)
+    profile = config['ADAPTIVE_WORKER_PROFILE'] if config['ADAPTIVE_WORKERS'] else 'balanced'
+    if (signal.get('cpu_use') or 0) >= PROFILES[profile][2]:
+        ceiling //= 2
+    return max(1, ceiling)
+
+
+def configure(config, signal=None):
     """Called at supervisor heartbeat. Never evict work already admitted."""
     global _limits, _revision
-    limits = (config['MAX_CONCURRENT_CONVERSIONS'], config['MAX_SCRATCH_MIB'] * MIB)
+    limits = (conversion_limit(config, signal), config['MAX_SCRATCH_MIB'] * MIB)
     with _lock:
         if limits != _limits:
             _limits = limits
@@ -307,11 +327,11 @@ def reserve(config, *, path=None, media=0, scratch=0, backup=0, build=False):
             _flush_release()
 
 
-def conversion(path, asset, config, artwork_bytes):
+def conversion(path, asset, config, artwork_bytes, *, reduced=True):
     pcm = pcm_bytes(asset.technical)
     estimate = max(pcm, asset.size)
     return reserve(config, path=path, media=estimate + artwork_bytes + 2*MIB,
-                   scratch=2*pcm + estimate + MIB, build=True)
+                   scratch=(2*pcm if reduced else 0) + estimate + MIB, build=True)
 
 
 def pool_status():

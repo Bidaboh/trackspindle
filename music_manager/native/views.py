@@ -46,6 +46,9 @@ def display_timezone(get_response):
                 timezone.activate(ZoneInfo(validate('TIMEZONE',saved if saved is not None else os.environ.get('TIMEZONE',DEFAULTS['TIMEZONE']))))
                 if request.method not in ('GET','HEAD','OPTIONS','TRACE'):
                     from .models import MaintenanceEvent
+                    if (request.path not in ('/login/', '/database/reset/') and
+                            MaintenanceEvent.objects.filter(kind='erase',state__in=['queued','running','held']).exists()):
+                        return HttpResponse('Reset maintenance active. Review Database reset before making changes.',status=503)
                     if MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists():
                         return HttpResponse('Database restore queued or running; changes are temporarily disabled',status=503)
             response = get_response(request)
@@ -123,6 +126,7 @@ def dashboard(request):
         'live_navigation': operations.navigation(request, ops, snapshot, control, processing['label'],
             sum(worker.state == 'working' for worker in workers)),
         'invalid_statistics_interval': config.get('invalid_statistics_interval'),
+        'provider_notices': operations.provider_notices(ops),
         'dashboard_jobs_available': jobs_available, 'dashboard_jobs_delayed': snapshot_delayed,
         'dashboard_job_states': job_cards, 'dashboard_other_states': other_states,
         'dashboard_job_total': sum(counts.values()), 'dashboard_cancelled': counts.get('cancelled', 0),
@@ -495,6 +499,7 @@ def job_detail(request, pk):
             'location__role','location__relative_path','location__asset'
         ).annotate(detail_scanner=F('result__analysis__scanner_error'),
             detail_staged=Q(result__metadata_copies__has_any_keys=['pre-share','jellyfin']),
+            detail_publication=F('result__publication_timing'),
             detail_pcm=F('result__analysis__pcm_reason'),
             detail_fingerprint=F('result__analysis__fingerprint_error'),
             detail_precision=F('result__analysis__quality__pcm_precision__error'),
@@ -504,7 +509,7 @@ def job_detail(request, pk):
         explain_waits([job])
         context.update(_job_detail_flags(request,job, (job.detail_scanner,job.detail_pcm,
             job.detail_fingerprint,job.detail_precision), job.detail_track, staff=request.user.is_staff, metadata_error=job.detail_metadata_error))
-        context.update(job=job, safe_error=diagnostic(job.error),
+        context.update(job=job, publication_timing=job.detail_publication, safe_error=diagnostic(job.error),
                        retention_reasons=job.detail_reasons, quality_comparisons=job.detail_comparisons,
                        metadata_error=diagnostic(job.detail_metadata_error))
         return live_status.response(request, [(key, f'native/job_detail_{name}.html', context, None)
@@ -512,9 +517,16 @@ def job_detail(request, pk):
 
     job = get_object_or_404(_action_jobs().select_related('location','edition','enrichment_artist','enrichment_track'), pk=pk)
     explain_waits([job])
+    if job.kind in ('raw', 'adopt'):
+        # Read the accepted decision, not an uncommitted proposal or a later
+        # assignment of different audio at the same path.
+        from .models import Evidence
+        context['recorded_choice'] = Evidence.objects.filter(job=job, kind='identity').order_by(
+            '-pk').values_list('payload__selected__best_match', flat=True).first()
     # Preserve the existing privacy-safe projection; no stored evidence is modified.
     from . import output_metadata
     result = dict(job.result)
+    context['publication_timing'] = result.get('publication_timing')
     analysis = result.get('analysis')
     errors = ()
     if isinstance(analysis,dict):
@@ -605,6 +617,7 @@ def catalog(request):
     from .configuration import ROLES
     from .library_browse import library_page, page_size
     from .models import MetadataCopy
+    from .file_details import decision_locations, pending_placements
     from .permanent import absence_label, latest_changes
     from .playback_views import catalog_preview_offers
     config = effective()
@@ -614,6 +627,9 @@ def catalog(request):
     present = request.GET.get('present', '')
     directory = request.GET.get('directory', '')
     ownership = request.GET.get('ownership', '')
+    decision = request.GET.get('decision', '')
+    if decision not in ('', 'inferred', 'best_match'):
+        return HttpResponse('Unknown identification filter', status=400)
     if (role and role not in roles) or present not in ('', 'yes', 'no') or directory not in ('', 'current', 'previous') or ownership not in ('', 'managed', 'unmanaged'):
         return HttpResponse('Unknown audio catalog filter', status=400)
     roots = {**{r: config[key] for r, key in ROLES.items()}, 'hold': config['PRE_SHARE_DIRECTORY_PATH']}
@@ -648,12 +664,12 @@ def catalog(request):
         qs = qs.filter(current) if directory == 'current' else qs.exclude(current)
     if ownership:
         qs = qs.filter(managed=ownership == 'managed')
+    qs = decision_locations(qs, decision)
     filters = {'track': track, 'role': role, 'q': query, 'present': present,
-               'directory': directory, 'ownership': ownership, 'size': page_size(request.GET)}
+               'directory': directory, 'ownership': ownership, 'decision': decision, 'size': page_size(request.GET)}
     context = library_page(request, qs, ('role', 'pk'), filters)
     changes = latest_changes([loc.pk for loc in context['page'] if loc.role in ('pre-share', 'share', 'jellyfin')])
     from .metadata_update import observation
-    from .file_details import pending_placements
     pending_placements(context['page'])
     preview_offers = catalog_preview_offers(context['page'], config)
     for loc in context['page']:
@@ -667,7 +683,7 @@ def catalog(request):
         if loc.metadata_available:
             loc.metadata_revision = observation(loc)
     from urllib.parse import urlencode
-    context.update(role=role, roles=roles, query=query, present=present, directory=directory, ownership=ownership,
+    context.update(role=role, roles=roles, query=query, present=present, directory=directory, ownership=ownership, decision=decision,
                    track_filter=track, clear_track_url=reverse('catalog') + '?' + urlencode({**filters, 'track': ''}),
                    section='catalog', writes=config['MEDIA_WRITE_ENABLED'])
     return render(request, 'native/catalog.html', context)
@@ -791,7 +807,7 @@ def pause(request):
         if not active_actor(request):
             return HttpResponseForbidden('Staff access changed.')
         from .models import MaintenanceEvent
-        if MaintenanceEvent.objects.filter(kind__in=['restore','source_check','hold_cleanup','recovery_cleanup','catalog_merge','operation_recovery'],state__in=['queued','running']).exists():
+        if MaintenanceEvent.objects.filter(kind__in=['erase','restore','source_check','hold_cleanup','recovery_cleanup','catalog_merge','operation_recovery'],state__in=['queued','running']).exists():
             return HttpResponseForbidden('Maintenance is queued or in progress')
         if row.setup_phase != 'ready':
             return redirect('first-start' if row.setup_phase == 'hold' else 'first-setup')
@@ -822,7 +838,7 @@ def retry_locked(job,actor,batch=None):
         raise ValueError('File recovery is active for this job. Wait for recovery to finish.')
     conflicts=list(FileOperation.objects.select_for_update().filter(job=job,state='conflict')
                    .order_by('pk').values_list('pk', flat=True))
-    blocker = retry_blocker(job)
+    blocker = retry_blocker(job, bulk=batch is not None)
     if blocker:
         raise ValueError(blocker)
     # Explicit retry only: rearm recorded conflict intents, never regenerate

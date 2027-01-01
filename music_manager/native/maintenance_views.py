@@ -396,9 +396,11 @@ def import_local(request):
 @require_POST
 def cancel_operation(request,pk):
     if not staff(request):return HttpResponseForbidden()
-    withdraw=request.POST.get('action')=='withdraw'
-    if getattr(request, 'confirmed_action', None)!=('WITHDRAW' if withdraw else 'CANCEL'):
-        return HttpResponse('Confirm the action to confirm cancellation of the file intent',status=400)
+    action=request.POST.get('action')
+    code={'withdraw':'WITHDRAW','cancel':'CANCEL','adopt':'ADOPT'}.get(action)
+    if not code or request.POST.getlist('action')!=[action] or getattr(request, 'confirmed_action', None)!=code:
+        return HttpResponse('Review and confirm one file recovery action.',status=400)
+    withdraw=action=='withdraw'
     from . import retention,operation_recovery
     from django.db import transaction
     try:
@@ -415,18 +417,30 @@ def cancel_operation(request,pk):
                 if refused is not None:return refused
                 event=MaintenanceEvent.objects.create(kind='operation_recovery',state='running',
                     details={'operation':str(pk),'job':str(op.job_id),'actor':request.user.pk,
-                             'revision':op.updated_at.isoformat(),'state':op.state,'withdraw':withdraw})
+                             'revision':op.updated_at.isoformat(),'state':op.state,'withdraw':withdraw,'action':action})
             try:
                 op=operation_recovery.reviewed_operation(request,pk)
-                operation_recovery.abandon(op,effective(),request.user.pk,withdraw=withdraw)
+                if action=='adopt':
+                    from . import album_adoption
+                    album_adoption.apply(op,effective(),request.user.pk,request.POST['adoption'])
+                else:
+                    operation_recovery.abandon(op,effective(),request.user.pk,withdraw=withdraw)
                 event.state='succeeded'
             except Exception:
                 event.state='failed'
                 raise
             finally:
                 event.save(update_fields=['state','updated_at'])
+    except signing.BadSignature:
+        return confirmation_problem(request,'The adoption review is invalid or expired. Inspect the album again.')
+    except (TypeError,AttributeError,IndexError):
+        if action!='adopt':
+            raise
+        return confirmation_problem(request,'Incomplete publication evidence. Inspect the operation again.',uncertain=True)
     except (ValueError,OSError,KeyError) as exc:
         return confirmation_problem(request, diagnostic(exc), uncertain=True)
+    if action=='adopt':
+        return redirect('job',pk=op.job_id)
     return redirect('system')
 
 @login_required

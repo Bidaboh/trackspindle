@@ -6,32 +6,60 @@
 <a class="dashboard-button" href="{% url 'reviews' %}">Reviews</a>
 {% if plan %}<a class="dashboard-button" href="{% url 'reconsider' %}">My previews</a>{% endif %}
 <a class="dashboard-button" href="{{ request.get_full_path }}">Refresh progress</a></div>
-<p class="detail-help">Preview checks the source and local evidence for pending identities. Estimates can change. A missing source starts the normal pending review scan. Only confirmation schedules identification with current settings.</p>
+{% if best_match %}
+<p class="detail-help">This comparison uses the current catalog and evidence saved when each review opened. Older reviews may lack enough evidence to estimate a placement. Previewing leaves settings and jobs unchanged. It skips file checks and provider requests. Quality reviews, prior approvals and songs sent back by staff are excluded.</p>
+{% else %}
+<p class="detail-help">Standard previews check the source and local evidence for pending identities. A missing source starts the normal pending review scan. Best match uses saved evidence and the local catalog. Only confirmation schedules identification with current settings.</p>
+{% endif %}
 {% if plan %}
 <section class="detail-panel">
-<h2>{% if plan.scope.kind == 'discovery' %}Artist release search{% else %}{{ plan.scope.kind|capfirst }}{% endif %} · {{ plan.state|capfirst }}</h2>
+<h2>{% if best_match %}Best match comparison{% elif plan.scope.kind == 'provider_pause' %}Provider interruptions{% elif plan.scope.kind == 'discovery' %}Artist release search{% else %}{{ plan.scope.kind|capfirst }}{% endif %} · {{ plan.state|capfirst }}</h2>
 {% if plan.state == 'held' %}
 <p>Database restore held this plan. Its previous state was {{ plan.scope.restored_from }}. The files and selection may have changed. Pending cases will stay in this record without being queued. Existing jobs remain in Queue.</p>
 <p>After permanent inventory finishes, check the cases in <a href="{% url 'reviews' %}">Reviews</a> and start a fresh preview for the ones you still want to reconsider.</p>
 {% endif %}
+{% if plan.scope.kind == 'provider_pause' %}<p>These pending identities had unavailable AcoustID or MusicBrainz evidence. Other conflicts may remain. Prior approvals, manual returns and protected decisions are excluded. Check provider access before confirming. Workers can retain eligible files and publish completed albums under your current settings.</p>{% endif %}
 {% if plan.scope.kind == 'discovery' %}<p>Earlier raw reviews with no candidates or limited discovery results. The preview uses saved evidence. Confirmation starts normal identification. The artist lookup runs only if the main search still finds no releases and the tags support a search.</p>{% endif %}
-<p>{{ page.paginator.count }} examined · {{ plan.total }} initially in scope · {{ plan.policy.IDENTIFY_PROFILE }} profile</p>
+<p>{{ page.paginator.count }} examined · {{ plan.total }} initially in scope · {% if plan.policy.IDENTIFY_PROFILE == 'best_match' %}Best match{% else %}{{ plan.policy.IDENTIFY_PROFILE|capfirst }}{% endif %} profile</p>
 {% if plan.scope.filters %}<p>{{ plan.scope.filters.kind|default:"All types" }} · {{ plan.scope.filters.q|default:"All paths" }}{% if plan.scope.filters.topic %} · Review focus {{ plan.scope.filters.topic }}{% endif %}</p>{% endif %}
 <dl class="rd-facts">{% for key,n in plan.counts.items %}<dt>{{ key|capfirst }}</dt><dd>{{ n }}</dd>{% endfor %}</dl>
 {% if plan.state == 'stale' %}<p>Settings or access changed. Create a new preview.</p>{% endif %}
 {% if plan.state == 'ready' or plan.state == 'previewing' or plan.state == 'queuing' %}
+{% if best_match and plan.state == 'ready' %}
+  {% if not retry_count %}<p>No eligible reviews remain in this preview.</p>
+  {% elif not can_confirm %}
+  <p>To re-evaluate these songs, select <strong>Best match</strong> in <a href="{% url 'settings' %}#profiles">Identification settings</a>, then return to this preview. If other identification settings changed, start a fresh comparison.</p>
+  {% else %}
+  <p>Confirmation sends all {{ retry_count }} eligible review{{ retry_count|pluralize }} through identification again, including cases with insufficient saved evidence. Changed cases and missing sources are skipped. Workers may look up new evidence, retain eligible audio and publish complete albums.</p>
+  {% endif %}
+{% endif %}
 <form class="dashboard-actions flex-wrap" method="post">{% csrf_token %}
-{% if plan.state == 'ready' %}<button class="dashboard-button dashboard-button-primary" name="action" value="confirm">Confirm and queue unchanged available cases</button>{% endif %}
+{% if plan.state == 'ready' and can_confirm %}
+  {% if best_match %}
+    {% if retry_count %}<button class="dashboard-button dashboard-button-primary" name="action" value="confirm">Re-evaluate {{ retry_count }} with Best match</button>{% endif %}
+  {% else %}<button class="dashboard-button dashboard-button-primary" name="action" value="confirm">Confirm and queue unchanged available cases</button>{% endif %}
+{% endif %}
 <button class="dashboard-button" name="action" value="cancel">Cancel remaining work</button></form>
 <p>Already queued jobs continue. Processing pause and normal review safeguards apply.</p>{% endif %}
 {% if outcomes %}<h3>Current outcomes for queued jobs</h3>{% for row in outcomes %}<p>{{ row.review__job__state }} · {{ row.review__job__step }} · {{ row.n }}</p>{% endfor %}{% endif %}
 </section>{% endif %}
 <section class="detail-panel"><div class="table-responsive"><table class="table">
-{% if plan %}<thead><tr><th>Original case</th><th>Estimate</th><th>Queue action</th><th>Current job</th></tr></thead>
+{% if plan %}<thead><tr><th>Original case</th><th>{% if best_match %}Best match estimate{% else %}Estimate{% endif %}</th><th>Queue action</th><th>Current job</th></tr></thead>
 <tbody>{% for item in page %}<tr><td class="text-break"><a href="{% url 'review' item.review_id %}">{{ item.review.job.location.relative_path }}</a></td>
-<td>{{ item.prediction }}</td><td>{% if item.state == "changed" %}Skipped · the case, evidence or selection changed. Preview again.{% else %}{{ item.state }}{% endif %}</td><td>{{ item.review.job.get_state_display|default:item.review.job.state }} · {{ item.review.job.step }}</td></tr>{% empty %}<tr><td colspan="4">No cases examined yet.</td></tr>{% endfor %}</tbody>
+<td class="text-break">
+  {% if best_match %}
+  {% with comparison=item.version.comparison %}
+    <small class="d-block">Pending review · {{ comparison.profile|default:"Earlier profile unknown" }}</small>
+    <strong>{{ item.prediction }}</strong>
+    {% if comparison.position %}<div>{% if comparison.title %}{{ comparison.title }} · {% endif %}{{ comparison.album|default:"Untitled edition" }}{% if comparison.date %} ({{ comparison.date }}){% endif %} · Disc {{ comparison.disc }} · Track {{ comparison.position }}{% if comparison.inferred %} · Edition inferred{% endif %}</div>{% endif %}
+    {% if comparison.reason %}<small class="d-block">{{ comparison.reason }}</small>{% endif %}
+    {% if comparison.recording %}<a href="https://musicbrainz.org/recording/{{ comparison.recording }}" target="_blank" rel="noopener">Recording</a>{% endif %}
+    {% if comparison.release %}<a href="https://musicbrainz.org/release/{{ comparison.release }}" target="_blank" rel="noopener">Edition</a>{% endif %}
+  {% endwith %}
+  {% else %}{{ item.prediction }}{% endif %}
+</td><td>{% if item.state == "changed" %}Skipped · the case, evidence or selection changed. Preview again.{% else %}{{ item.state }}{% endif %}</td><td>{{ item.review.job.get_state_display|default:item.review.job.state }} · {{ item.review.job.step }}</td></tr>{% empty %}<tr><td colspan="4">No cases examined yet.</td></tr>{% endfor %}</tbody>
 {% else %}<thead><tr><th>Started</th><th>Scope</th><th>State</th></tr></thead>
-<tbody>{% for item in page %}<tr><td><a href="{% url 'reconsider-plan' item.pk %}">{{ item.created_at }}</a></td><td>{{ item.scope.kind }} · {{ item.total }}</td><td>{{ item.state }}</td></tr>{% empty %}<tr><td colspan="3">Start a preview from Reviews or an unresolved file.</td></tr>{% endfor %}</tbody>{% endif %}
+<tbody>{% for item in page %}<tr><td><a href="{% url 'reconsider-plan' item.pk %}">{{ item.created_at }}</a></td><td>{% if item.scope.kind == 'best_match' %}Best match{% elif item.scope.kind == 'provider_pause' %}Provider interruptions{% else %}{{ item.scope.kind }}{% endif %} · {{ item.total }}</td><td>{{ item.state }}</td></tr>{% empty %}<tr><td colspan="3">Start a preview from Reviews or an unresolved file.</td></tr>{% endfor %}</tbody>{% endif %}
 </table></div>
 <form method="get" class="dashboard-actions flex-wrap">{% if page.has_previous %}<a class="dashboard-button text-nowrap" href="?size={{ size }}&amp;page={{ page.previous_page_number }}">Previous Page</a>{% endif %}
 <label>Rows per page <select name="size">{% for n in sizes %}<option{% if n == size %} selected{% endif %}>{{ n }}</option>{% endfor %}</select></label>

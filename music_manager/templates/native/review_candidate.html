@@ -4,6 +4,9 @@
     {% if candidate.agreements %}<button hidden type="button" class="dashboard-button dashboard-button-small" data-fields="file" aria-expanded="false">Show all fields</button>{% endif %}
   </div>
   <p>{{ candidate.visible_text.albumartist|default:"Unknown album artist" }} · {{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
+  {% if manual_return and candidate.evidence.local_track_id in manual_return.placements %}
+    <p>Previous placement · <a href="{% url 'album' candidate.evidence.edition_uuid %}?tab=publication">Check this album’s Share status</a></p>
+  {% endif %}
   {% include 'native/candidate_evidence.html' with candidate=candidate detailed=True only %}
   {% if candidate.evidence.tagged_slot_suggestion %}
     <p class="text-warning">This release track occupies the position in the file tags. Compare the recording, version and identifiers before choosing it. Position alone cannot establish identity.</p>
@@ -179,7 +182,7 @@
   </details>
   {% if can_decide %}
     <details class="rd-confirm">
-      <summary class="dashboard-button dashboard-button-primary">Approve this placement…</summary>
+      <summary class="dashboard-button dashboard-button-primary">{% if manual_return and candidate.evidence.local_track_id in manual_return.placements %}Restore previous placement…{% else %}Approve this placement…{% endif %}</summary>
       <p><strong>{{ filename }}</strong> → {{ candidate.visible_text.artist|default:"Unknown artist" }} — {{ candidate.visible_text.title|default:"Untitled" }}</p>
       <p>{{ candidate.visible_text.album|default:"Unknown album" }} · {{ candidate.visible_text.date|default:"Undated" }} · {{ candidate.visible_text.releasecountry|default:"Unknown country" }} · Disc {{ candidate.evidence.disc|default:"—" }} · Track {{ candidate.evidence.position|default:"—" }}</p>
       <p class="detail-help">{% if candidate.evidence.local_track_id %}Local placement · {{ candidate.evidence.local_track_id }}{% else %}MusicBrainz release · {{ candidate.evidence.release_id }}{% endif %}</p>
@@ -191,10 +194,10 @@
         <input type="hidden" name="candidate" value="{{ candidate.pk }}">
         <label class="d-block mb-2"><input type="checkbox" required name="confirmed" value="{{ candidate.pk }}"> I checked this edition and track position.</label>
         <div class="dashboard-actions flex-wrap">
-          <button class="dashboard-button dashboard-button-primary" name="action" value="approve">Confirm placement</button>
+          <button class="dashboard-button dashboard-button-primary" name="action" value="approve">{% if manual_return and candidate.evidence.local_track_id in manual_return.placements %}Confirm restore{% else %}Confirm placement{% endif %}</button>
           {% if next_review %}<button class="dashboard-button" name="action" value="approve_next">Approve and open next</button>{% endif %}
         </div>
-        {% if next_review %}<p class="detail-help mt-2 mb-0">Confirm placement returns to Reviews. Both actions approve only this file.</p>{% endif %}
+        {% if next_review %}<p class="detail-help mt-2 mb-0">The first button returns to Reviews. Both actions approve only this file.</p>{% endif %}
       </form>
     </details>
   {% endif %}

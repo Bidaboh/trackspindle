@@ -8,7 +8,7 @@ import json
 from .identification_evidence import ENGINE, digest
 from .identification_policy import snapshot
 
-VERSION=3
+VERSION=4
 # Bump when deterministic fallback inputs or candidate semantics change.
 # Engines 68–70 leave fallback comparison semantics unchanged. Engine 70
 # adds only explicit primary slots and post-ranking decisions.
@@ -41,19 +41,31 @@ def binding_input(value):
     return {k:v for k,v in value.items() if k!='expires'} if isinstance(value,dict) else value
 
 
+def comparison_policy(config):
+    settings=snapshot(config)
+    # Scheduling effort changes which releases we fetch, never what a
+    # validated individual release means. Every other policy key stays bound.
+    settings.pop('IDENTIFY_SEARCH_EFFORT',None)
+    return settings
+
+
 def scope(config,data,rows,summary,*,frontier,primary,releases,recordings,suggestions,
-          seeds,variants,arrangements,common,expand):
-    return digest(dict(version=VERSION,engine=PROJECTION_ENGINE,frontier=frontier,
-        source=data['sha256'],tags=data['tags'],technical=data['technical'],
-        filename=data.get('filename'),disc=disc_input(data.get('disc_evidence')),
-        acoustic=acoustic_input(data.get('acoustid')),policy=snapshot(config),
-        rows=[dict(r,disc_evidence=disc_input(r.get('disc_evidence')),
-                   acoustic_binding=binding_input(r.get('acoustic_binding'))) for r in rows],
-        bases=summary.get('bases'),
-        conflicts=summary.get('conflicts'),context_limited=summary.get('context_limited'),
-        primary=sorted(primary),releases=sorted(releases),recordings=sorted(recordings),
-        suggestions=sorted(suggestions),seeds=sorted(seeds),variants=sorted(variants),
-        arrangements=sorted(arrangements),common=sorted(common),expand=expand))
+          seeds,variants,arrangements,common,expand,components=None):
+    # Expose only change flags to diagnostics. Keep these component digests
+    # private on the job and never substitute them for the full scope.
+    parts=dict(
+        source=digest([data['sha256'],data['tags'],data['technical'],data.get('filename'),
+                       disc_input(data.get('disc_evidence'))]),
+        acoustic=digest(acoustic_input(data.get('acoustid'))),
+        policy=digest(comparison_policy(config)),
+        peers=digest([[dict(r,disc_evidence=disc_input(r.get('disc_evidence')),
+                        acoustic_binding=binding_input(r.get('acoustic_binding'))) for r in rows],
+                      summary.get('bases'),summary.get('conflicts'),summary.get('context_limited')]),
+        membership=digest([sorted(primary),sorted(releases),sorted(recordings),sorted(suggestions),
+                           sorted(seeds),sorted(variants),sorted(arrangements),sorted(common),expand]))
+    if components is not None:
+        components.update(parts)
+    return digest(dict(version=VERSION,engine=PROJECTION_ENGINE,frontier=frontier,parts=parts))
 
 
 def encode(rid,scope,manifest,report,options,additional,profile,country,domestic,domestic_year):

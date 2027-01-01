@@ -34,8 +34,9 @@ CONFIRM_SALT = 'native-duplicate-preference'
 
 
 def eligible(config):
-    return Location.objects.filter(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'],present=True,
-        asset__quality__lossless__album_eligible=True,track__isnull=False)
+    from .placement_proof import uncontested
+    return uncontested(Location.objects.filter(role='pre-share',root=config['PRE_SHARE_DIRECTORY_PATH'],present=True,
+        asset__quality__lossless__album_eligible=True,track__isnull=False))
 
 
 def preference_text(field='provenance'):
@@ -354,6 +355,8 @@ def save_preference(actor,config,track,selected,source,changed_at,raw,salt,retur
     # rows, matching analysis writers. Include an absent former preference.
     rows=Location.objects.filter(role='pre-share',root=selected.root,track_id=track.pk,
                                  present=True,asset__isnull=False)
+    from .placement_proof import uncontested
+    rows = uncontested(rows)
     old_id=track.provenance.get('preferred_pre_share_asset')
     previous=exact_uuid(old_id)
     scope=rows.values('asset_id')

@@ -13,6 +13,8 @@ from uuid import UUID
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from django.db.models import F
+from .decision_guidance import guidance, next_check
+from . import search_metrics
 from django.http import FileResponse, HttpResponse
 from django.db.models.functions import TruncDate
 from django.utils import timezone
@@ -44,14 +46,133 @@ def enum(x, allowed):
     return x if isinstance(x,str) and x in allowed else 'unknown'
 
 
+ANALYSIS_GUIDE = '''TrackSpindle identification decision analysis
+
+Start with summary.json / decision_analysis. First outcomes count jobs. Reviews
+count events and may repeat the same job. Keep these populations separate.
+Use observation + job for first outcomes and observation + review for reviews.
+Join those keys across decision-analysis.jsonl, match-candidates.jsonl and
+the standard files. Recording, edition and track references link placements
+within this ZIP. Anonymous references change on every download. An optional
+stable_source is linkable across exports with the same site key, location and
+source bytes. A missing key means the original file could not be bound.
+
+Blockers list the primary decision first, then search gaps and unmet checks.
+Evidence needed describes the next check. Resolving one may reveal another.
+Candidate steps and audio checks identify where individual proposals stopped.
+A provisional recording never grants placement. A staff return records a
+challenge. Only a recorded resolution establishes a changed or restored track.
+
+remaster_checks lists each edition's source and witness counts, rejected evidence and last family check.
+A verified family still needs audio, placement and registration checks.
+Registration identifies a failed final check and the attempted slot, not an accepted placement.
+decision-analysis.jsonl records the attempt settings and final gate if available.
+settings.json describes the export date. The gate proposal can differ from the
+highest display score. Upstream means no final gate was recorded. Prerequisite
+and profile identify rejected gates. Downstream means registration stopped
+after the gate passed. Consult primary and the recorded checks for the reason.
+Missing or unknown data does not mean a check passed. Earlier runs may lack
+candidate traces. An ordinary match can succeed without invoking Best match.
+
+match-candidates.jsonl records the step each Best match candidate reached.
+A blocker names the first unmet condition. Contender means it reached comparison.
+Lower preference names the deciding factor. Proposed still requires live checks.
+Peers count independent recordings, copies share a position, disputed counts
+unresolved repeated positions and occupied flags a competing slot claim.
+Candidate steps count alternatives, not songs. Use decisions.jsonl for manual
+outcomes. Neither acceptance rates nor display scores establish accuracy.
+
+In search_totals, strategy_cached and strategy_joined (for example release_detail_cached)
+count lookups served without a separate network request. membership_pages_reused counts
+validated pages served by the membership cache. Deferred counts measure work left for
+later, not guaranteed network savings. A lead may require zero or multiple requests.
+In remaster_checks, details link peer jobs and their rejection or rival evidence.
+Rival timing values are absolute differences in milliseconds. An outside-edition
+recording has no position on that edition. Collision claimants are in albums.jsonl.
+edition_check describes the comparison of otherwise viable alternatives.
+search_totals is cumulative per source job as of export, across measured
+attempts only. Count it once per job. Null means no measured attempts.
+Elapsed milliseconds cover identification including provider waits within
+a pass, excluding time parked in the queue. Requests count HTTP attempts.
+Cache hits count validated responses including cache-only release lookups.
+New and repeated count live fallback comparisons by release within a job.
+Reused means exact projection replay. Cache rechecks recompute comparisons.
+In positive_comparisons, changed peer, policy, source, acoustic and membership
+flags compare with the prior continuation. Other rejection counts describe
+individual stored projections. An omitted field is not evidence of success.
+
+For the all population, processing-jobs.jsonl lists failed, blocked, queued
+and running source jobs, including those without first outcomes. Join their
+processing-attempts.jsonl rows by job. These are separate counts, not extra
+identifications. A better_version_exists block preserves a superior copy.
+Other blocks are not necessarily failures. Steps and discovery details reflect
+the last saved checkpoint. An attempt may predate the recorded engine or
+profile. Raw errors, paths, queries and connection details are withheld.
+Engine and profile filters use saved checkpoint values when present, otherwise
+first outcome values. Missing values cannot match a filter. Review purpose
+does not filter processing jobs. Excluding successful first outcomes also
+excludes their processing rows.
+
+Complete analysis with successful sources included adds population rates over
+original source jobs. all_jobs includes correction_jobs and return_jobs,
+which are excluded from total. Automatic, first_review and without_outcome partition that
+population. Current job states overlap those counts. The legacy first outcome
+percentage includes decided sources only. Counts describe jobs, not songs.
+Compare albums.jsonl decision-time coverage with edition-distribution.jsonl
+by edition. Current managed positions count once across pre-share and playback.
+They do not establish quality or publication eligibility. Collision evidence
+links archive-local source jobs. Unknown historical collisions have no links.
+Edition reconciliation rows describe attempts, including deferred corrections.
+A queued correction still needs successful retention.
+yield_attempts counts attempts with MusicBrainz response measurements.
+New pages introduced at least one ID during this attempt. Repeat pages
+introduced none. Empty pages contained no IDs. Detail responses count new,
+repeated or absent compatible recording and slot candidates after comparison.
+Unassessed details had no completed comparison. Cache hits and joined calls
+are excluded from network response counts. Novelty resets on each attempt.
+Strategy requests include attempts without usable responses. Release detail
+yield counts compatible candidates. Recording detail yield counts distinct
+lookups. Excluded and unassessed details are separate. detail_conflict and
+detail_no_slot subdivide detail_no_candidate. timed_attempts identifies
+timing coverage. Durations in milliseconds include SQL execution, network,
+pacing and shared lookup waits within identification. Do not sum them to
+estimate job duration. Older attempts can lack these measurements.
+better_fit flags a lower ranked candidate matching source totals with the
+same recording and position and measured timing when the leader conflicts
+on totals. This is a review hint only. cover_delivery counters cover one
+web process and reset on restart. They are independent of source filters.
+
+provider_health and provider-attempts.jsonl cover original jobs in complete
+analysis with successful sources included. Join by job and attempt. Network
+counts begin with Engine 79. A request without a recorded response stays
+unclassified. A cache hit or suppressed circuit request is not a live call.
+First acoustic unavailable includes cooldowns and may include local failures.
+Provider evidence uses fixed error categories and numeric HTTP status. Blocked
+routes lacked provider evidence. Other conflicts can still prevent placement.
+Alerts flag at least half unavailable or failed among five or more observations
+or requests, or a confirmed user-key requirement. These are investigation hints.
+Do not sum first outcomes and review history or repeated job search totals.
+artwork-search.jsonl joins edition-distribution by catalog_edition. Each row
+shows the last search and current record separately. Found does not mean
+installed. Unknown includes editions predating search tracking. Borrowed
+covers never imply that the audio belongs on the artwork donor release.
+Engine 83 slot_timed measures coverage. slot_queue_ms is time in the worker
+line. slot_sleep_ms measures MusicBrainz reservation sleeps. Both overlap
+pacing_ms. slot_ahead sums queue depth observations. variant_leads counts
+generated alternatives before the advisory cap. These are not HTTP calls.
+'''
+
+
 RETRY_RESULTS = ('Pending','Recovered','Manual','Automatic','Retry failed','Retry blocked',
                  'Retry cancelled','Retry superseded','Unknown')
 
 
 SPARSE_FIELDS = (
+                'album_queries','album_pages','album_cache_hits','album_variants','album_editions',
+                'artist_scoped','release_groups','group_editions','peer_editions','extended_editions','version_queries',
                 'queries','recordings','releases','capped','unexamined','artist_pages','artist_matches',
                 'artist_releases','artist_cache_hits','exact_editions','new_editions','artist_incomplete',
-                'related_editions','new_candidates','selected_from_browse')
+                'related_editions','new_candidates','selected_from_browse','layout_incomplete')
 
 
 def measures(row, keys):
@@ -60,6 +181,30 @@ def measures(row, keys):
 
 def switches(row, keys):
     return {k:row[k] for k in keys if type(row.get(k)) is bool}
+
+
+PROCESSING_STEPS = ('queued','analyzing_audio','audio_analyzed','waiting_for_album','waiting_for_slot','waiting_for_album_inputs',
+    'waiting_for_provider','waiting_for_identity_search','retaining','retention_disabled','review_hold_disabled',
+    'existing_version_conflict','quality_conflict','equal_lossy_quality','competing_versions','destination_conflict',
+    'better_version_exists','existing_playback_version','partial_retention','metadata_required',
+    'adopted_version_protected','pending_track_operation','retained','adopted_identity')
+
+
+def attempt_class(row):
+    # Never echo exception text. Recognize only complete legacy signatures.
+    if row.failure_category=='Identification error' or row.error.strip()=="cannot access local variable 'budget' where it is not associated with a value":
+        return 'identification_error'
+    if row.failure_category=='Database value too long' or re.fullmatch(
+            r'value too long for type character varying\([0-9]+\)', row.error.strip()):
+        return 'database_value_too_long'
+    if row.outcome=='album_busy' or row.error.strip()=='Album inputs changed or are busy. Retry identification.':
+        return 'album_contention'
+    if row.outcome in ('album_wait','provider_wait','search_wait','interrupted'):
+        return row.outcome
+    if not row.error and not row.failure_category:
+        return 'none_recorded'
+    return enum(row.failure_category,('Provider delay','Missing file','Permission denied','Timeout',
+        'Connection error','Other I/O error','Invalid value','Other exception','Scratch space limit'))
 
 
 def batches(rows, size=100):
@@ -78,10 +223,10 @@ OPTION_FIELDS = RANK_FIELDS + d.FLAGS + d.NUMBERS + (
     'recording_id','evidence_recording_id','identifiers','matched_fields','mismatches',
     'acoustic_class','album_basis','total_scope','title_relation','remixer_evidence','mix_difference',
     'remix_relation','slot_check','version_evidence','placement_timing','date_evidence',
-    'layout_evidence','version_sources','duration_source')
+    'layout_evidence','version_sources','duration_source','release_group','remaster_family','calendar_conflicts')
 CHECK_FIELDS = ('local_comparison','catalog_isrc','catalog_isrc_manual','identifier_values',
                 'filename_conflicts','automatic_block')
-EVENT_FIELDS = ('action','original_rank','candidate_id','retry_event','batch','from_engine','from_code',
+EVENT_FIELDS = ('action','track','prior_best_match','edition_reconciliation','original_rank','candidate_id','retry_event','batch','from_engine','from_code',
                 'outcome','engine','next_review','next_code','sparse_discovery','artist_browse_recovered')
 
 
@@ -128,6 +273,8 @@ def candidate_stream(ids, fields):
 
 class Writer:
     def __init__(self, stack, params):
+        self.cutoff = timezone.now()
+        self.stack = stack
         self.files = {name:stack.enter_context(TemporaryFile()) for name in
                       ('reviews','outcomes','candidates','recordings','albums','identifiers','decisions','successful')}
         self.key = secrets.token_bytes(32)
@@ -146,12 +293,36 @@ class Writer:
         self.factors = Counter()
         self.options = {key:params.get(key) in ('1','on','true')
                         for key in ('detail','history','albums','metadata')}
+        self.link_sources = params.get('stable_sources') in ('1','on','true')
+        if self.link_sources:
+            self.options['stable_sources']=True
+        self.analysis_counts = {}
+        if params.get('analysis') in ('1','on','true'):
+            self.options.update(analysis=True, detail=True, history=True, albums=True)
+            for name in ('decision-analysis','match-candidates'):
+                self.files[name] = stack.enter_context(TemporaryFile())
+            for population in ('first','review'):
+                self.analysis_counts[population] = {k:Counter() for k in
+                    ('stage','stage_by_reason','match_result','candidate_steps','evidence','discovery','search_gaps','comparison_work','audio_checks','registration','unresolved_recordings')}
         self.option_fields = OPTION_FIELDS + (('text','version_recording_title') if self.options['metadata'] else ())
 
     def token(self, kind, value):
         if not value:
             return None
         return blake2b((kind+'|'+str(value)).encode(), key=self.key, digest_size=16).hexdigest()
+
+    def source_refs(self, ids):
+        if not self.link_sources:
+            return {}
+        from django.utils.crypto import salted_hmac
+        from .models import Job
+        # Never pair an old job with the current occupant of a reused path.
+        rows = Job.objects.filter(pk__in=ids,generation=F('location__generation'),
+            signature=F('location__signature'),location__asset__isnull=False).values_list(
+                'pk','location__path_key','location__asset__sha256')
+        return {job:salted_hmac('trackspindle.diagnostics.source.v1',path+'|'+sha,
+                                algorithm='sha256').hexdigest()[:32]
+                for job,path,sha in rows if path and sha}
 
     def public(self, kind, value):
         try:
@@ -216,6 +387,9 @@ class Writer:
                 'edition':self.public('edition',link.get('release_id')),
                 'track':self.public('track',link.get('track_id')),
                 'catalog_track':self.token('local',item.get('local_track_id')),
+                'release_group':self.public('release_group',item.get('release_group')),
+                'calendar_conflicts':[v for v in seq(item.get('calendar_conflicts')) if v in ('date','releasecountry')],
+                **switches(item,('remaster_family',)),
                 'acoustic':enum(item.get('acoustic_class'),('Shared','Dominant','Unique','Conflicting','Unavailable')),
                 'matched':[k for k in d.FIELDS if k in seq(item.get('matched_fields'))],
                 'different':[k for k in d.FIELDS if k in seq(item.get('mismatches'))],
@@ -249,6 +423,142 @@ class Writer:
                                   if item.get('version_recording_title') else [],
                 'music':self.music(obj(item.get('text')))}
 
+    def copy_evidence(self, item):
+        if not item:
+            return {}
+        return dict(status=enum(item.get('status'),('matched','ambiguous','conflict','missing','unverified')),
+            method=enum(item.get('method'),('exact_bytes','exact_pcm','retained_acoustic')),
+            quality=enum(item.get('quality'),('equivalent','compare','weaker')),
+            **switches(item,('occupied','dependent','without_acoustid')),
+            **{k:self.public(k,item.get(k)) for k in ('recording','edition','track')})
+
+    def analysis(self, ref, facts, primary, engine, fallback=None):
+        # Saved observations only. Never copy a raw gate, reason, setting,
+        # provider response or job result into a downloadable report.
+        from .best_match import AUDIO_CHECKS, CANDIDATE_BLOCKS, PREFERENCES
+        from .identification_evidence import AXES, STATES
+        replay = obj(facts.get('replay'))
+        policy = obj(replay.get('settings'))
+        gates = obj(replay.get('gates')) or obj(fallback)
+        option = obj(gates.get('option'))
+        source = obj(gates.get('data'))
+        group = obj(gates.get('summary'))
+        assessment = obj(option.get('assessment'))
+        report = next((r for r in seq(group.get('editions')) if isinstance(r,dict)
+                       and r.get('release') and r['release']==option.get('release_id')), {})
+        stage = enum(replay.get('stage'),('upstream','prerequisite','profile','passed','downstream'))
+        trace = obj(facts.get('match_trace'))
+        result = enum(trace.get('status'),('placement','recording','conflict','incomplete'))
+        coverage = 'match_trace' if trace else 'gate' if gates else 'summary' if facts else 'unavailable'
+        counts = self.analysis_counts[ref['observation']]
+        # Per observation, never interpreted as distinct network requests.
+        for metric,field,allowed in (
+                ('discovery','sparse_discovery',SPARSE_FIELDS),
+                ('comparison_work','positive_comparisons',('reused','built','not_stored','uncertified','unresolved')),
+                ('comparison_work','targeted_discovery',('cached_probe','cached_extra','certified_negative','cached_peers'))):
+            for key,value in measures(obj(facts.get(field)),allowed).items():
+                if type(value) is int and value>=0:
+                    counts[metric][key]+=value
+        counts['search_gaps'].update(key for key in d.SEARCH_GAPS if key in obj(facts.get('search_gaps')))
+        if primary!='AUTOMATIC':
+            state=enum(facts.get('recording_state'),('accepted','supported','provisional','unresolved'))
+            counts['unresolved_recordings'][state+' / '+primary]+=1
+        counts['stage'][stage] += 1
+        counts['stage_by_reason'][stage+' / '+primary] += 1
+        counts['match_result'][result] += 1
+        counts['evidence'][coverage] += 1
+        settings = {**measures(policy,('IDENTIFY_ACOUSTID_MIN','IDENTIFY_DURATION_MS','IDENTIFY_GROUP_MS',
+                        'IDENTIFY_MARGIN','IDENTIFY_COVERAGE','IDENTIFY_CORROBORATION','IDENTIFY_LOCAL_SIMILARITY')),
+                    **switches(policy,('IDENTIFY_ACOUSTID','IDENTIFY_CATALOG','IDENTIFY_FILENAME_HINTS',
+                        'IDENTIFY_EXACT_BYTES','IDENTIFY_EXACT_PCM','IDENTIFY_FILENAME_REVIEW','IDENTIFY_SIDECARS',
+                        'IDENTIFY_REQUIRE_RECORDING','IDENTIFY_REQUIRE_EDITION','IDENTIFY_REQUIRE_POSITION',
+                        'IDENTIFY_SECTIONS','IDENTIFY_SECOND_PASS','IDENTIFY_LOCAL_ACOUSTIC')),
+                    'profile':enum(policy.get('IDENTIFY_PROFILE'),d.PROFILES),
+                    'search_effort':enum(policy.get('IDENTIFY_SEARCH_EFFORT'),('standard','thorough','exhaustive')),
+                    'musicbrainz':enum(policy.get('IDENTIFY_MUSICBRAINZ'),('standard','ids','suggest','off'))}
+        from .best_match import EXCEPTIONS, EDITION_CHECKS
+        candidates = seq(trace.get('candidates'))
+        from .registration_diagnostics import CHECKS
+        failed=obj(facts.get('registration'))
+        registration={}
+        if failed:
+            check=enum(failed.get('check'),(*CHECKS.values(),'other'))
+            counts['registration'][check]+=1
+            registration=dict(check=check,**switches(failed,('best_match','remaster')),
+                **measures(failed,('peers','shared_peers','disc','position')),
+                **{k:self.public(k,failed.get(k)) for k in ('recording','release','track')})
+        from .album_support import REMASTER_CHECKS, REMASTER_REJECTIONS
+        def witness(item):
+            rival=obj(item.get('rival'))
+            return dict(job=self.token('job',item['job']) if isinstance(item.get('job'),str) else None,
+                track=self.public('track',item.get('track')),recording=self.public('recording',item.get('recording')),
+                position=number(item.get('position')),focus=item.get('focus') is True,
+                rejection=enum(item.get('rejection'),(*REMASTER_REJECTIONS,'none')),
+                rival=dict(kind=enum(rival.get('kind'),('same_edition','outside_edition')),
+                    recording=self.public('recording',rival.get('recording')),
+                    **measures(rival,('position','track_delta','recording_delta')),
+                    **switches(rival,('credit_differs','title_differs','separated'))) if rival else {})
+        remaster_checks=[dict(edition=self.public('edition',r.get('edition')),
+            check=enum(r.get('check'),REMASTER_CHECKS),
+            rejected=measures(obj(r.get('rejected')),REMASTER_REJECTIONS),
+            details=[witness(v) for v in seq(r.get('details')) if isinstance(v,dict)],
+            **measures(r,('sources','peers','replayed')))
+            for r in seq(facts.get('remaster_checks')) if isinstance(r,dict)]
+        self.put('decision-analysis',dict(**ref,remaster_checks=remaster_checks,registration=registration,engine=number(engine),primary=primary,stage=stage,
+            edition_check=enum(trace.get('edition_check'),EDITION_CHECKS),
+            exceptions=[k for k in EXCEPTIONS if k in seq(facts.get('exceptions')) or k in seq(trace.get('exceptions'))],
+            blockers=guidance(primary,facts),
+            recording_state=enum(facts.get('recording_state'),('accepted','supported','provisional','unresolved')),
+            recording_hint=self.public('recording',facts.get('recording_hint')),
+            edition_state=enum(facts.get('edition_state'),('explicit','accepted','inferred','unresolved')),
+            manifest_recovery=enum(facts.get('manifest_recovery'),('attempted','recovered','exhausted')),
+            search_stop=enum(facts.get('search_stop'),('unproductive_window','effort_limit','provider_wait',
+                'fallback_limit','sparse_limit','incomplete','accepted','no_candidates','unresolved')),
+            copy_comparison=self.copy_evidence(obj(facts.get('copy_comparison'))),
+            evidence=coverage,attempt_settings=settings,match_result=result,
+            supported_recording=self.public('recording',trace.get('recording')),
+            certification_stop=enum(trace.get('stop'),('coverage_or_discovery','release_certificates')),
+            candidate_count=len(candidates) if trace else None,
+            **switches(gates,('best_match_selected',)),
+            gate_option=self.option(option) if option else None,
+            assessment={k:enum(assessment.get(k),STATES) for k in AXES},
+            path=switches(obj(source.get('filename')),('conflicts',)),
+            identifiers=switches(obj(source.get('identifiers')),('invalid',)),
+            disc=switches(obj(source.get('disc_evidence')),('incomplete','skipped')),
+            context=switches(group,('incomplete','conflicts','context_limited')),
+            assignment={**measures(report,('rank','coverage','margin','separation','distinct_separation',
+                                          'collisions','order_breaks')),
+                        **switches(report,('isolated','incomplete','tied','competing','country_resolved')),
+                        'focus_track':self.public('track',report.get('focus'))}))
+        steps = CANDIDATE_BLOCKS + ('invalid_identifiers','release_date','missing_placement',
+            'missing_metadata','identifier_values','artist_credit','missing_timing','missing_report',
+            'version','identifiers','title_or_artist','audio_or_timing','rival_recording',
+            'edition_support_or_policy','filename_policy','source_differences','position',
+            'corroboration','contender','proposed','lower_preference','shorter_layout','edition_tie')
+        for item in map(obj,candidates):
+            step = enum(item.get('step'),steps)
+            counts['candidate_steps'][step] += 1
+            check=enum(item.get('audio_check'),AUDIO_CHECKS)
+            if 'audio_check' in item:
+                counts['audio_checks'][check]+=1
+            self.put('match-candidates',dict(**ref,step=step,audio_check=check,next_check=next_check(step,check,item),
+                album_support=enum(item.get('album_support'),('live','score')),
+                **switches(item,('numbered_album','paired_slot','catalog_timing','adjacent_isrc','remaster_family','score_release_timing','same_position','shared_slot',
+                                 'retained_exact_slot','credit_order','compatible_total','equivalent_numbering',
+                                 'extended_timing','established_edition','flattened','explicit_priority','label_exception',
+                                 'structured_score_credit','album_rival_excluded','reused_isrc','expanded_layout')),
+                blocking_rival=self.public('recording',item.get('blocking_rival')),
+                rival_isrc=enum(item.get('rival_isrc'),('Missing','Unclaimed','Disjoint','Exact','Overlapping','Invalid')),
+                **measures(item,('acoustic_hits','duration_limit_ms','release_delta_ms','rival_delta_ms',
+                                 'rival_slots','timed_slots','nearest_slot_ms')),
+                **{k:self.public(k,item.get(k)) for k in ('recording','edition','track')},
+                **measures(item,('disc','position','timing_ms','peers','copies','disputed','shifted','tied_rows')),
+                **switches(item,('direct','occupied','established','assigned','excluded','adjacent_correction')),
+                slot=enum(item.get('slot'),('unopposed','contested','incompatible')),
+                different=[k for k in d.FIELDS if k in seq(item.get('different'))],
+                acoustic=enum(item.get('acoustic'),('Shared','Dominant','Unique','Conflicting','Unavailable')),
+                preference=enum(item.get('preference'),PREFERENCES+('equivalent placement',))))
+
     def observation(self, ref, facts):
         fields = obj(facts.get('fields'))
         from .edition_comparison import AXES, STATES, CLASSES
@@ -273,11 +583,23 @@ class Writer:
         if self.options['albums']:
             for report in seq(facts.get('album')):
                 entry = obj(report)
-                self.put('albums',{**ref,'edition':self.public('edition',entry.get('release')),
+                from .best_match import COPY_CHECKS
+                collisions = [dict(claimants=[dict(job=self.token('job',v['job']),
+                        check=enum(v.get('check'),COPY_CHECKS),**measures(v,('delta_ms','relative_ms')))
+                        for v in seq(c.get('claimants')) if isinstance(v,dict) and isinstance(v.get('job'),str)],
+                    kind=enum(c.get('kind'),('copies','disputed')),
+                    jobs=[self.token('job',key) for key in seq(c.get('jobs')) if isinstance(key,str) and key],
+                    **measures(c,('disc','position'))) for c in map(obj,seq(entry.get('collision_evidence')))]
+                for collision in collisions:
+                    if not collision['claimants']:
+                        del collision['claimants']
+                self.put('albums',{**ref,'collision_evidence':collisions,'edition':self.public('edition',entry.get('release')),
                     **measures(entry,('rank','coverage','margin','separation','matched','provisional_count','potential_positions','potential_coverage','collisions','order_breaks')),
                     **switches(entry,('tied','competing','incomplete','isolated','missing_tagged_track'))})
         if self.options['detail']:
             self.put('identifiers',{**ref,'source':'tags','isrc':self.codes(fields.get('isrc'))})
+            blockers = {v for entry in seq(obj(facts.get('match_trace')).get('candidates'))
+                        if isinstance(v := obj(entry).get('blocking_rival'), str)}
             for mid, score in obj(facts.get('acoustic')).items():
                 hit = obj(obj(recording_proof.get('rows')).get(mid)) or obj(obj(recording_proof.get('untimed_metadata')).get(mid))
                 measurement = obj(obj(recording_proof.get('duration_observations')).get(mid))
@@ -285,6 +607,10 @@ class Writer:
                 variant=obj(obj(recording_proof.get('variants')).get(mid))
                 timing=obj(measurement.get('reconciliation'))
                 self.put('recordings',{**ref,'recording':self.public('recording',mid),'score':number(score),
+                    'rival_decision':enum(obj(facts.get('rival_decisions')).get(mid) or
+                        ('different_slot_code_timing' if hit.get('slot_excluded') else
+                         'blocking' if mid in blockers else None),
+                        ('different_slot_code_timing','outside_selected_release','blocking')),
                     'variant':dict(status=enum(variant.get('status'),('observed','conflict','unavailable','delayed')),
                         **measures(variant,('remixer_count','recording_ms')),**switches(variant,('credit_matches',)),
                         related=[dict(recording=self.public('recording',v.get('recording')),kind=enum(v.get('kind'),VARIANT_TYPES))
@@ -323,8 +649,11 @@ class Writer:
                     'original_title_relation':enum(hit.get('original_title_match'),('same','different','version difference')),
                     'music':self.music(hit)})
         checks = obj(facts.get('checks'))
+        stage = enum(obj(facts.get('replay')).get('stage'),
+                     ('upstream','prerequisite','profile','passed','downstream'))
         requirements = switches(obj(facts.get('requirements')),d.FLAGS+(
             'context_limited','incomplete','second_pass','profile_evaluated','album_compared',
+            'invalid_barcode','invalid_label','invalid_catalognumber','invalid_isrc',
             'source_conflict','acoustic_resolved','acoustic_over_budget','acoustic_catalog_conflict','acoustic_delayed'))
         from .album_consensus import NEIGHBOR_REASONS
         from .edition_evidence import MANIFEST_FIELDS, ASSIGNMENT_FIELDS
@@ -352,7 +681,8 @@ class Writer:
                      for p in map(obj,seq(proof.get('neighbors')))] if self.options['albums'] else []
         from .identification_evidence import AXES, STATES as AXIS_STATES, SCOPES
         dimensions = obj(facts.get('evidence_dimensions'))
-        return dict(evidence_dimensions=dict(
+        from .provider_report import safe
+        return dict(provider_evidence=safe(facts.get('provider_evidence')),evidence_dimensions=dict(
             states={k:enum(obj(dimensions.get('states')).get(k),AXIS_STATES) for k in AXES},
             scopes=[v for v in seq(dimensions.get('scopes')) if v in SCOPES],
             recording_basis=enum(dimensions.get('recording_basis'),('comparison','audio','claim','unknown')),
@@ -383,17 +713,25 @@ class Writer:
                 purpose=enum(recording_proof.get('purpose'),('placement','advisory')),
                 **measures(obj(recording_proof.get('metrics')),('expected','timed','recovered','missing','browse_pages','cache_inputs')),
                 **switches(recording_proof,('complete','cache_unbound','delayed','over_budget'))),
-            positive_comparisons=measures(obj(facts.get('positive_comparisons')),('reused','built','not_reused','reused_bytes','uncertified','not_stored','required','covered','unresolved','certified_excluded','live')),
-            frontier_work=measures(obj(facts.get('frontier_work')),('defective','searchable','tracklist_shape','invalid_manifest','missing_release')),
+            album_search={**measures(obj(facts.get('album_search')),('matching_editions','recordings','positions','flattened_candidates')),
+                          **switches(obj(facts.get('album_search')),('unique_recording','decisive'))},
+            **switches(obj(facts.get('positive_comparisons')),('effort_reached',)),
+            search_effort=enum(obj(facts.get('positive_comparisons')).get('effort'),('standard','thorough','exhaustive')),
+            positive_comparisons=measures(obj(facts.get('positive_comparisons')),('allowance','cache_only','reused','built','not_reused','reused_bytes','uncertified','not_stored','required','covered','unresolved','certified_excluded','live',
+                'new_comparisons','repeated_comparisons','cache_rechecked','charged','extension','new_hypotheses','viable_hypotheses',
+                'expired_cache','changed_manifest','changed_request','missing_projection','changed_inputs',
+                'rejected_projection','changed_peers','changed_membership','changed_source','changed_policy','changed_acoustic')),
+            frontier_work=measures(obj(facts.get('frontier_work')),('defective','searchable',
+                'remaining_supported','remaining_layout_match','remaining_layout_conflict','tracklist_shape','invalid_manifest','missing_release')),
             frontier_defects=[dict(edition=self.public('edition',rid),reason=reason)
                               for rid,reason in obj(facts.get('frontier_defects')).items()
                               if reason in ('tracklist_shape','invalid_manifest','missing_release')] if self.options['albums'] else [],
-            targeted_discovery=measures(obj(facts.get('targeted_discovery')),('cached_probe','cached_extra','certified_negative')),
+            targeted_discovery=measures(obj(facts.get('targeted_discovery')),('cached_probe','cached_extra','certified_negative','cached_peers')),
             membership_reuse=measures(obj(facts.get('membership_reuse')),('hits','built','releases_reused','pages_reused','invalidated','uncertified')),
             sparse_discovery=measures(obj(facts.get('sparse_discovery')), SPARSE_FIELDS),
             evidence_graph=measures(obj(facts.get('evidence_graph')),('recording','edition','position','observations','links','recording_unresolved','edition_unresolved','position_unresolved')),
             fallback=measures(obj(facts.get('fallback')),('available','shown','supported','conflicting','filtered','requested','compared','capped','unexamined','excluded_barcode','excluded_group','provisional','offset','window','replayed',
-                'scanned','ordered','remaining','pending_fresh','replay_omitted','excluded_slot_recording','excluded_track','excluded_membership','frontier_compared','frontier_remaining','frontier_live_omitted','frontier_new','frontier_reused_excluded','frontier_certified_excluded','frontier_live_compared','frontier_reused_compared')), provider=provider, requirements=requirements, missing_fields=[k for k in d.FIELDS if k in seq(facts.get('missing_fields'))],
+                'scanned','ordered','remaining','pending_fresh','replay_omitted','excluded_slot_recording','excluded_track','excluded_membership','frontier_compared','frontier_remaining','frontier_live_omitted','frontier_new','frontier_reused_excluded','frontier_certified_excluded','frontier_live_compared','frontier_reused_compared')), provider=provider, decision_stage=stage, requirements=requirements, missing_fields=[k for k in d.FIELDS if k in seq(facts.get('missing_fields'))],
             limits=measures(obj(facts.get('policy')),('families','coverage','lead','tolerance')),
             checks={k:[v for v in seq(checks.get(k)) if isinstance(v,str) and v in d.CODES]
                     for k in ('failed','additional','waiting','missing','advisory')},
@@ -424,6 +762,84 @@ class Writer:
                 basis=enum(basis,('disjoint','timing','album','slot_disjoint','slot_mixed')),
                 dependencies=[self.token('job',k) for k in seq(parents)] if self.options['albums'] else [])
 
+    def processing(self, jobs, started, filters, include_auto):
+        from .models import Attempt
+        from django.db.models import Q
+        from django.db.models.fields.json import KT
+        from django.db.models.functions import Coalesce
+        for name in ('processing-jobs','processing-attempts'):
+            self.files[name] = self.stack.enter_context(TemporaryFile())
+        counts = {key:Counter() for key in ('state','step','blocked','attempt_class','first_outcome')}
+        # Do not fetch full analysis, paths or provider bodies. Tags require explicit opt-in.
+        base = 'result__analysis__album_context__'
+        cols = {name:F(base+name) for name in ('search_gaps','frontier_work','sparse_discovery')}
+        if self.options['metadata']:
+            cols['music_tags'] = F('result__analysis__tags')
+        query = jobs.filter(created_at__lte=started,state__in=('queued','running','blocked','failed'))
+        if not include_auto:
+            query = query.filter(Q(identificationoutcome__isnull=True) | Q(identificationoutcome__route='Review'))
+        query = query.only('id','kind','state','step','progress','attempts','created_at').annotate(
+            first_route=F('identificationoutcome__route'),
+            first_engine=F('identificationoutcome__diagnostic_engine'),
+            first_profile=F('identificationoutcome__profile'),
+            saved_engine=F(base+'engine'), saved_profile=Coalesce(KT(base+'profile'),
+                KT('result__identification_policy__IDENTIFY_PROFILE')),
+            contention=F('result__album_contention'), frontier=F('result__frontier_search'),
+            provider_retries=F('result__provider_retries'), **cols)
+        for batch in batches(query, size=32):
+            totals = search_metrics.totals([row.pk for row in batch], self.cutoff)
+            refs = {}
+            links=self.source_refs([row.pk for row in batch])
+            for row in batch:
+                engine = row.saved_engine if row.saved_engine is not None else row.first_engine
+                profile = enum(row.saved_profile or row.first_profile,d.PROFILES)
+                if (filters.get('engine') and str(engine)!=str(filters['engine']) or
+                        filters.get('profile') and profile!=filters['profile']):
+                    continue
+                ref = refs[row.pk] = self.token('job',row.pk)
+                step = enum(row.step,PROCESSING_STEPS)
+                outcome = ('missing' if row.first_route is None else
+                           'review' if row.first_route=='Review' else 'automatic')
+                counts['state'][row.state] += 1
+                counts['step'][step] += 1
+                counts['first_outcome'][outcome] += 1
+                if row.state=='blocked':
+                    counts['blocked'][step] += 1
+                busy = obj(row.contention)
+                self.put('processing-jobs',dict(job=ref,**({'stable_source':links[row.pk]} if row.pk in links else {}),search_totals=totals.get(row.pk),source=row.kind,source_day=event_day(row.created_at),
+                    state=row.state,step=step,progress=row.progress,attempt_count=row.attempts,
+                    first_outcome=outcome,engine=number(engine),profile=profile,
+                    music=self.music(obj(getattr(row,'music_tags',None))),
+                    contention=dict(reason=enum(busy.get('reason'),('source_changed','busy','inputs_changed','evidence_changed')),
+                                    **measures(busy,('count','delay_seconds','attempt','yields'))),
+                    provider_retries=number(row.provider_retries),
+                    search_gaps=measures(obj(row.search_gaps),d.SEARCH_GAPS),
+                    sparse_discovery=measures(obj(row.sparse_discovery),SPARSE_FIELDS),
+                    frontier_work=measures(obj(row.frontier_work),('searchable','defective','invalid_manifest','missing_release','tracklist_shape')),
+                    search_effort=enum(obj(row.frontier).get('effort'),('standard','thorough','exhaustive')),
+                    frontier=measures(obj(row.frontier),('spent','windows','scope_changes','covered','required','defective','searchable'))))
+            from .models import Event
+            from .identification_failures import project
+            failures = {(pk,v['attempt']):v for pk,data in Event.objects.filter(
+                job_id__in=refs,kind='identification_exception',created_at__lte=started
+                ).values_list('job_id','data').iterator() if 'attempt' in (v:=project(data))}
+            attempts = Attempt.objects.filter(job_id__in=refs.keys(),started_at__lte=started).defer('token')
+            for history in batches(attempts):
+                for attempt in history:
+                    category = attempt_class(attempt)
+                    failure = failures.get((attempt.job_id,attempt.number))
+                    if category=='unknown' and failure:
+                        category = {'TimeoutError':'Timeout','ConnectionError':'Connection error',
+                                    'PermissionError':'Permission denied','FileNotFoundError':'Missing file',
+                                    'OSError':'Other I/O error'}.get(failure.get('exception'),'unknown')
+                    counts['attempt_class'][category] += 1
+                    self.put('processing-attempts',dict(job=refs[attempt.job_id],number=attempt.number,
+                        day=event_day(attempt.started_at),category=category,
+                        failure=failure,
+                        outcome=enum(attempt.outcome,('queued','running','blocked','failed','succeeded','review',
+                            'interrupted','album_busy','album_wait','provider_wait','search_wait','superseded','cancelled'))))
+        return counts
+
     def outcomes(self, query):
         from django.db.models import Q
         from .identity_progress import projected_outcome
@@ -431,13 +847,17 @@ class Writer:
         if not self.options['detail']:
             query = query.defer('gates')
         for batch in batches(query.annotate(source_kind=F('job__kind'),latest=projected_outcome('job__identityprogress__'),
-                                            current_job_state=F('job__state'))):
+                                            current_job_state=F('job__state')), size=32):
             # Both reads are ordered by source job. Consume one group directly
             # into the outcomes spool before advancing the history cursor.
+            totals = search_metrics.totals([first.pk for first in batch], self.cutoff)
+            links=self.source_refs([first.pk for first in batch])
             history = self.placement_history(batch)
             job, events = next(history, (None, ()))
             for first in batch:
                 ref = dict(job=self.token('job',first.pk),observation='first')
+                if first.pk in links:
+                    ref['stable_source']=links[first.pk]
                 facts = obj(first.diagnostic)
                 automatic = first.route != 'Review'
                 self.initial['automatic' if automatic else 'review'] += 1
@@ -450,7 +870,9 @@ class Writer:
                 self.engines[str(first.diagnostic_engine or 'unknown')] += 1
                 code = first.diagnostic_code or (
                     'AUTOMATIC' if automatic else d.HISTORICAL_FIRST_CODES.get(first.reason,'OTHER'))
-                self.put('outcomes',{**ref,'source':first.source_kind,'date':event_day(first.created_at),
+                if self.analysis_counts:
+                    self.analysis(ref,facts,enum(code,d.CODES),first.diagnostic_engine,first.gates)
+                self.put('outcomes',{**ref,'search_totals':totals.get(first.pk),'source':first.source_kind,'date':event_day(first.created_at),
                     'source_day':first.source_day.isoformat(),
                     'automatic':automatic,'primary':enum(code,d.CODES),'engine':first.diagnostic_engine,
                     'profile':enum(first.profile,d.PROFILES),'revised':first.revised,'missing_mask':first.missing,
@@ -497,10 +919,10 @@ class Writer:
             return leaders, labels
         targets = {pk:self.exact(lead) for pk,lead in leads.items()
                    if self.options['metadata'] and lead and not obj(lead.get('text'))}
-        previous = winner = None
+        previous = winner = first_fit = None
         for rid, pk, score, best, data in candidate_stream(list(cases), self.option_fields+CHECK_FIELDS):
             if rid != previous:
-                previous, winner, rank = rid, None, 0
+                previous, winner, rank, first_fit = rid, None, 0, None
             item = obj(data)
             ref = refs[rid]
             original = (not item.get('manual_lookup') and item.get('method') not in ('manual_local','manual_catalog')
@@ -519,8 +941,20 @@ class Writer:
                     labels[rid] = music
                 elif labels[rid] != music:
                     labels[rid] = None
+            total = number(item.get('source_track_total'))
+            fit = bool(total and total in (item.get('track_count'),item.get('album_track_count'))
+                       and not item.get('totals_conflict'))
+            slot = (obj(item.get('provider_link')).get('recording_id') or item.get('recording_id')
+                    or item.get('evidence_recording_id'), item.get('disc'), item.get('position'), total)
+            if original and rank==1 and first_fit is None:
+                first_fit = slot if item.get('totals_conflict') and all(slot) else False
+            better_fit = bool(original and rank>1 and first_fit==slot and fit and item.get('title_relation')=='same'
+                              and number(item.get('duration_delta_ms')) is not None
+                              and not any(item.get(k) for k in ('outside_tolerance','version_conflict',
+                                  'recording_conflict','id_conflict','code_conflict','placement_conflict')))
             token = self.token('candidate',pk)
             self.put('candidates',{**ref,'id':token,'rank':rank if original else None,'checks':d.checks(item),
+                **({'better_fit':better_fit} if self.analysis_counts else {}),
                 **self.option(item),'score':number(score)})
             self.put('identifiers',{**ref,'source':'candidate','id':token,
                 'isrc':self.codes(obj(item.get('identifier_values')).get('isrc')),
@@ -531,6 +965,7 @@ class Writer:
     def reviews(self, query):
         from .models import Job
         for batch in batches(query.annotate(source_kind=F('job__kind')), size=32):
+            totals = search_metrics.totals([case.job_id for case in batch], self.cutoff)
             cases = {case.pk:case for case in batch}
             refs = {case.pk:dict(job=self.token('job',case.job_id),review=self.token('case',case.pk),
                                 observation='review') for case in batch}
@@ -547,6 +982,10 @@ class Writer:
                         case.diagnostic = inferred['diagnostic']
                         case.diagnostic_engine = inferred['diagnostic_engine']
                         case.provenance = 'linked_pending_analysis'
+            links=self.source_refs([case.job_id for case in batch])
+            for case in batch:
+                if case.job_id in links:
+                    refs[case.pk]['stable_source']=links[case.job_id]
             leads = {case.pk:obj(obj(case.diagnostic).get('lead')) for case in batch}
             leaders, labels = self.candidates(cases, refs, leads)
             for case in batch:
@@ -563,7 +1002,9 @@ class Writer:
                 lead = leads[case.pk]
                 if labels.get(case.pk):
                     lead = {**lead,'text':labels[case.pk]}
-                self.put('reviews',{**ref,'source':case.source_kind,'engine':case.diagnostic_engine,'primary':code,
+                if self.analysis_counts:
+                    self.analysis(ref,facts,code,case.diagnostic_engine)
+                self.put('reviews',{**ref,'search_totals':totals.get(case.job_id),'source':case.source_kind,'engine':case.diagnostic_engine,'primary':code,
                     'purpose':purpose,'profile':enum(facts.get('profile'),d.PROFILES),'provenance':case.provenance,
                     'date':event_day(case.created_at),'source_day':case.source_day.isoformat(),
                     'lead':self.option(lead) if lead and self.options['detail'] else None,
@@ -577,6 +1018,13 @@ class Writer:
         from django.db.models.fields.json import KT
         from django.db.models.functions import Cast
         from .reviews import original_rank
+        from .models import Event
+        # A queued approval isn't a completed correction. Join only the
+        # worker's resolution for the same review and job.
+        resolved={(job,review):track for job,review,track in Event.objects.filter(
+            job_id__in={c.job_id for c in cases.values()},kind='placement_resolved',
+            created_at__lte=self.cutoff).values_list('job_id','data__review','data__track')
+            if isinstance(review,str) and isinstance(track,str)}
         detail = self.options['detail']
         rows = ReviewDecision.objects.filter(review_id__in=list(cases)).defer('decision').annotate(
             info=projection('event',EVENT_FIELDS),
@@ -593,7 +1041,7 @@ class Writer:
             rid = event.review_id
             info = obj(event.info)
             selected = obj(event.choice)
-            action = enum(info.get('action'),('approve','dismiss','retry','reconsider','automatic_reconsider',
+            action = enum(info.get('action'),('return_to_review','approve','dismiss','retry','reconsider','automatic_reconsider',
                                              'playback_only','manual','group_approve','approve_group','queue_retry','retry_outcome'))
             label = enum(info.get('original_rank'),d.RANK_LABELS)
             estimate = None
@@ -613,7 +1061,17 @@ class Writer:
                 self.manual[label] += 1
                 if estimate:
                     self.estimated_ranks[estimate] += 1
-            self.put('decisions',{**refs[rid],'action':action,'human':bool(event.actor_id),
+            correction={}
+            if action=='return_to_review':
+                old=info.get('track')
+                new=resolved.get((cases[rid].job_id,str(rid)))
+                correction=dict(prior_best_match_job=self.token('job',info.get('prior_best_match')),
+                    prior_track=self.token('local',old),resolution_track=self.token('local',new),
+                    resolution='unknown' if not old or not new else 'restored' if old==new else 'changed')
+                self.manual['return_'+correction['resolution']]+=1
+            if action=='approve' and obj(info.get('edition_reconciliation')):
+                correction['edition_reconciliation']=True
+            self.put('decisions',{**refs[rid],**correction,'action':action,'human':bool(event.actor_id),
                 'date':event_day(event.created_at),'comparison':label,
                 'estimated_comparison':estimate,
                 'event':self.token('decision',event.pk),
@@ -634,7 +1092,7 @@ class Writer:
                 'selected':self.option(selected) if detail and selected else None})
 
 
-def archive(first, cases, filters, scope, kind, params, *, selection_current=None):
+def archive(first, cases, filters, scope, kind, params, *, selection_current=None, source_jobs=None):
     started = timezone.now()
     from .configuration import effective
     from .storage_budget import release_connection
@@ -646,6 +1104,7 @@ def archive(first, cases, filters, scope, kind, params, *, selection_current=Non
                 **switches(config,('IDENTIFY_ACOUSTID','IDENTIFY_CATALOG','IDENTIFY_FILENAME_HINTS',
                                    'IDENTIFY_EXACT_BYTES','IDENTIFY_EXACT_PCM','IDENTIFY_FILENAME_REVIEW')),
                 'profile':enum(config.get('IDENTIFY_PROFILE'),d.PROFILES),
+                'search_effort':enum(config.get('IDENTIFY_SEARCH_EFFORT'),('standard','thorough','exhaustive')),
                 'musicbrainz':enum(config.get('IDENTIFY_MUSICBRAINZ'),('standard','ids','suggest','off'))}
     try:
         version = (Path(__file__).resolve().parents[2]/'VERSION').read_text(encoding='ascii').strip()
@@ -662,12 +1121,19 @@ def archive(first, cases, filters, scope, kind, params, *, selection_current=Non
     try:
         with ExitStack() as stack:
             writer = Writer(stack,params)
+            writer.cutoff = started
             source_day = TruncDate('job__created_at', tzinfo=zone)
+            processing_counts = population_counts = None
             selected = filters.get('selected_count') if scope == 'selected' else None
             try:
                 if scope == 'selected' and (not selected or not selection_current
                         or not selection_current(writer.options['detail'])):
                     return changed()
+                if scope=='all' and source_jobs is not None and writer.analysis_counts:
+                    processing_counts = writer.processing(source_jobs, started, filters, 'success' in params)
+                    if 'success' in params:
+                        from .diagnostic_population import population
+                        population_counts = population(writer,source_jobs,started,filters)
                 writer.outcomes(first.filter(created_at__lte=started).annotate(source_day=source_day))
                 writer.reviews(cases.filter(created_at__lte=started).annotate(source_day=source_day))
                 if scope == 'selected' and writer.counts['reviews'] != selected:
@@ -715,10 +1181,26 @@ def archive(first, cases, filters, scope, kind, params, *, selection_current=Non
                 latest_status_by_job_state=writer.latest_job_states, first_engines=writer.engines,
                 review_factors=writer.factors,retry_events_by_engine_outcome=writer.retry_outcomes,
                 first_automatic_percent=round(100*success/total,2) if scope=='all' and 'success' in params and total else None)
+            if writer.analysis_counts:
+                from . import cover_metrics
+                summary['cover_delivery']=cover_metrics.snapshot()
+                manifest['decision_analysis_schema'] = 1
+                manifest['notes'].append('Discovery totals count observations including shared cache reuse. They are not network call counts. Search gaps can overlap.')
+                summary['decision_analysis'] = writer.analysis_counts
+                if processing_counts is not None:
+                    manifest['processing_schema'] = 1
+                    summary['processing'] = processing_counts
+                    if population_counts is not None:
+                        summary['population'] = population_counts
+                        summary['provider_health'] = writer.provider_report
+                        if hasattr(writer,'artwork_counts'):
+                            summary['artwork_search']=writer.artwork_counts
             with ZipFile(target,'w',compression=ZIP_DEFLATED,compresslevel=4) as out:
                 for name, data in [('manifest',manifest),('summary',summary),('settings',settings),
                                    ('provider-summary',dict(observations=writer.providers))]:
                     out.writestr(name+'.json',json.dumps(data,indent=2,allow_nan=False))
+                if writer.analysis_counts:
+                    out.writestr('READ-ME.txt', ANALYSIS_GUIDE)
                 csv = ['population,category,count'] + [f'{group},{code},{count}' for group,rows in
                     [('records',summary['records']),('reviews',writer.causes),('purposes',writer.purposes),
                      ('approvals',writer.manual),
@@ -726,6 +1208,8 @@ def archive(first, cases, filters, scope, kind, params, *, selection_current=Non
                      ('first',writer.initial),('latest',writer.latest),('job_state',writer.job_states),
                      ('latest_job_state',writer.latest_job_states),('factors',writer.factors),('retry_events',writer.retry_outcomes)]
                     for code,count in sorted(rows.items())]
+                if population_counts:
+                    csv.extend(f'population,{k},{v}' for k,v in population_counts.items() if isinstance(v,int))
                 out.writestr('summary.csv','\r\n'.join(csv)+'\r\n')
                 for name, handle in writer.files.items():
                     handle.seek(0)

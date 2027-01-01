@@ -323,6 +323,17 @@ def inbox_url(request, *, focus=None, recount=False):
     return url
 
 
+def returned_sources():
+    """Recover the reviewed filename without exposing the private hold name."""
+    from django.db.models import F, TextField
+    from django.db.models.fields.json import KeyTextTransform
+    from django.db.models.functions import Cast
+    from .models import PlacementReturn
+    return PlacementReturn.objects.alias(source_id=Cast('location_id', TextField())).filter(
+        source_id=KeyTextTransform('source', 'review__job__result__manual_return'),
+        location__generation=F('generation'), location__asset_id=F('asset_id'))
+
+
 def inbox_listing(params):
     state = params.get('state', 'pending')
     if state not in STATES:
@@ -342,7 +353,10 @@ def inbox_listing(params):
     if kind:
         qs = qs.filter(review_purpose=kind)
     if query:
-        qs = qs.filter(job__location__relative_path__icontains=query)
+        from django.db.models import Q
+        returned = returned_sources().filter(location__relative_path__icontains=query)
+        qs = qs.filter(Q(job__location__relative_path__icontains=query) |
+                       Q(pk__in=returned.values('review_id')))
 
     # Folder view only rearranges the current slice. Keep its cursor unchanged.
     order = ('created_at', 'pk') if oldest else ('-created_at', 'pk')
@@ -419,7 +433,7 @@ def index(request):
     if state=='pending':
         qs = qs.annotate(topic_key=review_comparison.topic_expression())
     qs = qs.annotate(inbox_source_ok=inbox_source_condition()).select_related('job__location', 'held_location').only(
-        'state', 'created_at', 'updated_at', 'reason', 'held_location__present', 'job__state', 'job__kind',
+        'state', 'created_at', 'updated_at', 'reason', 'diagnostic_code', 'held_location__present', 'job__state', 'job__kind',
         'job__step', 'job__generation', 'job__signature', 'job__location__root',
         'job__location__relative_path', 'job__location__role', 'job__location__present',
         'job__location__generation', 'job__location__signature')
@@ -444,24 +458,33 @@ def index(request):
     counts = review_comparison.candidate_counts(
         ReviewCandidate.objects.filter(review_id__in=[row.pk for row in page]))
     bulk = request.user.is_staff and state == 'pending' and not control.review_sweeping
+    original_ids = [row.pk for row in page if row.diagnostic_code == 'MANUAL_RETURN']
+    originals = {item.review_id:item.location for item in returned_sources().filter(
+        review_id__in=original_ids).select_related('location').only(
+            'review_id','location__role','location__root','location__relative_path')}
     groups = {}
     eligible = 0
     for row in page:
         job = row.job
-        loc = job.location
+        loc = originals.get(row.pk, job.location)
         path = loc.relative_path if loc else ''
         folder, _, filename = path.rpartition('/')
         row.filename = filename or 'Path unavailable'
         row.folder = folder or ('Top level' if path else 'Location unavailable')
+        if row.diagnostic_code == 'MANUAL_RETURN' and row.pk not in originals:
+            row.filename = 'Returned audio'
+            row.folder = 'Protected review copy'
         row.signal=signals.get(row.pk)
         row.topic_label = review_comparison.TOPICS.get(getattr(row,'topic_key',''),'')
         row.candidate_counts = counts.get(row.pk, review_comparison.EMPTY_COUNTS)
         row.category = KINDS[row.review_purpose]
         stale = job.kind == 'adopt' and not row.inbox_source_ok
-        row.eligible = bulk and job.state == 'review' and row.inbox_source_ok
+        row.eligible = bulk and job.state == 'review' and row.inbox_source_ok and row.diagnostic_code != 'MANUAL_RETURN'
         eligible += int(row.eligible)
         if state == 'source_missing' or stale:
             row.source = 'Source missing or changed'
+        elif state == 'pending' and row.diagnostic_code == 'MANUAL_RETURN':
+            row.source = 'Manual hold · Choose a placement'
         elif row.held_location_id:
             row.source = 'Review hold recorded' if row.held_location.present else 'Hold marked missing'
         elif job.kind == 'adopt':
@@ -620,6 +643,12 @@ def detail(request,pk):
         return redirect(inbox_url(request, recount=True))
     all_records = review.reviewcandidate_set.all()
     choices = all_records
+    from .diagnostics import review_inputs
+    analysis,local,policy,review_attempt=review_inputs(review)
+    recording = None
+    if (review.state=='pending' and review.job.step=='identity_review'
+            and not review.job.result.get('manual_return')):
+        recording = review_comparison.recording_focus(all_records, analysis)
     search_added = Event.objects.filter(job=review.job,kind='review_search',
         data__review=str(review.pk),data__added__gt=0).exists() if review.review_purpose in ('identity','adopt') else False
     lookup=None
@@ -652,12 +681,19 @@ def detail(request,pk):
         search_url += '?' + urlencode(search_params)
     inspect_id = review_comparison.candidate_id(request.GET.get('inspect'))
     inspecting = inspect_id in available_picks
+    # Preselect only a supported recording on initial entry. Explicit
+    # searches, inspection and comparison slots can still span recordings.
+    if recording and recording['available'] and not lookup:
+        params['recording'] = 'all' if (request.GET.get('recording')=='all' or
+            recording.get('provisional') and request.GET.get('recording')!='suggested') else 'suggested'
     if inspecting:
         choices = review.reviewcandidate_set.filter(pk=inspect_id)
     else:
+        if params.get('recording')=='suggested':
+            choices = review_comparison.recording_rows(choices, recording['id'])
         choices = review_comparison.matching_records(choices, params)
     limited_lookup = lookup and (lookup.data.get('selected_candidate') or lookup.data.get('added'))
-    scoped = inspecting or bool(limited_lookup) or any(params.get(k) for k in (
+    scoped = inspecting or bool(limited_lookup) or params.get('recording')=='suggested' or any(params.get(k) for k in (
         'source', 'year', 'country', 'disc', 'position', 'records'))
     totals = review_comparison.candidate_counts(all_records).get(review.pk, review_comparison.EMPTY_COUNTS)
     matching = (review_comparison.candidate_counts(choices).get(review.pk, review_comparison.EMPTY_COUNTS)
@@ -681,12 +717,13 @@ def detail(request,pk):
         mapped.setdefault(external,set()).add(entity)
     edition_ids={next(iter(ids)) for ids in mapped.values() if len(ids)==1}
     existing=set(Edition.objects.filter(pk__in=edition_ids).values_list('pk',flat=True))
-    from .diagnostics import review_inputs
-    analysis,local,policy,review_attempt=review_inputs(review)
     group = analysis.get('album_context') or {}
     acoustic, competition = acoustid.saved_summary(analysis, policy)
     competition['rows'] = list(review_comparison.competition_rows(analysis, competition))
     for candidate in rows + picks:
+        candidate.supported_recording = recording and recording['id'] in (
+            candidate.evidence.get('recording_id'), candidate.evidence.get('evidence_recording_id'),
+            (candidate.evidence.get('provider_link') or {}).get('recording_id'))
         review_comparison.explain(candidate,analysis,acoustic['scores'])
         review_comparison.automatic_checks(candidate, analysis, competition)
         candidate.identification_summary = review_comparison.identification_summary(candidate, analysis)
@@ -699,8 +736,11 @@ def detail(request,pk):
         review.reviewcandidate_set.all(), targets + picks, analysis, acoustic['scores'])
     discogs_editions = {}
     discogs_ready = False
+    disc_lookup = None
     if request.user.is_staff and review.state == 'pending':
         from .provider_keys import status
+        from .disc_evidence import gnudb_id
+        disc_lookup = gnudb_id(analysis.get('disc_evidence'))
         discogs_ready = status('discogs')[0]
         for candidate in rows:
             rid = candidate.evidence.get('release_id')
@@ -733,16 +773,32 @@ def detail(request,pk):
             guidance.append(note)
     from .diagnostics import review_step
     controls = review_controls(request, review, stale, analysis)
+    returned = review.job.result.get('manual_return')
+    if (request.user.is_staff and not stale and not returned and review.state=='pending'
+            and review.job.step=='identity_review'):
+        from .extended_editions import for_review
+        controls['extension']=for_review(review,visible)
+    if review.state == 'pending' and isinstance(returned, dict) and returned.get('review') == str(review.pk):
+        previous = all_records.filter(evidence__local_track_id=returned['track']).order_by('pk').first()
+        controls.update(manual_return=returned, previous_placement=previous)
+        path = returned_sources().filter(review=review).values_list('location__relative_path', flat=True).first()
+        controls['filename'] = path.rpartition('/')[2] if path else 'Returned audio'
+        if request.user.is_staff:
+            note = review.reviewdecision_set.filter(decision__action='return_to_review').values_list(
+                'decision__reason', flat=True).first()
+            controls['return_note'] = safe_display(note) if note else ''
     try:
         suggested_release = str(uuid.UUID(request.GET.get('suggest_release', '')[:64]))
     except ValueError:
         suggested_release = ''
     return render(request,'native/review.html',{'review':review,'review_step':review_step(review),'suggested_release':suggested_release,'guidance':guidance,'competition':competition,'candidates':candidates,'lookup':lookup,'stale':stale,
         'search_url': search_url, 'candidate_totals': totals, 'matching_counts': matching,
+        'recording_focus':recording,
         'review_attempt':review_attempt, 'review_category':KINDS[review.review_purpose],
         'candidate_scope': scoped, 'browse': params, 'search_added':search_added, 'picks': picks, 'inspecting': inspecting,
         'pair_fields': list(review_comparison.pair_fields(*picks)) if len(picks) == 2 else [],
         **navigation, 'inbox':request.GET.get('inbox',''), 'inbox_url':inbox_url(request, focus=pk),
+        'gnudb_id':disc_lookup, 'discogs_barcode':identity.first(visible,'barcode') if len(visible.get('barcode',[]))==1 else '',
         'discogs_artist':discogs_artist,'discogs_ready':discogs_ready, 'discogs_slots':('first','second'), 'discogs_editions':discogs_editions,
         'prefill':{k:identity.first(visible,k)
                    for k in ('artist','album','albumartist','title','date','discnumber','tracknumber')},
@@ -964,6 +1020,8 @@ def decide(request,pk):
         if not staff_current(request.user,config):
             return conflict('Access, settings or restore status changed. Reopen the review.')
         if action in ('retry','dismiss'):
+            if job.result.get('manual_return'):
+                return conflict('Choose a placement explicitly for a song returned by staff.')
             if not sources_locked([row],{row.pk:observed}):
                 return missing(config,request)
             retry_or_dismiss(request.user,row,job,action,request.POST.get('reason','').strip()[:1000])
@@ -1061,7 +1119,7 @@ def retry_or_dismiss(actor, review, job, action, reason='', batch=None, *, recon
             job.result['prior_disc']={'sha256':prior['sha256'],'disc':prior['disc_evidence']}
         job.result = {k:v for k,v in job.result.items() if k not in ('analysis','manual_playback_only','automatic_playback_only','identification_policy')}
         if (reconsider and prior.get('version')==2 and
-                (prior.get('album_context') or {}).get('engine') in (36,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71)):
+                (prior.get('album_context') or {}).get('engine') in (36,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83)):
             from .section_audio import measurements
             job.result['analysis']={key:value for key,value in prior.items()
                 if key not in ('album_context','acoustid','sections','section_attempts')}
@@ -1074,7 +1132,7 @@ def retry_or_dismiss(actor, review, job, action, reason='', batch=None, *, recon
         resume=(prior.get('album_context') or {}).get('membership_resume')
         if isinstance(resume,dict):
             job.result['membership_resume']=resume
-        for key in ('album_wait','provider_retries','frontier_retries','frontier_search'):
+        for key in ('album_wait','provider_retries','waiting_provider','provider_poll','provider_deadline','frontier_retries','frontier_search'):
             job.result.pop(key,None)
         job.state, job.step = 'queued', 'review_retry'
         job.finished_at = None
@@ -1128,6 +1186,8 @@ def bulk(request):
                 .select_related('job__location','held_location').order_by('job_id'))
     if len({r.job_id for r in rows}) != len(ids):
         return selection_conflict('A selected case changed. Refresh Reviews before continuing.')
+    if any(r.job.result.get('manual_return') for r in rows):
+        return selection_conflict('Open songs returned by staff individually to confirm a placement.')
     versions = [version(r,r.job) for r in rows]
     if not token:
         token = signing.dumps({'versions':versions,'action':action}, salt=salt, compress=True)

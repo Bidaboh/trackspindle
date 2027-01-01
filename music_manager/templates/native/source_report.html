@@ -83,6 +83,7 @@
           <td>{% if row.track %}
             {% if row.state == 'conflict' or row.versions > 1 %}<div><a href="{% url 'duplicate' row.track.pk %}">Compare versions</a></div>{% endif %}
             <a href="{% url 'catalog' %}?track={{ row.track.pk }}">Audio locations</a>
+            {% if user.is_staff and row.location %}<div><a href="{% url 'return-review' row.track.pk %}?location={{ row.location.pk }}">Send back to review</a></div>{% endif %}
           {% else %}—{% endif %}</td>
         </tr>
       {% empty %}<tr><td colspan="4">No tracks in this group.</td></tr>{% endfor %}

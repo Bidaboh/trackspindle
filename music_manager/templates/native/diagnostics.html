@@ -60,7 +60,7 @@
       </section>
       <section class="detail-panel"><h2>Engine and profile</h2>
         <div class="table-responsive"><table class="table table-sm"><thead><tr><th>Engine</th><th>Profile</th><th>Decisions</th><th>Review rate</th></tr></thead>
-          <tbody>{% for row in engines %}<tr><td>{{ row.diagnostic_engine|default:"Unknown" }}</td><td>{{ row.profile }}</td><td>{{ row.n }}</td><td>{{ row.rate }}</td></tr>{% empty %}<tr><td colspan="4">No first decisions yet.</td></tr>{% endfor %}</tbody></table></div>
+          <tbody>{% for row in engines %}<tr><td>{{ row.diagnostic_engine|default:"Unknown" }}</td><td>{% if row.profile == 'best_match' %}Best match{% else %}{{ row.profile }}{% endif %}</td><td>{{ row.n }}</td><td>{{ row.rate }}</td></tr>{% empty %}<tr><td colspan="4">No first decisions yet.</td></tr>{% endfor %}</tbody></table></div>
         <p class="detail-help">Different engines may have processed different files.</p>
       </section>
     </div>
@@ -86,6 +86,7 @@
         <input type="hidden" name="timezone" value="{{ zone }}"><input type="hidden" name="kind" value="{{ purpose|default:'both' }}">
         <input type="hidden" name="detail" value="1"><input type="hidden" name="albums" value="1"><input type="hidden" name="history" value="1">
         <input type="hidden" name="cause" value="{{ cause }}">
+        <label><input type="checkbox" name="analysis"> Include decision analysis</label>
         <button class="dashboard-button dashboard-button-small" name="scope" value="filtered">Export all {{ matching }} matching reviews (redacted)</button>
       </form>
       <form id="diagnostic-selection" method="post" data-limit="{{ size }}" action="{% url 'identification-export' %}">{% csrf_token %}
@@ -103,7 +104,7 @@
             <td>{{ case.diagnostic_engine|default:"Unknown" }}</td><td>{{ case.purpose_label }}</td><td class="text-break">{{ case.reason|truncatechars:180 }}</td>
           </tr>{% endfor %}</tbody>
         </table></div>
-        <div data-actions><button class="dashboard-button dashboard-button-small">Export selected diagnostics (redacted)</button>
+        <div data-actions><label><input type="checkbox" name="analysis"> Include decision analysis</label> <button class="dashboard-button dashboard-button-small">Export selected diagnostics (redacted)</button>
         <button hidden type="button" class="dashboard-button dashboard-button-small" data-clear>Clear selection</button></div>
       </form>
       <nav class="d-flex gap-3 flex-wrap mt-2" aria-label="Pending reviews">
@@ -135,6 +136,13 @@
         <label><input type="checkbox" name="success" checked> Include successful jobs in all outcomes</label>
       </div>
       <p class="detail-help">The summary always includes diagnostic counts, checks and anonymous references, including the first placement when known. Candidate details add leads, selections, candidate links, identifiers and recordings. Decision history adds recorded comparisons, separate estimates and retry outcomes. Historical placement routes require both options. Album assignments are separate. Music metadata adds source fields and labels in enabled sections.</p>
+      <div class="my-3">
+        <label><input type="checkbox" name="analysis" aria-describedby="analysis-help"> <strong>Include decision analysis</strong></label>
+        <p id="analysis-help" class="detail-help">Adds the settings used for each decision, final checks, Best match candidate comparisons and a reading guide. Includes candidate details, album assignments and history even when unchecked above. With all tracked first outcomes, also includes failed, blocked, running and queued source jobs and their attempts, even when identification never finished. Engine or profile filters exclude jobs without the corresponding recorded value. Older jobs may have less evidence.</p>
+        <p class="detail-help">To compare accepted files with reviews, choose All tracked first outcomes and review history, select All purposes and keep successful jobs included. Music metadata is optional.</p>
+      </div>
+      <label class="d-block"><input type="checkbox" name="stable_sources"> Link unchanged files across downloads</label>
+      <p class="detail-help">Adds site-specific identifiers for matching the same file and location across ZIPs. Anyone with both downloads can link these entries. Paths and file hashes stay private.</p>
       <label><input type="checkbox" name="metadata"> Include filtered music titles, credits, dates, ISRCs and public MusicBrainz IDs</label>
       <p class="detail-help">Redacted by default. Each archive uses new anonymous references. Even redacted exports describe your collection. Inspect detailed metadata before sharing. Large exports use temporary disk space while preparing the download.</p>
       <button class="btn btn-primary btn-sm">Download diagnostics ZIP</button>

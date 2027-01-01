@@ -3,6 +3,17 @@
     <h2>Processing controls</h2>
     <span class="album-status album-status-{{ processing.tone }}">{{ processing.label }}</span>
   </div>
+  {% for notice in provider_notices %}
+    {% url 'reviews' as review_url %}
+    {% if notice.credential and user.is_staff %}
+      {% url 'settings' as settings_url %}
+      {% include 'native/status_notice.html' with level=notice.tone title=notice.title body=notice.message detail=notice.detail href=settings_url|add:'#credential-acoustid' link="Check AcoustID keys" extra_href=review_url extra_link="Reviews" watch=notice.key only %}
+    {% elif notice.pending and user.is_staff %}
+      {% include 'native/status_notice.html' with level=notice.tone title=notice.title body=notice.message detail=notice.detail href=review_url link="Preview provider interruptions in Reviews" watch=notice.key only %}
+    {% else %}
+      {% include 'native/status_notice.html' with level=notice.tone title=notice.title body=notice.message detail=notice.detail watch=notice.key only %}
+    {% endif %}
+  {% endfor %}
   {% include 'native/first_checklist.html' %}
   <div class="dashboard-actions">
     {% if user.is_staff and control.setup_phase == 'ready' %}

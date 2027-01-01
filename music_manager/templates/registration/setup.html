@@ -30,7 +30,7 @@
       </form>
       <details><summary>How do I find or renew the code?</summary>
         <p>Open the app service in your container manager and view its logs. From the Compose project you can also use <code>docker compose logs --tail=100 app</code>. Keep the output private.</p>
-        <p>The generated code lasts 30 minutes. After you use it, finish account creation in this browser within 15 minutes. If interrupted, wait for a new code or restart the app container. A configured installation secret also works during the first code window.</p>
+        <p>The generated code lasts 30 minutes. After you use it, finish account creation in this browser within 15 minutes. If interrupted, wait for a new code or restart the app container. A configured installation secret works only during the original installation window. After a reset, use the new code.</p>
       </details>
     {% elif step == 'admin' %}
       <h1>Create your superuser</h1><p>This account has full control of TrackSpindle, including administrator access and database restores.</p>
@@ -61,6 +61,7 @@
       </form>
     {% else %}
       {% if step == 'start' %}<h1>Start processing for the first time?</h1>
+        {% if incomplete_reset %}<p class="alert alert-warning" role="alert">File removal was interrupted and the old catalog remains. Inspect the library and recover any missing files before starting. An inventory cannot restore deleted files.</p>{% endif %}
         <p>TrackSpindle will inventory permanent music, discover raw files and schedule eligible work. Job claims remain subject to inventory and processing safeguards.</p>
       {% else %}<h1>Review and finish</h1>
         <p>Only changed settings become saved overrides. Finishing setup leaves processing paused, including after a restart.</p>

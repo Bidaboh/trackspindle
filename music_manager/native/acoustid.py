@@ -4,7 +4,7 @@ from threading import Lock
 import hashlib
 import os
 import stat
-from . import measurement_cache, provider_slots, space, worker_runtime
+from . import search_metrics, measurement_cache, provider_slots, space, worker_runtime
 import json
 import re
 import subprocess
@@ -12,7 +12,7 @@ import time
 import uuid
 from urllib.parse import urlencode
 from urllib.request import Request,build_opener,HTTPRedirectHandler
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from http.client import HTTPException
 from django.utils import timezone
 from django.db import connections
@@ -113,6 +113,7 @@ def cached_matches(key, binding):
     stamp=digest(result['matches'])
     if stamp!=body.get('matches_digest'):
         return None
+    search_metrics.count('acoustid_cache_hits')
     return {**result,'source':'cache','binding':dict(binding,key=key,expires=row.expires_at.isoformat(),
                                                      matches_digest=stamp)}
 
@@ -191,7 +192,9 @@ def _joined_lookup(flight, key, binding, timeout):
         raise RuntimeError('Shared AcoustID result could not be verified')
     if failure['status'] == 'cooldown':
         # Only the leader may have spent a request on this cooldown.
-        raise providers.ProviderWait('acoustid', failure['until'], requested=False)
+        shared = providers.ProviderWait('acoustid', failure['until'], requested=False)
+        return {**{k:v for k,v in failure.items() if k!='until'},'transient':True,
+                'matches':[], 'binding':binding, 'provider_wait':shared.details()}
     if failure.get('transient'):
         # The leader spent the request. Preserve ordinary retry backoff without
         # charging followers or creating a new provider-wide cooldown.
@@ -200,23 +203,77 @@ def _joined_lookup(flight, key, binding, timeout):
     return {**failure, 'matches': [], 'binding': binding}
 
 
+OUTAGE_CATEGORIES = ('authentication','user_key_required','connectivity','timeout','rate_limit',
+                     'server','malformed_response','rejected','http_error')
+ERROR_CATEGORIES = (*OUTAGE_CATEGORIES,'fingerprint','invalid_duration','shared_cooldown')
+
+
+def rejection_category(body):
+    """Only fixed labels may leave this boundary, never provider text or key details."""
+    error = body.get('error') if isinstance(body,dict) else None
+    if isinstance(error,dict):
+        if error.get('code') in (21,'21') or error.get('name')=='user_key_required':
+            return 'user_key_required'
+        if error.get('code') in (14,'14'):
+            return 'rate_limit'
+        if error.get('code') in (4,'4'):
+            return 'authentication'
+    return 'rejected'
+
+
+@sensitive_variables()
+def _http_category(exc):
+    if exc.code==429:
+        return 'rate_limit'
+    if exc.code in (408,504):
+        return 'timeout'
+    if 500<=exc.code<=599:
+        return 'server'
+    if 400<=exc.code<=499:
+        try:
+            body=exc.read(65537)
+            if len(body)<=65536:
+                category=rejection_category(json.loads(body))
+                if category!='rejected':
+                    return category
+        except (OSError,HTTPException,ValueError,RecursionError,TypeError):
+            pass
+        return 'authentication' if exc.code in (401,403) else 'rejected'
+    return 'http_error'
+
+
+def _request_failure(exc):
+    reason=exc.reason if isinstance(exc,URLError) else exc
+    if isinstance(reason,TimeoutError):
+        return 'timeout'
+    if isinstance(exc,(OSError,HTTPException)):
+        return 'connectivity'
+    return 'malformed_response'
+
+
 @sensitive_variables()
 def collect(config,path,duration_ms,source,*,size=None,family=None,reuse=False,check_source=None):
-    from .provider_keys import acoustic_pair
+    from .provider_keys import acoustic_pair, name
     client, user_key, revision = acoustic_pair(with_revision=True)
     connections.close_all()
     binding=dict(source=source,duration_ms=duration_ms,revision=revision_id(revision))
-    if not client:
+    if not client and not revision.get(name('acoustid')):
         return {'status':'not_configured','matches':[],'binding':binding}
     if type(duration_ms) is not int or duration_ms<=0:
-        return {'status':'unavailable','matches':[],'binding':binding}
+        return {'status':'unavailable','error_category':'invalid_duration','matches':[],'binding':binding}
     if duration_ms<30000:
         return {'status':'too_short','matches':[],'binding':binding}
+    if (not client or (not user_key and revision.get(name('acoustid_user')))
+            or any(key and not re.fullmatch(r'[A-Za-z0-9._~+/=-]{1,512}',key) for key in (client,user_key))):
+        return {'status':'unavailable','error_category':'authentication','matches':[],'binding':binding}
     live=False
+    category='fingerprint'
+    http_status=None
     leader=False
     failure=None
     try:
         fp=_fingerprint(path,source,duration_ms,size,family,reuse,check_source)
+        category=None
         duration=round(duration_ms/1000)
         key=digest(['acoustid/v2/recordings',binding['revision'],duration_ms,duration,fp])
         cached=cached_matches(key,binding)
@@ -234,6 +291,7 @@ def collect(config,path,duration_ms,source,*,size=None,family=None,reuse=False,c
         if cached is not None:
             return cached
         lookup = providers.lookup_context('acoustid', config, revision=revision)
+        lookup['source']=source
         with provider_slots.turn('acoustid') as waited:
             while True:
                 if waited:
@@ -244,7 +302,8 @@ def collect(config,path,duration_ms,source,*,size=None,family=None,reuse=False,c
                     break
                 connections.close_all()
                 with space.activity('Waiting for AcoustID pacing'):
-                    time.sleep(min(5,delay))
+                    with search_metrics.measure('pacing_ms'):
+                        time.sleep(min(5,delay))
                 waited = True
         connections.close_all()
         req=Request('https://api.acoustid.org/v2/lookup',data=urlencode({'meta':'recordings','format':'json','duration':duration,'fingerprint':fp}).encode(),
@@ -252,31 +311,44 @@ def collect(config,path,duration_ms,source,*,size=None,family=None,reuse=False,c
         live=True
         try:
             with space.activity('Contacting AcoustID'):
-                with build_opener(NoRedirect()).open(req,timeout=config['PROVIDER_REQUEST_TIMEOUT_SECONDS']) as response:
+                search_metrics.count('acoustid_requests')
+                with search_metrics.measure('network_ms'), build_opener(NoRedirect()).open(req,timeout=config['PROVIDER_REQUEST_TIMEOUT_SECONDS']) as response:
+                    http_status=int(getattr(response,'status',200))
+                    if http_status!=200:
+                        category='http_error'
+                        raise ValueError('Unexpected lookup status')
                     body=response.read(2*1024*1024+1)
         except HTTPError as exc:
             live=False
-            exc.close()
+            http_status=int(exc.code)
+            try:
+                category=lookup['error_category']=_http_category(exc)
+            finally:
+                exc.close()
             providers.http_failure('acoustid',exc,lookup=lookup)
             raise
         if len(body)>2*1024*1024:
             raise ValueError('Response too large')
         result=json.loads(body)
-        if not isinstance(result,dict) or result.get('status')!='ok':
-            raise ValueError('Provider refused lookup')
+        if not isinstance(result,dict) or result.get('status')!='ok' or result.get('error'):
+            if isinstance(result,dict) and (result.get('status')=='error' or result.get('error')):
+                category=rejection_category(result)
+            raise ValueError('Invalid lookup response')
         matches={}
         if not isinstance(result.get('results'),list):raise ValueError('Missing results')
         for row in result['results']:
             if type(row['score']) not in (float,int):raise ValueError('Invalid score')
+            aid=str(uuid.UUID(row['id']))
             score=float(row['score'])
             if not 0<=score<=1:
                 raise ValueError('Invalid score')
             if not isinstance(row.get('recordings',[]),list):raise ValueError('Invalid recordings')
             for recording in row.get('recordings',[]):
-                pair=(str(uuid.UUID(recording['id'])),str(uuid.UUID(row['id'])))
+                pair=(str(uuid.UUID(recording['id'])),aid)
                 matches[pair]=max(score,matches.get(pair,0))
         result=normalized_matches(matches)
-        providers.observe('acoustid','ok',lookup=lookup)
+        live=False
+        providers.observe('acoustid','ok',code=http_status,lookup=lookup)
         expires=providers.cache_expiry(config['PROVIDER_CACHE_TTL_SECONDS'])
         cache=dict(result,revision=binding['revision'],duration_ms=duration_ms,
                    matches_digest=digest(result['matches']))
@@ -284,13 +356,24 @@ def collect(config,path,duration_ms,source,*,size=None,family=None,reuse=False,c
         return {**result,'source':'live','binding':dict(binding,key=key,expires=expires.isoformat(),
                                                         matches_digest=cache['matches_digest'])}
     except providers.ProviderWait as exc:
-        failure = dict(status='cooldown', until=exc.until)
-        return {'status':'cooldown','matches':[],'binding':binding,'transient':True,'provider_wait':exc.details()}
-    except (OSError,HTTPException,ValueError,KeyError,TypeError,AttributeError,OverflowError,subprocess.SubprocessError) as exc:
-        if live:providers.observe('acoustid','unavailable' if isinstance(exc,(OSError,HTTPException)) else 'invalid response',lookup=lookup)
-        failure = dict(status='unavailable', error_type=type(exc).__name__,
-                       transient=bool((live and isinstance(exc,(OSError,HTTPException))) or
-                                      isinstance(exc,HTTPError) and exc.code in providers.TRANSIENT))
+        failure = dict(status='cooldown', until=exc.until, error_category=category or 'shared_cooldown')
+        if http_status is not None:
+            failure['http_status']=http_status
+        return {'matches':[],'binding':binding,'transient':True,
+                'provider_wait':exc.details(), **{k:v for k,v in failure.items() if k!='until'}}
+    except (OSError,HTTPException,ValueError,KeyError,TypeError,AttributeError,OverflowError,
+            RecursionError,subprocess.SubprocessError) as exc:
+        if live:
+            category=lookup['error_category']=category or _request_failure(exc)
+            providers.observe('acoustid','unavailable',code=http_status,lookup=lookup)
+        if not category:
+            # Pacing, persistence or another local invariant failed. This is
+            # not provider evidence and must not permit fallback acceptance.
+            raise
+        failure = dict(status='unavailable', error_category=category,
+                       transient=category in ('connectivity','timeout','rate_limit','server','malformed_response'))
+        if http_status is not None:
+            failure['http_status']=http_status
         return {**failure, 'matches': [], 'binding': binding}
     finally:
         if leader:

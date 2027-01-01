@@ -40,8 +40,14 @@ class SignIn(LoginView):
         return super().dispatch(request, *args, **kwargs)
 
     def get_success_url(self):
-        if self.request.user.is_superuser and Control.objects.filter(pk=1, setup_phase='basics').exists():
-            return reverse('first-setup')
+        if self.request.user.is_superuser:
+            if MaintenanceEvent.objects.filter(kind='erase',state='held').exists():
+                return reverse('erase')
+            if Control.objects.filter(pk=1, setup_phase='basics').exists():
+                return reverse('first-setup')
+            if (Control.objects.filter(pk=1, setup_phase='hold').exists()
+                    and MaintenanceEvent.objects.filter(kind='erase', state='succeeded').exists()):
+                return reverse('first-start')
         return super().get_success_url()
 
 
@@ -60,7 +66,8 @@ class SignOut(LogoutView):
 
 
 def maintenance_pending():
-    return MaintenanceEvent.objects.filter(kind='restore', state__in=['queued', 'running']).exists()
+    return (MaintenanceEvent.objects.filter(kind='restore',state__in=['queued','running']).exists()
+            or MaintenanceEvent.objects.filter(kind='erase',state__in=['queued','running','held']).exists())
 
 
 @method_decorator(never_cache, name='dispatch')

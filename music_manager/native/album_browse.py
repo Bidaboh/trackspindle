@@ -13,10 +13,10 @@ from django.views.decorators.http import require_safe
 
 from .configuration import effective
 from .library_browse import library_page, page_size
-from .models import Album, Artwork, Edition, ExternalIdentity, Profile, Publication, Track
-from . import publication
+from .models import Album, Artwork, Edition, ExternalIdentity, Location, Profile, Publication, Track
+from . import edition_status, publication
 
-ISSUES = ('failed', 'conflict', 'incomplete', 'upgrade_pending')
+ISSUES = ('failed', 'conflict', 'incomplete', 'upgrade_pending', 'withdrawal_blocked')
 
 # Public filter keys, display labels and natural initial direction. Never
 # pass arbitrary GET values into ORM ordering or annotation names.
@@ -32,7 +32,9 @@ SORTS = {
     'retained_percent': ('Lossless retained (%)', 'desc'),
     'publication': ('Recorded publication', 'desc'),
     'added': ('Date added', 'desc'),
-    'tracks': ('Number of tracks', 'desc'),
+    'tracks': ('Listed tracks', 'desc'),
+    'available': ('Tracks available (count)', 'desc'),
+    'available_percent': ('Tracks available (%)', 'desc'),
 }
 
 
@@ -45,6 +47,7 @@ def edition_filters(data):
     sort = choice(data, 'sort', SORTS) or 'added'
     direction = choice(data, 'direction', ('asc', 'desc')) or SORTS[sort][1]
     return {'q': data.get('q', '').strip()[:512],
+            'activity': choice(data, 'activity', ('active', 'inactive', 'all')) or 'active',
             'origin': choice(data, 'origin', ('provider', 'draft', 'confirmed')),
             'completion': choice(data, 'completion', ('complete', 'incomplete', 'nearly', 'draft', 'empty')),
             'publication': choice(data, 'publication', ('published', 'external', 'incompatible', 'issues', 'not_evaluated')),
@@ -116,14 +119,23 @@ def edition_directory(config, filters, group=None):
             qs = qs.filter(Exists(recorded.filter(state__in=ISSUES)))
         else:
             qs = qs.filter(~Exists(recorded))
-    return qs
+    return edition_status.visible(qs, config, filters.get('activity', 'active'))
 
 
-def position_count(config, *, retained=False):
+def jellyfin_sources(config):
+    return Location.objects.filter(track_id=OuterRef('pk'), role='jellyfin',
+        root=config['JELLYFIN_MUSIC_LIBRARY_DIRECTORY_PATH'], present=True, asset__isnull=False)
+
+
+def position_sources(config, available):
+    retained = Exists(publication.eligible_sources(config).filter(track_id=OuterRef('pk')))
+    return retained | Exists(jellyfin_sources(config)) if available else retained
+
+
+def position_count(config, *, retained=False, available=False):
     placements = Track.objects.filter(edition_id=OuterRef('pk'))
-    if retained:
-        eligible = publication.eligible_sources(config).filter(track_id=OuterRef('pk'))
-        placements = placements.filter(Exists(eligible))
+    if retained or available:
+        placements = placements.filter(position_sources(config, available))
     return Coalesce(Subquery(placements.order_by().values('edition_id').annotate(
         total=Count('pk')).values('total')[:1]), Value(0), output_field=IntegerField())
 
@@ -150,13 +162,14 @@ def edition_order(qs, config, filters):
         field = 'sort_value'
         if key == 'tracks':
             qs = qs.annotate(sort_value=position_count(config))
-        elif key == 'retained':
-            qs = qs.annotate(sort_value=position_count(config, retained=True))
-        elif key == 'retained_percent':
-            qs = qs.alias(sort_total=position_count(config), sort_retained=position_count(config, retained=True))
+        elif key in ('retained', 'available'):
+            qs = qs.annotate(sort_value=position_count(config, retained=key == 'retained', available=key == 'available'))
+        elif key in ('retained_percent', 'available_percent'):
+            qs = qs.alias(sort_total=position_count(config), sort_count=position_count(config,
+                retained=key == 'retained_percent', available=key == 'available_percent'))
             qs = qs.annotate(sort_value=Case(
                 When(local_state='draft', then=Value(None)),
-                default=F('sort_retained') * 100 / NullIf(F('sort_total'), Value(0)),
+                default=F('sort_count') * 100 / NullIf(F('sort_total'), Value(0)),
                 output_field=IntegerField()))
             nullable = ('sort_value',)
         else:  # Published enabled profile count, identical to visible summary.
@@ -178,18 +191,17 @@ def edition_summaries(rows, config, back, *, from_group=False, enabled=None):
     # Only summarize visible editions, never aggregate every track in the catalog.
     enabled = Profile.objects.filter(enabled=True).count() if enabled is None else enabled
     ids = [row.pk for row in rows]
-    eligible = publication.eligible_sources(config).filter(track_id=OuterRef('pk'))
     counts = {v['edition_id']: v for v in Track.objects.filter(edition_id__in=ids).values('edition_id').annotate(
-        total=Count('id'), retained=Count('id', filter=Exists(eligible)))}
+        total=Count('id'), available=Count('id', filter=position_sources(config, True)))}
     pubs = {v['edition_id']: v for v in Publication.objects.filter(edition_id__in=ids, profile__enabled=True).values('edition_id').annotate(
         evaluated=Count('pk'), published=Count('pk', filter=Q(state='published')),
         external=Count('pk', filter=Q(state='external')),
         issues=Count('pk', filter=Q(state__in=ISSUES)))}
     for row in rows:
         row.total = counts.get(row.pk, {}).get('total', 0)
-        row.retained = counts.get(row.pk, {}).get('retained', 0)
-        row.percent = row.retained * 100 // row.total if row.total else 0
-        row.complete = bool(row.local_state != 'draft' and row.total and row.retained == row.total)
+        row.available = counts.get(row.pk, {}).get('available', 0)
+        row.percent = row.available * 100 // row.total if row.total else 0
+        row.complete = bool(row.local_state != 'draft' and row.total and row.available == row.total)
         row.enabled_count = enabled
         row.published_count = pubs.get(row.pk, {}).get('published', 0)
         row.external_count = pubs.get(row.pk, {}).get('external', 0)
@@ -197,8 +209,8 @@ def edition_summaries(rows, config, back, *, from_group=False, enabled=None):
         row.evaluated_count = pubs.get(row.pk, {}).get('evaluated', 0)
         params = {'back': back, 'from_group': '1' if from_group else ''}
         row.detail_url = url('album', [row.pk], tab='tracks', **params)
-        if row.local_state != 'draft' and row.total > row.retained:
-            row.missing_url = url('album', [row.pk], tab='tracks', status='not_retained', **params)
+        if row.local_state != 'draft' and row.total > row.available:
+            row.missing_url = url('album', [row.pk], tab='tracks', status='unavailable', **params)
         row.publication_url = url('album', [row.pk], tab='publication', **params)
 
 

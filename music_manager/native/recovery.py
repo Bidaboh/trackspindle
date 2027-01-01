@@ -18,6 +18,7 @@ ACCESS = 'Check the source and destination permissions with the installation adm
 UNKNOWN = 'The recorded state does not establish which file changes finished.'
 HISTORY = 'Inspect attempts and file operations before deciding whether to retry.'
 FAILURES = {
+    'Identification error': ('Identification stopped on an internal error', 'Check the diagnostic export. Retry after the software issue is corrected.', 'history'),
     'Permission denied': ('File access was denied', ACCESS, 'operations'),
     'Missing file': ('A required file was unavailable', 'Check the recorded source and current catalog observation before retrying.', 'source'),
     'Scratch space limit': ('The temporary workspace limit was reached', 'Inspect worker resource limits. Repeating with the same limit may fail again.', 'workers'),
@@ -37,7 +38,9 @@ def guidance(job, outcome, *, conflict=False, pending=False, malformed=False):
                      UNKNOWN, 'Inspect the outstanding operation before retrying.', 'operations')
     if outcome:
         tone, label = 'warning', 'Attention required'
-        if job.step in PROTECTED:
+        if outcome.focus == 'move_review':
+            label = 'Publication move review'
+        elif job.step in PROTECTED:
             tone, label = 'success', 'Quality protection' if job.step == 'better_version_exists' else 'Source protected'
         elif job.step == 'partial_retention':
             label = 'Partial completion'
@@ -89,7 +92,9 @@ def recurring(data):
     """Historical counts only. Never inspect raw provider data or scan attempts here."""
     from django.utils.dateparse import parse_datetime
 
+    from .queue import MOVE_HOLDS
     known = set(FAILURES) | {'Other I/O error', 'Invalid value', 'Other exception', 'Unclassified'}
+    known.update('Album move ' + code for code in MOVE_HOLDS)
     groups = data.get('failures')
     if not isinstance(groups, list):
         return None

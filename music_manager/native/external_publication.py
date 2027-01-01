@@ -5,7 +5,6 @@ import stat
 import hashlib
 import os
 from pathlib import Path
-import tempfile
 
 from . import conversion, discovery, metadata, retention, space
 from .models import Location
@@ -163,7 +162,8 @@ def verify_track(profile, source, location, path, row, expected, config, previou
     # Work only on private, byte-checked copies. Never pass a share path to an encoder.
     pcm = max(space.pcm_bytes(technical), space.pcm_bytes(row.asset.technical))
     budget = row.asset.size + location.asset.size + 3 * pcm + space.MIB
-    with space.reserve(config, scratch=budget, build=True), tempfile.TemporaryDirectory(prefix='mm-compare-') as tmp:
+    from .erase_paths import temporary_directory
+    with space.reserve(config, scratch=budget, build=True), temporary_directory(prefix='mm-compare-') as tmp:
         work = Path(tmp)
         candidate = work / ('candidate' + path.suffix)
         original = work / ('source' + source.suffix)

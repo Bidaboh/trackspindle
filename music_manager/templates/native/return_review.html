@@ -1,0 +1,71 @@
+{% extends 'base.html' %}{% load music_privacy %}
+{% block page_title %}Send back to review · {% endblock %}
+{% block content %}
+{% url 'album' plan.track.edition_id as album_url %}
+{% url 'return-review' plan.track.pk as return_url %}
+<div class="detail-page text-break">
+  <h1 class="page-heading">Send back to review</h1>
+  <p class="page-purpose">Check the source and the effect on each album before confirming. No files have changed.</p>
+  <section class="detail-panel mb-3">
+    <h2>{{ title|default:"Title unavailable" }} · Disc {{ plan.track.disc }} · Track {{ plan.track.position }}</h2>
+    <p>Review source · {{ plan.source.role|capfirst }} · <a href="{% url 'file-detail' plan.source.pk %}">{{ plan.source.relative_path }}</a></p>
+    <form method="get" action="{{ return_url }}">
+      <input type="hidden" name="location" value="{{ plan.source.pk }}">
+      <fieldset>
+        <legend class="h5">Which placement needs correction?</legend>
+        <p class="detail-help">Choose one placement for a wrong album or position. If the recording itself is wrong, preview every placement using these exact bytes or a verified metadata copy. This includes separately approved placements.</p>
+        <div class="dashboard-actions flex-wrap">
+          <button class="dashboard-button{% if scope == 'placement' %} dashboard-button-primary{% endif %}" type="submit" name="scope" value="placement" aria-pressed="{% if scope == 'placement' %}true{% else %}false{% endif %}">This placement</button>
+          <button class="dashboard-button{% if scope == 'identification' %} dashboard-button-primary{% endif %}" type="submit" name="scope" value="identification" aria-pressed="{% if scope == 'identification' %}true{% else %}false{% endif %}">All placements using this audio</button>
+          <a class="dashboard-button" href="{% url 'catalog' %}?track={{ plan.track.pk }}">Choose a different source</a>
+        </div>
+      </fieldset>
+    </form>
+  </section>
+  <section class="detail-panel mb-3">
+    <h2>Impact · {% if scope == 'placement' %}This placement{% else %}All placements using this audio{% endif %}</h2>
+    <p>{{ plan.placements|length }} placement{{ plan.placements|length|pluralize }} across {{ plan.albums|length }} album{{ plan.albums|length|pluralize }}. The expected tracklist stays intact. An independently accepted copy can still cover a position.</p>
+    {% for row in plan.albums %}
+      <div class="border-top py-3">
+        <h3 class="h5"><a href="{% url 'album' row.edition.pk %}?tab=publication">{{ row.title|default:"Album title unavailable" }}</a></h3>
+        <p class="mb-1">{{ row.artist|default:"Artist unavailable" }} · {{ row.date|default:"Undated" }} · {{ row.country|default:"Unknown country" }}</p>
+        <p class="detail-help">Edition · <a href="{% url 'album' row.edition.pk %}?tab=identity">{{ row.edition.pk }}</a></p>
+        {% for track in row.placements %}
+          <p class="mb-1">Disc {{ track.disc }} · Track {{ track.position }} · {{ track.return_title|default:"Title unavailable" }}</p>
+          <details class="mb-2">
+            <summary>{{ track.return_locations|length }} location{{ track.return_locations|length|pluralize }} to detach</summary>
+            <ul>{% for item in track.return_locations %}
+              <li>{{ item.role|capfirst }} · <a href="{% url 'file-detail' item.pk %}">{{ item.relative_path }}</a></li>
+            {% endfor %}</ul>
+          </details>
+        {% endfor %}
+        <p class="mb-1">After removal · <strong>{{ row.retained }} of {{ row.total }}</strong> retained positions.
+          {% if row.missing %}{{ row.missing|length }} missing.{% endif %}
+          {% if row.conflicts %}{{ row.conflicts|length }} source conflict{{ row.conflicts|length|pluralize }}.{% endif %}
+        </p>
+        {% if row.profiles %}<p class="mb-1"><strong>Withdraw from Share</strong> · {{ row.profiles|join:", " }}</p>
+        {% else %}<p class="mb-1">No managed Share profiles to withdraw.</p>{% endif %}
+        {% if row.blocked %}<p role="alert" class="alert alert-warning mt-2">{{ row.blocked|safe_diagnostic }}</p>{% endif %}
+      </div>
+    {% endfor %}
+    <p>TrackSpindle will keep a protected link in hidden pre-share storage, even with raw-only review retention, and preserve your previous choice. Processing must finish any queued withdrawals before the copies disappear from Share. Unverified or externally managed files stay protected.</p>
+    <p>Automatic identification cannot restore a disputed placement. In Reviews you can approve one previous placement or select a different match.{% if plan.placements|length > 1 %} Other positions will stay detached.{% endif %}</p>
+    {% if blocked %}
+      <p role="alert">Resolve the issues above and update the preview before confirming.</p>
+    {% endif %}
+    <form method="post" action="{{ return_url }}" data-cf-final data-cf-status="{{ album_url }}?tab=publication">
+      {% csrf_token %}
+      <input type="hidden" name="scope" value="{{ scope }}">
+      {% if location %}<input type="hidden" name="location" value="{{ location }}">{% endif %}
+      <input type="hidden" name="ticket" value="{{ ticket }}">
+      <label class="d-block mb-3">Reason for review (optional)
+        <textarea class="form-control" name="reason" rows="2" maxlength="1000"{% if blocked %} disabled{% endif %}></textarea>
+      </label>
+      <div class="dashboard-actions flex-wrap">
+        <button type="submit" class="dashboard-button dashboard-button-danger" name="confirm" value="return"{% if blocked %} disabled{% endif %}>Send {{ plan.placements|length }} placement{{ plan.placements|length|pluralize }} back to review</button>
+        <a class="dashboard-button" href="{{ album_url }}?track={{ plan.track.pk }}#expected-tracks">Cancel</a>
+      </div>
+    </form>
+  </section>
+</div>
+{% endblock %}

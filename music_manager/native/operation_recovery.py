@@ -8,10 +8,13 @@ from . import retention,publication,upgrades
 from .models import FileOperation,Job,Event,Publication,MaintenanceEvent,Edition
 
 
-def intent_revision(op,actor,*,withdraw=False):
+def intent_revision(op,actor,*,withdraw=False,adopt=False,adoption=''):
     """Bind the actual evidence, including changes that bypass auto_now."""
     job=op.job
-    snapshot=[actor,withdraw,op.pk,op.job_id,op.state,op.updated_at,op.resource_key,
+    if (adopt and withdraw) or bool(adoption)!=adopt:
+        raise ValueError('Inspect the album again before choosing a recovery action.')
+    decision=['adopt',adoption] if adopt else withdraw
+    snapshot=[actor,decision,op.pk,op.job_id,op.state,op.updated_at,op.resource_key,
               op.source,op.destination,op.expected_sha256,op.details,
               job.kind,job.state,job.step,job.attempts,job.updated_at,job.edition_id,
               job.location_id,job.generation,job.signature]
@@ -33,9 +36,15 @@ def reviewed_operation(request,pk,*,lock=False):
         op=rows.select_related('job').defer('job__result','job__error').first()
     actions=request.POST.getlist('action')
     withdraw=actions==['withdraw']
+    adopt=actions==['adopt']
+    tokens=request.POST.getlist('adoption')
     revisions=request.POST.getlist('intent')
-    if (not op or actions not in (['cancel'],['withdraw']) or len(revisions)!=1
-            or not constant_time_compare(revisions[0],intent_revision(op,request.user.pk,withdraw=withdraw))
+    if (not op or actions not in (['cancel'],['withdraw'],['adopt']) or len(revisions)!=1
+            or len(request.POST.getlist('_approval'))>1 or len(tokens)!=int(adopt)
+            or (adopt and (not tokens[0] or op.job.kind!='publish' or op.details.get('install_phase')!='install_reserved'))
+            or (not withdraw and ('manifest' in request.POST or 'revision' in request.POST))
+            or not constant_time_compare(revisions[0],intent_revision(op,request.user.pk,withdraw=withdraw,
+                adopt=adopt,adoption=tokens[0] if adopt else ''))
             or (withdraw and (request.POST.getlist('manifest')!=[op.expected_sha256]
                               or request.POST.getlist('revision')!=[op.updated_at.isoformat()]))):
         raise ValueError('File intent or job changed. Return to System and inspect it again.')
@@ -85,6 +94,7 @@ def abandon_album(op,root,actor,withdraw):
     previous=publication.recorded_directory(root,d.get('old_directory',str(dest)),d['profile'])
     old=d.get('old_manifest')
     reserved=previous.parent/('.mm-previous-'+str(op.pk))
+    restored = None
     with publication.destination_locks(dest,stage,previous,reserved):
         archive=publication.album_journal(op,root,stage,dest,previous)
         phase=d.get('install_phase','unmoved')
@@ -111,7 +121,8 @@ def abandon_album(op,root,actor,withdraw):
             publication.install_directory(archive,previous,op=op,phase='restore',manifest=old)
         if old:
             if op.details.get('restore_evidence'):
-                publication._verify_move(op,'restore',archive,previous,old)
+                snapshot = publication._verify_move(op,'restore',archive,previous,old)
+                restored = (root, previous, snapshot)
             else:
                 if (withdraw or phase not in ('unmoved','archive_prepared','verified_no_change')
                         or not publication.check_directory(previous,old)
@@ -132,7 +143,7 @@ def abandon_album(op,root,actor,withdraw):
                 publication.check_unmoved_stage(op,stage)
         if ((not old or previous!=dest) and publication.present(dest)) or publication.present(reserved):
             raise ValueError('Unexpected album destination or archive. Preserve the operation for inspection.')
-        _finish_abandon(op,actor,withdraw)
+        _finish_abandon(op,actor,withdraw,restored=restored)
 
 
 def abandon(op,config,actor,*,withdraw=False):
@@ -141,6 +152,8 @@ def abandon(op,config,actor,*,withdraw=False):
     if op.state not in ('pending','conflict'):
         raise ValueError('Operation is not pending or conflicting')
     d=op.details
+    if d.get('kind') == 'review_withdrawal':
+        raise ValueError('Inspect the Share withdrawal and retry its job to complete it safely.')
     if withdraw and not d.get('manifest'):
         raise ValueError('Only an installed publication can be rolled back here.')
     if d.get('withdraw_evidence') and not withdraw:
@@ -189,7 +202,39 @@ def abandon(op,config,actor,*,withdraw=False):
     _finish_abandon(op,actor,withdraw)
 
 
-def _finish_abandon(op,actor,withdraw):
+def _restore_observations(op, pub, root, previous, snapshot):
+    """Refresh existing managed observations only across two proven moves."""
+    from .association_guard import fence
+    from .discovery import path_key, portable_signature, signature
+    from .models import Location
+    archive = publication.move_arrival(op, 'archive')
+    restore = publication.move_arrival(op, 'restore')
+    if not archive or not restore:
+        return
+    manifest = op.details['old_manifest']
+    if (archive['receipt'] != restore['departure'] or restore['receipt'] != publication._receipt(snapshot)
+            or pub.details.get('manifest') != manifest or pub.details.get('directory') != str(previous)):
+        raise ValueError('Restored publication history changed. Preserve the operation.')
+    fence()
+    for item in manifest:
+        name = item['name']
+        if not item.get('track') or archive['departure']['files'][name] == restore['receipt']['files'][name]:
+            continue
+        relative = str((previous / name).relative_to(root))
+        info = snapshot[2][name]
+        row = Location.objects.select_for_update(of=('self',)).filter(
+            role='share', root=str(root), relative_path=relative, path_key=path_key('share', root, relative),
+            present=True, managed=True, track_id=item['track'], track__edition_id=pub.edition_id,
+            asset__sha256=item['sha256'], portable_signature=archive['departure']['files'][name]).first()
+        if not row:
+            raise ValueError('Managed location changed before restoration. Preserve the operation.')
+        row.signature, row.portable_signature = signature(info), portable_signature(info)
+        row.generation += 1
+        row.save(update_fields=['signature','portable_signature','generation','updated_at'])
+    publication._require_snapshot(previous, snapshot)
+
+
+def _finish_abandon(op,actor,withdraw,*,restored=None):
     d=op.details
     # Removing an open intent also invalidates retries when the owning
     # job is already cancelled and its state will stay unchanged.
@@ -202,11 +247,24 @@ def _finish_abandon(op,actor,withdraw):
                 or row.source!=op.source or row.destination!=op.destination
                 or row.expected_sha256!=op.expected_sha256 or row.details!=op.details or row.updated_at!=op.updated_at):
             raise ValueError('Operation state changed')
+        if d.get('kind')=='track_upgrade' and 'file_restore_arrival' in d:
+            upgrades.refresh_restored_location(op)
         if d.get('manifest'):
             pub=Publication.objects.select_for_update().filter(edition_id=d['edition'],profile_id=d['profile']).first()
-            if not pub or MaintenanceEvent.objects.filter(kind='publication_stage',state='recorded',details__manifest=d['manifest'],
-                    details__stage=d['stage'],details__job=str(op.job_id)).update(state='abandoned')!=1:
+            stages = list(MaintenanceEvent.objects.select_for_update().filter(kind='publication_stage',
+                state='recorded',details__manifest=d['manifest'],details__stage=d['stage'],details__job=str(op.job_id))[:2])
+            if not pub or len(stages) != 1:
                 raise ValueError('Publication stage history changed. Preserve the operation.')
+            stage = stages[0]
+            if restored:
+                _restore_observations(op, pub, *restored)
+            if withdraw and (arrival := publication.move_arrival(op, 'withdraw')):
+                # Preserve the original receipt. Cleanup follows the two linked moves.
+                snapshot = publication._album_snapshot(Path(d['stage']))
+                publication._require_stage(op, snapshot, phase='withdraw')
+                stage.details['stage_return'] = {'operation': str(op.pk), 'binding': arrival['binding']}
+            stage.state = 'abandoned'
+            stage.save(update_fields=['state','details','updated_at'])
             publication.state(pub,'conflict',error='Installation cancelled by administrator; existing files preserved')
         row.state='cancelled';row.save(update_fields=['state','updated_at'])
         if job.state in ('queued','failed','blocked'):

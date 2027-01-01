@@ -1,4 +1,5 @@
 """Short atomic claims, fenced checkpoints and durable attempt history."""
+import random
 import uuid
 from datetime import timedelta
 from typing import NamedTuple
@@ -12,6 +13,61 @@ FAIR_INTERVAL = 8
 CLAIM_PROBES = 8
 LONG_WAIT = timedelta(minutes=15)
 SCRATCH_FAILURE = 'Scratch space limit'
+MOVE_HOLDS = ('identity', 'content', 'receipt', 'missing', 'ambiguous')
+INDIVIDUAL_PUBLICATION_STEPS = ('publication_adopted', 'withdrawal_blocked', *('move_review_' + code for code in MOVE_HOLDS))
+# Existing failed jobs from before the typed move checks need the same
+# individual inspection. Never use their error text to grant write authority.
+LEGACY_MOVE_ERRORS = {
+    'Directory no longer matches the recorded move and manifest.': 'identity',
+    'Moved directory identity changed. Preserve the operation.': 'identity',
+    'Original stage or file identities unavailable or changed. Inspect before proceeding.': 'receipt',
+    'Directory differs from the intended manifest': 'content',
+}
+
+
+class PublicationMoveHold(ValueError):
+    """A deterministic move check requires review, regardless of retry budget."""
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code if code in MOVE_HOLDS else 'ambiguous'
+
+
+class AlbumContention(ValueError):
+    """An album observation changed while the worker was comparing candidates."""
+    messages = {
+        'source_changed': 'The album observation changed.',
+        'busy': 'Another operation is using album inputs.',
+        'inputs_changed': 'The set of related files changed.',
+        'evidence_changed': 'Related album evidence changed.',
+    }
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(self.messages[reason])
+
+
+def _yield_to_album(job, now):
+    # Claim admission is already serialized by the control row. Only coalesce
+    # retries after an actual conflict, never all files in a common raw folder.
+    if job.step != 'waiting_for_album_inputs' or job.kind not in ('raw','adopt'):
+        return False
+    info = job.result.get('album_contention') or {}
+    if info.get('attempt') != job.attempts or info.get('yields',0) >= 3:
+        return False
+    from .models import AlbumObservation
+    keys = AlbumObservation.objects.filter(job=job).values('release','album','barcode').first()
+    if not keys:
+        return False
+    related = Q(pk__in=[])
+    for field, value in keys.items():
+        if value:
+            related |= Q(**{field:value})
+    if not AlbumObservation.objects.filter(related,job__state='running').exists():
+        return False
+    info['yields'] = info.get('yields',0) + 1
+    job.available_at = now + timedelta(seconds=random.randint(4,12))
+    job.save(update_fields=['result','available_at','updated_at'])
+    return True
 
 
 class SkippedClaim(NamedTuple):
@@ -140,6 +196,8 @@ def claim(worker, *, owner, retiring, prefer_waiting=False, after_exclusion=Fals
             job.available_at = timezone.now() + timedelta(seconds=min(30, config['DISCOVERY_INTERVAL_SECONDS']))
             job.save(update_fields=['available_at', 'updated_at'])
             return SkippedClaim(job.pk)
+    if _yield_to_album(job, now):
+        return SkippedClaim(job.pk)
     if job.step in ('identity_pending','review_hold_disabled'):
         # Startup may requeue a blocked identity hold after writes become available.
         from .identity_progress import resume_retry
@@ -195,7 +253,7 @@ def finish_locked(row, state, error='', *, attempt_outcome=None, failure_categor
     # for the commit so concurrent final peers can see each other's outcome.
     if (row.kind in ('raw', 'adopt') and row.identification_scope and
             (state not in ('queued', 'running') or attempt_outcome == 'album_wait'
-             or (attempt_outcome == 'provider_wait' and row.step == 'waiting_for_identity_search'))):
+             or (attempt_outcome in ('provider_wait','search_wait') and row.step in ('waiting_for_identity_search','waiting_for_provider')))):
         from .identification_wait import wake_album_waiters
         transaction.on_commit(lambda kind=row.kind, scope=row.identification_scope:
                               wake_album_waiters(kind, scope), robust=True)
@@ -220,6 +278,11 @@ def record_deferred_cleanup(job):
 @transaction.atomic
 def fail(job, error, retries):
     row = owned(job)
+    if row.kind == 'publish' and isinstance(error, PublicationMoveHold):
+        # Preserve checkpoints, stage journals and destination reservations.
+        # Only the ordinary signed individual retry may request a fresh check.
+        row.step = 'move_review_' + error.code
+        return finish_locked(row, 'blocked', str(error)[:4000], failure_category='Album move ' + error.code)
     from .space import ScratchLimitExceeded
     if isinstance(error,ScratchLimitExceeded):
         # Retrying an unchanged single-track budget cannot admit this job.
@@ -227,6 +290,34 @@ def fail(job, error, retries):
         # Keep both kinds of adoption retryable as the same technical failure.
         state='failed' if row.kind=='adopt' else 'blocked'
         return finish_locked(row,state,str(error),failure_category=SCRATCH_FAILURE)
+    conflict=FileOperation.objects.filter(job=row,state='conflict').exists()
+    if isinstance(error,AlbumContention) and row.kind in ('raw','adopt') and not conflict:
+        # The decision transaction rolled back. The verified audio checkpoint
+        # remains usable, but the next pass must collect and fence fresh peers.
+        previous=row.result.get('album_contention') or {}
+        count=previous.get('count',0)+1 if previous.get('attempt')==row.attempts-1 else 1
+        window=min(300, 8 * 2 ** min(count-1,6))
+        delay=random.randint(window//2,window)
+        row.result['album_contention']=dict(count=count,reason=error.reason,
+            delay_seconds=delay,attempt=row.attempts)
+        row.available_at=timezone.now()+timedelta(seconds=delay)
+        row.retry_baseline=min(row.attempts,row.retry_baseline+1)
+        row.step='waiting_for_album_inputs'
+        row.worker=''
+        note = 'Repeated album contention. ' if count>=4 else ''
+        return finish_locked(row,'queued',f'{note}{error} Will compare again after {delay} seconds.',
+                             attempt_outcome='album_busy')
+    if row.kind in ('raw','adopt'):
+        from .identification_failures import capture
+        if capture(row,error):
+            return finish_locked(row,'blocked' if conflict else 'failed',
+                'Internal identification error. Check the diagnostic export before retrying.',
+                failure_category='Identification error')
+    # PostgreSQL string truncation cannot resolve by retrying identical input.
+    if any(getattr(exc,'sqlstate',None)=='22001' for exc in (error,error.__cause__)):
+        return finish_locked(row,'blocked' if conflict else 'failed',
+            'Database value too long (SQLSTATE 22001). Check the field length before retrying.',
+            failure_category='Database value too long')
     # Delay transient retries rather than hot-looping on an unavailable provider/source.
     row.available_at = timezone.now() + timedelta(seconds=min(300, 5 * 2 ** min(max(1,row.attempts-row.retry_baseline), 6)))
     from .providers import ProviderWait
@@ -241,7 +332,6 @@ def fail(job, error, retries):
             row.available_at=error.until
     # Manual retry keeps all historical attempts and starts a fresh retry budget.
     baseline=row.retry_baseline
-    conflict=FileOperation.objects.filter(job=row,state='conflict').exists()
     state='blocked' if conflict else 'queued' if row.attempts-baseline <= retries else 'failed'
     category = next((label for cls, label in (
         (ProviderWait, 'Provider delay'), (FileNotFoundError, 'Missing file'),
@@ -309,9 +399,36 @@ def show_activity(rows):
             job.wait_reason=entry['label']
 
 
+def _search_progress(rows):
+    # Queue pages and live detail polling defer the full result. Read only
+    # the checkpoint, once per page, and ignore changed or malformed rows.
+    # A resumed worker checkpoints audio_analyzed while comparing its next
+    # batch. Keep showing the previous completed batch during that work.
+    pending = [row for row in rows if (
+        row.step=='waiting_for_identity_search' and row.state in ('queued','running')
+        or row.step=='audio_analyzed' and row.state=='running' and row.attempts>1)]
+    deferred = [row.pk for row in pending if 'result' not in row.__dict__]
+    saved = {(pk,stamp):info for pk,stamp,info in Job.objects.filter(pk__in=deferred)
+             .values_list('pk','updated_at','result__frontier_search')} if deferred else {}
+    for row in pending:
+        info = saved.get((row.pk,row.updated_at)) if 'result' not in row.__dict__ else (
+            row.result.get('frontier_search') if isinstance(row.result,dict) else None)
+        if not isinstance(info,dict):
+            continue
+        covered,required = info.get('covered'),info.get('required')
+        if not (type(covered) is int and type(required) is int and 0<=covered<=required and required>0):
+            continue
+        windows,defective,effort = info.get('windows'),info.get('defective'),info.get('effort')
+        row.search_progress = dict(covered=covered,required=required,remaining=required-covered,
+            windows=windows if type(windows) is int and windows>0 else None,
+            defective=defective if type(defective) is int and defective>0 else None,
+            effort=effort.capitalize() if effort in ('standard','thorough','exhaustive') else '')
+
+
 def explain_waits(rows):
     """Explain the same claim gates for a bounded page, without a query per job."""
     show_activity(rows)
+    _search_progress(rows)
     queued = [row for row in rows if row.state == 'queued']
     if not queued:
         return
@@ -352,19 +469,14 @@ def explain_waits(rows):
         elif row.available_at > now:
             reason = 'Waiting for related album evidence' if row.step=='waiting_for_album' else (
                 'Retry delay' if row.attempts else 'Scheduled')
+            if row.step=='waiting_for_album_inputs':
+                reason='Waiting for stable album inputs'
             if row.step=='waiting_for_slot':
                 reason='Waiting for a shared MusicBrainz lookup or request slot'
             if row.step=='waiting_for_provider':
                 reason='Waiting for an identification provider'
             if row.step=='waiting_for_identity_search':
-                search=(row.__dict__.get('result') or {}).get('frontier_search') or {}
-                covered=search.get('covered'); required=search.get('required')
                 reason='Continuing identification evidence search'
-                if type(covered) is int and type(required) is int and 0<=covered<=required:
-                    reason+=f' — {covered} of {required} editions accounted for'
-                defective=search.get('defective')
-                if type(defective) is int and defective>0:
-                    reason+=f'; {defective} unresolved manifest defects'
             if row.error.startswith('MusicBrainz requested a delay.'):
                 reason='Waiting for MusicBrainz retry'
         elif busy >= target:

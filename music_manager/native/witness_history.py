@@ -1,5 +1,7 @@
 """Reconstruct direct worker decisions without following dependencies to other jobs."""
 from uuid import UUID
+from django.db.models import Q
+from . import placement_proof
 from . import acoustid, identification_wait, identifiers
 from .decision_checks import recording_conflict
 from .models import Evidence, IdentificationOutcome, Review
@@ -20,7 +22,8 @@ ROUTES = {DIRECT[0]:'direct_timing', DIRECT[1]:'direct_disjoint',
           'Tagged recording with distinct slots and competitor timing':'slot_mixed',
           'Corroborated remix name and competitor timing':'remix_timing',
           'Corroborated album credit member':'album_member',
-          'Corroborated structured version wording':'structured_version'}
+          'Corroborated structured version wording':'structured_version',
+          'Best match':'best_match'}
 CODES = frozenset(ROUTES.values()) | {'other','manual'}
 DIRECT_CODES = ('direct_timing','direct_disjoint')
 
@@ -36,6 +39,8 @@ def classify(label, saved=None):
 
 
 def worker_route(choice):
+    if placement_proof.best_match(choice):
+        return 'best_match'
     if choice.get('shared_resolution') and choice.get('remix_exception'):
         return 'remix_timing'
     if choice.get('shared_resolution'):
@@ -85,23 +90,53 @@ def annotate(snapshot):
                      .values_list('job_id',flat=True))
     protected.update(Review.objects.filter(job_id__in=jobs,state='dismissed')
                      .values_list('job_id',flat=True).distinct())
-    committed = set(Evidence.objects.filter(job_id__in=jobs,kind='identity')
-                    .values_list('job_id',flat=True).distinct())
+    dependent = placement_proof.dependent_jobs(jobs)
+    # Immutable history still matters if staff later approve a different
+    # source and that copy no longer has an active dependency marker.
+    events = Evidence.objects.filter(job_id__in=jobs,kind='identity').annotate(
+        inferred=Q(payload__selected__has_key='best_match') |
+                 Q(payload__selected__route_code='best_match') | Q(payload__selected__route='Best match'))
+    committed, inferred_jobs, repeated = set(), set(), set()
+    for job, inferred in events.values_list('job_id', 'inferred'):
+        if job in committed:
+            repeated.add(job)
+        committed.add(job)
+        if inferred:
+            dependent.add(job)
+            inferred_jobs.add(job)
+    originals = placement_proof.original_raw_jobs(inferred_jobs - protected - repeated)
+    # Prior placement is a veto only. Never replay its consensus or votes.
+    eligible = (committed - protected - dependent - repeated)
+    bindings = {job:[release,recording,track] for job,release,recording,track in
+        events.filter(Q(job_id__in=eligible) | Q(job_id__in=originals,
+            payload__selected__best_match__exceptions__contains=['remaster_family']))
+        .values_list('job_id','payload__selected__release_id','payload__selected__recording_id',
+                     'payload__selected__track_id')}
     for entry in snapshot:
         peer = entry['evidence']
         job = entry['job_id']
         succeeded = entry.pop('job__state') == 'succeeded'
         dismissed = entry.pop('job__step') == 'review_dismissed'
-        if dismissed or job in protected:
+        if job in dependent:
+            peer['dependent_placement'] = True
+            if job in originals and not dismissed:
+                peer['original_raw'] = True
+                if job in bindings and succeeded:
+                    peer['remaster_bound']=bindings[job]
+        if dismissed or job in protected or job in dependent:
             peer['vote_history'] = 'protected'
         elif succeeded or job in committed:
             peer['vote_history'] = 'confirmed' if peer.get('confirmed') else 'committed'
+            if succeeded and job in eligible and job in bindings and all(bindings[job]):
+                peer['committed_slot']=bindings[job]
         else:
             peer['vote_history'] = 'fresh'
 
 
 def permits_vote(peer, *, shared=False, anchor=None):
     """Shared replay must pass its full history check before lending a vote."""
+    if peer.get('dependent_placement'):
+        return False
     state = peer.get('vote_history')
     if anchor:
         return bool(shared and state in ('confirmed','committed') and anchor.get('track')==peer.get('track'))
@@ -166,6 +201,9 @@ def decisions(peers, config, audit, lock, traces):
         audit[job] = 'missing_audio'
         if (not isinstance(choice,dict) or not isinstance(audio,dict) or not isinstance(audio.get('matches'),list)
                 or any(not isinstance(m,dict) for m in audio['matches'])):
+            continue
+        if placement_proof.best_match(choice) or peer.get('dependent_placement'):
+            audit[job]='dependent'
             continue
         label = choice.get('route')
         code = classify(label,choice.get('route_code'))

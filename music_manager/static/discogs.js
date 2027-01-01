@@ -3,7 +3,8 @@
   if (!form) return;
   const result = document.getElementById('discogs-result');
   const buttons = form.querySelectorAll('[type=submit]');
-  const fields = ['artist', 'album', 'first', 'second', 'release'];
+  const queryFields = ['mode', 'artist', 'album', 'track_artist', 'track', 'barcode'];
+  const fields = [...queryFields, 'first', 'second', 'release'];
   let request, expiry, deadline = 0;
   function invalidate() {
     request?.abort();
@@ -54,7 +55,7 @@
     }
   }
   function changed(event) {
-    if (event.target.name === 'artist' || event.target.name === 'album') clear();
+    if (queryFields.includes(event.target.name)) clear();
     else if (fields.includes(event.target.name)) invalidate();
   }
   form.addEventListener('input', changed);

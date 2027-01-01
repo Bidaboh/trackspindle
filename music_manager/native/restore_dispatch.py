@@ -7,6 +7,9 @@ from .models import MaintenanceEvent
 # destination. Keep the previous phase for staff and leave items, task links,
 # child jobs and their independently recorded outcomes intact.
 RESTORE_DISPATCH_SQL = """
+UPDATE native_maintenanceevent SET state='interrupted', updated_at=now(),
+       details='{"phase":"Reset approval invalidated by restore"}'::jsonb
+ WHERE kind='erase' AND state IN ('planning','building','ready','queued','running','held','interrupted');
 UPDATE native_reconsideration
    SET state='held', updated_at=now(),
        scope=scope || jsonb_build_object('restored_from',state)

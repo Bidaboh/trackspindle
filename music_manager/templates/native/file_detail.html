@@ -14,6 +14,9 @@
       {% if location.track_id %}<a class="dashboard-button" data-way-related="All track locations" href="{% url 'catalog' %}?track={{ location.track_id }}">All track locations</a>{% endif %}
     </div>
   </header>
+  {% if automatic_choice %}
+    {% include 'native/best_match_evidence.html' with match=automatic_choice.explanation inferred=automatic_choice.inferred %}
+  {% endif %}
   {% if error %}<div class="alert alert-warning er-card" role="status"><strong>Current source unavailable for inspection</strong>
     <p>{{ error }}</p><p>Recorded tags and locations may differ from the current file.</p>
     {% if location.role == 'hold' %}<a href="{% url 'reviews' %}">Check Reviews</a>
