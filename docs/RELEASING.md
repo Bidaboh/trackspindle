@@ -1,11 +1,8 @@
 # Maintainer guide — release candidate and distribution
 
-TrackSpindle is a development preview. The independent source repository is
-public; source and binary publication are separate decisions. Do not
-announce a stable release, publish a registry package, or deploy to an
-existing site simply because a source commit or image build exists. See
-[versioning](VERSIONING.md) for the approved initial release series and
-version/tag policy.
+Installing a published image? Use [Installation](INSTALL.md) or [Upgrading](UPGRADING.md). This guide covers the manual candidate builder and distribution checks for maintainers. The [releases page](https://github.com/Bidaboh/trackspindle/releases) lists published prereleases.
+
+A source commit, a private build, binary publication and deployment are separate decisions. Follow the [versioning policy](VERSIONING.md). A documentation commit can advance the branch without changing the version or the image.
 
 ## Public source preparation
 
@@ -16,14 +13,8 @@ version/tag policy.
   notices, and the appropriate project/contact link. Confirm contributor
   rights and copyright attribution. Retain the included frontend license
   files and approved original branding.
-- The ordinary contact is the [project issue tracker](https://github.com/Bidaboh/trackspindle/issues)
-  for ordinary support. The maintainer has enabled private vulnerability
-  reporting; follow SECURITY.md for confidential reports. Do not require a maintainer's
-  personal email to be published. Make sure providers have a reachable
-  application contact; use appropriately authorized provider services.
-- The separate project is now public with owner approval. Keep any private
-  development history and operational data separate. Source publication
-  does not authorize image publication.
+- Use the [issue tracker](https://github.com/Bidaboh/trackspindle/issues) for support and the [security policy](../SECURITY.md) for private reports. Check the provider contact and authorized use of each service.
+- Inspect the actual exported tree, including screenshot crops. Documentation images can show third-party cover art, track metadata and paths. Review them separately from the software inventory in [third-party notices](../THIRD_PARTY_NOTICES.md). Keep private review files out of the distribution.
 
 ## Build a private candidate (manual, not an automatic release)
 
@@ -37,19 +28,21 @@ builder; Linux amd64 is the approved initial target. Arm64 is outside the
 initial release scope and would require a separate approval, candidate,
 resolved dependencies and review, not a compatibility promise.
 
-From an authorized clone of this independent repository, after the owner
-approves the actual build, select the exact reviewed commit and a new private
-output directory outside the checkout:
+Use a full clone with the public history. Obtain the approved commit and version independently before starting. In Bash, set `APPROVED_REVISION` to the full public commit ID and `APPROVED_VERSION` to the assigned candidate version. The output directory must be new and outside the checkout.
 
 ```bash
-git clone https://github.com/Bidaboh/trackspindle.git
-cd trackspindle
-git switch main
-git pull --ff-only
-revision="$(git rev-parse HEAD)"
-# Confirm the intended revision before executing.
-bash tools/build-release-candidate.sh "$revision" \
-  "$HOME/trackspindle-candidate-amd64-${revision:0:12}" linux/amd64 "$(git show "$revision:VERSION")"
+(
+  set -eu
+  : "${APPROVED_REVISION:?Set the approved public commit ID}"
+  : "${APPROVED_VERSION:?Set the approved candidate version}"
+  git clone https://github.com/Bidaboh/trackspindle.git
+  cd trackspindle
+  git switch --detach "$APPROVED_REVISION"
+  test "$(git rev-parse HEAD)" = "$APPROVED_REVISION"
+  test "$(cat VERSION)" = "$APPROVED_VERSION"
+  bash tools/build-release-candidate.sh "$APPROVED_REVISION" \
+    "$HOME/trackspindle-candidate-amd64-${APPROVED_REVISION:0:12}" linux/amd64 "$APPROVED_VERSION"
+)
 ```
 
 Use a new, explicitly approved version for every changed release. The script
@@ -174,10 +167,9 @@ reviewed evidence. Changes to these inputs require a separate build review.
 
 The approved registry is GitHub Container Registry
 (`ghcr.io/bidaboh/trackspindle`) and the initial platform is Linux amd64.
-No image is advertised by this guide. Confirm the version/release name,
+Confirm the version/release name,
 exact image digest and corresponding-source delivery mechanism after the
-candidate and license review. Follow VERSIONING.md: exact version tags are
-immutable, and never promote a pre-release to `latest`. Registry/package
+candidate and license review. Keep exact version tags immutable and never promote a prerelease to `latest`. Registry/package
 visibility is separate from source repository visibility. Do not assume making the source repository public
 makes an image public.
 

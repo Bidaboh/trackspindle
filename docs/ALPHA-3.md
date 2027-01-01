@@ -11,4 +11,4 @@ Existing pending reviews retain their saved evidence. Inspect the scope before r
 
 ## Upgrading
 
-See the [upgrade guide](UPGRADING.md) and [identification examples](FILE_IDENTIFICATION.md). This update keeps the alpha.2 database schema and settings. Use the matching published image digest when available.
+See the [upgrade guide](UPGRADING.md) and [identification examples](FILE_IDENTIFICATION.md). This update keeps the alpha.2 database schema and settings. For this version, use the digest in the [alpha.3 release](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.3).

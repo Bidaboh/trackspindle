@@ -1,14 +1,9 @@
 # Versioning and release identity
 
 TrackSpindle uses Semantic Versioning 2.0.0
-([specification](https://semver.org/)). The maintainer approved the initial
-series 0.1.0 and first private candidate version 0.1.0-alpha.1. The root
-VERSION file is the authoritative product version for the committed source;
-it is copied into the application image and displayed in About. Source
-version assignment does not create a Git tag or published image. The previous published prerelease was alpha.6. About matches the source
-version and exact recorded revision to a release. Development commits can
-still have the alpha.7 label. The applied schema is read separately from
-the database. Assign a fresh version before requesting another release.
+([specification](https://semver.org/)). See [VERSION](../VERSION) for the product version on this branch and [Releases](https://github.com/Bidaboh/trackspindle/releases) for published images. Alpha.1 through alpha.7 are published prereleases.
+
+The app reads its version from the file bundled in the image. Documentation and development commits can still have the alpha.7 label. Match the source revision and registry digest to the release manifest. Check the applied database schema separately in **About**.
 
 ## Numbering
 
@@ -29,15 +24,15 @@ the database. Assign a fresh version before requesting another release.
 
 ## Git, GHCR and installation
 
-The published 0.1.0-alpha.4 release uses these identifiers.
+This example uses the [alpha.7 release](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.7). For any other version, use its own manifest.
 
 | Artifact | Published release |
 | --- | --- |
-| Git tag and GitHub release | 0.1.0-alpha.4, marked pre-release |
-| GHCR exact image version | ghcr.io/bidaboh/trackspindle:0.1.0-alpha.4 |
+| Git tag and GitHub release | 0.1.0-alpha.7, marked pre-release |
+| GHCR exact image version | ghcr.io/bidaboh/trackspindle:0.1.0-alpha.7 |
 | Platform | linux/amd64 |
-| OCI version and revision | 0.1.0-alpha.4 and exact source commit |
-| Install/update identity | ghcr.io/bidaboh/trackspindle@sha256: followed by the actual published digest |
+| OCI version and revision | 0.1.0-alpha.7 and exact source commit |
+| Install/update identity | `ghcr.io/bidaboh/trackspindle@sha256:0e314368a794b48fe424465dff2f36424973c0e0c45885107cd5038e837ac3c6` |
 
 Use the same approved version string in release notes and image metadata,
 including the Git tag without a prefix. Do not silently reassign published
@@ -52,13 +47,11 @@ A latest alias, if explicitly introduced later, should point only to an
 approved supported release; use exact versions and preferably digests for
 installation. Promote the reviewed exact binary, not an unreviewed rebuild.
 Keep release notes, source archives, component license materials, upgrade
-instructions and exact binary identifiers together; see RELEASING.md.
+instructions and exact binary identifiers together; see the [release guide](RELEASING.md).
 
 ## Independent internal identifiers
 
 Application release numbering is separate from Django database migration
 names, backup schema labels, metadata-planner and measurement algorithm
 versions, and persistent IDs. Do not change those just to assign a release
-version. The existing MusicManager/0.3 provider user-agent identifier is
-a compatibility setting, not a previous TrackSpindle release. The About display reads the committed version rather than a container tag.
-Any change to provider identification is a separate decision.
+version. By default, MusicBrainz requests identify the installed TrackSpindle version. A saved or environment override for `MUSICBRAINZ_USER_AGENT` can keep an older identifier. Clear both overrides to restore the default.

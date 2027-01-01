@@ -4,7 +4,7 @@ An AcoustID lookup can match a fingerprint to *Lone Digger* with a score of **0.
 
 TrackSpindle tries to answer three questions together. **What recording is this? Which edition does it belong to? Where on that edition does it go?** The last two answers affect the album folder, track numbers, artwork and which album might become complete.
 
-This guide follows new files in the raw folder on the native PostgreSQL development branch. It assumes **Balanced** and standard MusicBrainz discovery unless stated otherwise. Earlier releases may have different controls. The examples illustrate decisions, and the screenshots show separate jobs.
+This guide follows new files in the raw folder in TrackSpindle alpha.7 (Engine 83). It assumes **Balanced** and standard MusicBrainz discovery unless stated otherwise. Earlier releases may have different controls. The examples illustrate decisions, and the screenshots show separate jobs.
 
 [Follow one file](#follow-one-file) · [Read the scores](#read-the-scores) · [Compare editions](#compare-editions) · [Work through a review](#work-through-a-review) · [Choose a profile](#choose-a-profile)
 
@@ -138,13 +138,21 @@ Track 5 helps distinguish the two sequences. The standard edition explains all t
 
 With **Reconsider after related tracks** enabled, standard discovery and folder hints can allow one additional pass while nearby jobs finish, with up to five minutes of scheduled delay. A shared folder alone never establishes an album. Mixed download folders are a good reason to inspect which files contributed to the comparison.
 
-## Reconsider earlier searches in alpha.4
+## Reconsider earlier searches
 
 In **Reviews**, staff can use **Preview new artist searches** to find pending raw identities with earlier empty or limited searches. This preview spans the inbox, including cases outside the current filters. Check the list before confirming. The preview uses saved evidence. Confirmation queues identification with current settings.
 
-Engine 69 can reuse saved audio analysis after checking the source digest. If ordinary discovery still finds no releases, it can browse releases by artists with matching names. Exact album leads go through the usual track and recording checks. Related titles remain suggestions. If a result set is incomplete, the review explains the gap.
+TrackSpindle can reuse saved audio analysis after checking the source digest. If ordinary discovery still finds no releases, it can browse releases by artists with matching names. Exact album leads go through the usual track and recording checks. Related titles remain suggestions. If a result set is incomplete, the review explains the gap.
 
 Use the saved decision to tell a temporary provider interruption from an incomplete track list or a real disagreement. If the recording duration is missing, a similar release-track length cannot establish it. A group of neighboring tracks may fit the proposed edition while the recording itself remains uncertain.
+
+### When should I try again?
+
+- **After an outage**, use **Preview provider interruptions**. A failed request leaves an open question about the recording or edition.
+- **After adding related tracks**, use **Preview identities with new evidence**. For a narrower selection, start with **Preview filtered identities**.
+- **Before changing profiles**, use **Preview Best match** to estimate possible decisions using saved evidence and the current catalog. This preview skips provider requests and live file checks. It can include cases outside the current filters.
+
+Check the scope before confirming. A confirmed retry runs with current settings and can automatically place and retain eligible audio. Automatic reconsideration is off by default. If enabled, it allows at most one automatic retry per source job. Prior approvals, quality reviews and tracks explicitly returned for correction are excluded from these identification previews.
 
 ## Work through a review
 
@@ -161,6 +169,18 @@ Use the saved decision to tell a temporary provider interruption from an incompl
 ![Review Audio comparing original tags and acoustic evidence with a MusicBrainz placement, including an album artist disagreement and missing country](screenshots/review.png)
 
 *Read across each comparison row. A blank country and a contradictory album artist deserve different treatment. Inspecting the highlighted candidate leaves the decision open.*
+
+### Compare two placements for one recording
+
+![Comparison showing competing disc numbers, duration gaps and MusicBrainz track IDs](screenshots/compare.png)
+
+Both rows point to the same recording. Disc 1 matches the file's release-track ID but differs by 980 ms. Disc 4 is only 20 ms away but conflicts with that ID. Check the disc total, neighboring tracks and edition before choosing. A smaller duration gap alone cannot settle the placement.
+
+For a folder of related files, open **Related reviews**. **Select all strong matches** skips shared positions. **Select all suggested tracks** can include warnings. Both preserve your existing assignments on the current page. Preview up to 25 files per confirmation. Quality checks still apply individually.
+
+### Correct an accepted match
+
+From **Audio Catalog**, open the file and choose **Send back to review**. Preview one placement for a wrong disc or album. If the recording is wrong, inspect every placement using the same verified audio. Check the affected albums and proposed withdrawals from managed Share folders before confirming. TrackSpindle preserves the expected tracklist and protects the disputed audio until a person decides.
 
 ### Example: a remaster with a nearly identical title
 
@@ -184,7 +204,7 @@ Use **Review focus** in Pending to narrow the list or count reasons for the curr
 
 A trailing “(Tutorial)” or a recognized soundtrack subtitle can be descriptive. Balanced and Permissive can accept one such difference only with matching MusicBrainz release, recording and release-track IDs, an ISRC match, one qualifying acoustic recording, consistent tags and timing within both the configured limit and one second. Tracklist assignment and final checks must also pass. Original tags remain available. Strict, Custom and Review everything keep their prior rules.
 
-A different arrangement, conflicting release identifiers or shifted track numbers still need attention. A run of three or more independently supported neighboring tracks can explain a numbering shift without approving it. Use **Find editions of this recording** to compare additional MusicBrainz suggestions. The search does not change the accepted identity.
+A different arrangement, conflicting release identifiers or shifted track numbers still need attention. Under Balanced, neighboring tracks can explain a numbering shift without approving it. Best match has a separate rule for a one-position error when exact identifiers, unique audio and supporting tracks agree. Use **Find editions of this recording** to compare additional MusicBrainz suggestions. The search does not change the accepted identity.
 
 Equal measured lossy properties alone cannot establish identical audio. The existing file stays protected and the incoming source remains available. Processing details show the recorded comparison for new conflicts.
 
@@ -197,14 +217,19 @@ Start with **Settings → Music identification**. Check the settings recorded fo
 | **Balanced** | Uses the normal acceptance routes. A single well-supported placement can proceed. Unresolved conflicts still go to review. |
 | **Strict** | Requires at least two supported evidence families, tighter tracklist timing and a clear lead. Filename disagreements matter when hints are enabled. |
 | **Permissive** | Widens tracklist comparisons and suggestions. A stronger suggestion still needs to satisfy the automatic placement rules. |
+| **Best match** | Starts with Balanced and can infer a compatible edition from corroborating evidence. Surrounding tracks can help distinguish remasters or resolve a numbering discrepancy. Unresolved competing recordings still go to review. |
 | **Review everything** | Requires human identification and quality decisions. |
 | **Custom** | Lets you require specific evidence families and set coverage, separation and tracklist timing limits. |
 
-**Example:** a candidate is 3.2 seconds longer than the file. With the default 2-second automatic limit, Permissive can bring it into a wider tracklist comparison without granting automatic approval. Increasing the separate duration limit above 2 seconds still leaves the ordinary MusicBrainz comparison capped at 2 seconds unless corroborated embedded identifiers qualify.
+With **Best match**, check **Audio Catalog → Automatic · Edition inferred**. After import, TrackSpindle can regroup inferred placements into a more complete edition when the recordings and positions are the same. Matching copies count once.
+
+**Release search effort** is independent of the profile. Standard and Thorough budget 64 and 192 release comparisons respectively for broad fallback searches. Exhaustive allows up to 48 continuations within 90 minutes. A search can stop earlier. Unexamined alternatives remain unknown.
+
+For example, a candidate is 3.2 seconds longer than the file. With the default 2-second automatic limit, Permissive can bring it into a wider tracklist comparison without granting automatic approval. Increasing the separate duration limit above 2 seconds still leaves the ordinary MusicBrainz comparison capped at 2 seconds unless corroborated embedded identifiers qualify.
 
 Also check the **MusicBrainz lookup mode**. Suggestions-only mode deliberately sends MusicBrainz choices to review. Restricting discovery to embedded release IDs can leave an untagged file without a provider lead. A profile change cannot supply a missing credential or enable a disabled search method.
 
-For a recurring pattern, inspect **Statistics → Identification**. Profile previews compare decisions using the evidence already collected. To revisit pending cases after better evidence arrives, use **Reviews → Reconsider Identification**, preview the scope and inspect the affected files before confirming. Confirmed work can lead to ordinary automatic placement and retention.
+For a recurring pattern, open **Statistics → Identification diagnostics &amp; export → Simulate decisions**. Profile previews compare decisions using the evidence already collected. To revisit pending cases after better evidence arrives, use **Reviews → Reconsider Identification**, preview the scope and inspect the affected files before confirming. Confirmed work can lead to ordinary automatic placement and retention.
 
 ## Further reading
 

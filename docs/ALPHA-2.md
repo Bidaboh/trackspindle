@@ -14,4 +14,4 @@
 
 Fresh installations wait for an owner and explicit first start. Existing accounts and saved settings are retained. PostgreSQL startup migrations may take longer on large libraries. Folder names already in use are not automatically rewritten. New statistics cover recorded evidence and do not reconstruct every past decision.
 
-No stable release or performance guarantee is implied. The candidate requires separate runtime evaluation and distribution approval.
+See the [published alpha.2 release](https://github.com/Bidaboh/trackspindle/releases/tag/0.1.0-alpha.2) for its image manifest and matching source. This prerelease carries no performance guarantee.
